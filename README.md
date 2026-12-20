@@ -1,3 +1,16 @@
+> **This is SIX M's modified copy of VI:MP, not the official project.** The official VI:MP is at
+> [github.com/VI-MP/VI-MP](https://github.com/VI-MP/VI-MP). This repository is published because SIX M Multiplayer
+> gives players a client built from it, and VI:MP's licence (GPL-3.0, see [LICENSE](LICENSE)) requires that source to be
+> available. It is VI:MP v0.3.6-beta.1 plus the commits on the `sixm` branch:
+>
+> - a shown explosion stays the other player's while it lasts (it was echoed back between two games until one froze);
+> - no crowd or traffic of your own where another player's game already fills that area (the same people and cars for both);
+> - a player punching you is seen punching, from where they really stand, and the copy's blows cannot hurt you;
+> - test aids for `vimp-bot` (a server password from the environment, a chosen fight target).
+>
+> **We do not provide, sell or distribute the game or any of its files.** Nothing from GTA VI is in this repository.
+> To play you need your own legally obtained copy of the game. This repository contains only source code.
+
 <p align="center">
   <img src="design/screenshots/banner.png" alt="VI:MP multiplayer: dedicated servers, FiveM-style resources" width="820">
 </p>
