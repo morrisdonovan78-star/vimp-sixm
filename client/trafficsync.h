@@ -43,7 +43,7 @@ struct State {
     std::vector<npcowner::Sharer> players;  // every other player, sharing or not (npcowner::nearAny)
     std::unordered_set<uint16_t> yieldSaid;
     float myPos[3] = {};
-    uint32_t yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0, unsharedRemoved = 0;
+    uint32_t yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0, unsharedRemoved = 0, unsharedSeen = 0;
 } g;
 
 constexpr float kKeepMargin = 25.0f;  // a shared car is kept up to traffic_radius + 25 m from its player
@@ -298,10 +298,10 @@ inline void step(Ped me, uint64_t now) {
         if (g.sumAt && (driven || parked || g.claimed || g.released || g.handoversIn || g.matchedOnEntry))
             logf("traffic: sharing %d driven, %d parked (claimed %u, released %u, handoverIn %u, matched %u)",
                  driven, parked, g.claimed, g.released, g.handoversIn, g.matchedOnEntry);
-        if (g.unsharedRemoved)
-            logf("traffic: %u of the game's own cars near another player removed: past the shared cap or our range, so "
-                 "they would have stood on our screen only", g.unsharedRemoved);
-        g.unsharedRemoved = 0;
+        if (!g.players.empty() || g.unsharedRemoved)
+            logf("traffic: %zu other players in the world; the game's own cars near one that we could not share: %u seen "
+                 "(scans), %u removed (else they would stand on our screen only)", g.players.size(), g.unsharedSeen, g.unsharedRemoved);
+        g.unsharedRemoved = g.unsharedSeen = 0;
         if (g.yieldedOut || g.yieldedDeleted || g.yieldFailed)
             logf("traffic: where a lower id makes the cars: %u of ours dropped, %u of the game's own removed, %u kept (a "
                  "player or a script's person in it) (%zu sharing players near)", g.yieldedOut, g.yieldedDeleted,
@@ -412,7 +412,9 @@ inline void step(Ped me, uint64_t now) {
             if (n.d2 > r2 || capped) {
                 // Not sharable (past our range or the cap): near another player it would stand on our screen only,
                 // a car they cannot see and we can hit, so it goes; with no one near it stays the game's own.
-                if (deletes < kYieldDeletes && nearOther(x, y, z)) {
+                const bool seen = nearOther(x, y, z);
+                if (seen) ++g.unsharedSeen;
+                if (deletes < kYieldDeletes && seen) {
                     ++deletes;
                     if (removeCar(ref)) ++g.unsharedRemoved;
                     else ++g.yieldFailed;
