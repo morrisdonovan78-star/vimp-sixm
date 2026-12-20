@@ -1410,9 +1410,25 @@ void meleeGuard(Ped me, uint64_t now) {
     }
 }
 
+// SIX M: a copy given the fighting AI walked off its player's spot to reach its target (synctest 19-12, melee lane: up
+// to 5.25 m off while its player stood still), so its blows landed where its player was not: "he seen me kicking the
+// bike he was standing on". The AI is told to fight where it stands (SET_PED_COMBAT_MOVEMENT 0, stationary), and a
+// copy still more than kMeleeLeashM from its player's pose is taken off the AI and follows its pose back for
+// kMeleeLeashMs before it fights again.
+constexpr uint64_t kSetPedCombatMovement = 0x65042FA8B2635EFFull;  // SET_PED_COMBAT_MOVEMENT (this build's hash, vicehook natives.h)
+constexpr float kMeleeLeashM = 2.0f;
+constexpr uint64_t kMeleeLeashMs = 700;
+int g_meleeLeashed = 0;
+bool guardedStationary(Ped p) {
+    __try {
+        vh::invoke<void>(kSetPedCombatMovement, p, 0);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // While a remote fights a player we know: TASK_COMBAT_PED at that player, renewed every 2 s at most; no walk order
 // meanwhile. It is the game's own fighting, which may hurt for real (see melee_at_us and the guard above).
-bool meleeRemote(uint16_t id, Remote& rm, uint64_t now) {
+bool meleeRemote(uint16_t id, Remote& rm, const Vector3& want, uint64_t now) {
     meleeMoveCheck(id, rm, now);
     if (!rm.meleeOn || !rm.melee.target) return false;
     if (now - rm.meleeAt > 8000) {  // no news for 8 s: its end was lost (or it left)
@@ -1457,9 +1473,34 @@ bool meleeRemote(uint16_t id, Remote& rm, uint64_t now) {
         }
         return false;
     }
+    if (rm.meleeTasked) {
+        Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+        float off = std::hypot(c.x - want.x, c.y - want.y);
+        if (off > kMeleeLeashM) {
+            if (pedOrdersOk(rm.ped)) TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
+            rm.meleeTasked = 0;
+            rm.meleeLeashUntil = now + kMeleeLeashMs;
+            rm.follow.lastIssued = 0;
+            if (++g_meleeLeashed <= 8 || (g_meleeLeashed & (g_meleeLeashed - 1)) == 0)
+                logf("melee: player %u (%s)'s copy is %.1f m from its player while fighting: off the AI, back to its spot (%d so far)",
+                     id, rm.name.c_str(), off, g_meleeLeashed);
+            return false;
+        }
+    }
+    if (now < rm.meleeLeashUntil) return false;
     if (rm.meleeTasked && now - rm.meleeTasked < 2000) return true;
     if (!pedOrdersOk(rm.ped)) return false;
     bb(id, "combat", nullptr, static_cast<float>(rm.melee.target));
+    static int stationary = -1;  // -1 not looked up, 0 off, 1 on
+    if (stationary < 0) {
+        stationary = nativeExists(kSetPedCombatMovement) ? 1 : 0;
+        logf("melee: a fighting copy %s", stationary ? "fights where it stands (SET_PED_COMBAT_MOVEMENT 0)"
+                                                      : "may walk to its target (no SET_PED_COMBAT_MOVEMENT here): kept within 2 m");
+    }
+    if (stationary == 1 && !guardedStationary(rm.ped)) {
+        stationary = 0;
+        logf("melee: SET_PED_COMBAT_MOVEMENT faulted (guarded): fighting copies are only kept within 2 m");
+    }
     if (rm.melee.target == g_myId && !g_cfg.meleeAtUs) PED::SET_PED_RELATIONSHIP_GROUP_HASH(rm.ped, static_cast<Hash>(kCivGroup));
     // A player fighting with fists: its copy's fists in hand before the fighting AI starts (and at each renewal). Left
     // to itself the AI drew a pistol the copy had and shot its target (synctest 19-12, melee lane against shoot).

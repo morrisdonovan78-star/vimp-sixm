@@ -1226,7 +1226,9 @@ impl Lane {
                         self.melee_at = now + if self.melee_on { MELEE_ON_MS } else { MELEE_OFF_MS };
                         let p = self.pos();
                         let ahead = [p[0] - f.fwd[0], p[1] - f.fwd[1], p[2]];
-                        cl.event(id, EVENT_MELEE, melee(self.melee_on as u8, self.partner, 0, ahead, 0), now);
+                        // SIX M test: VIMP_MELEE_TARGET=<net id> fights that player instead of its neighbour (how a fight at us looks).
+                        let tgt = std::env::var("VIMP_MELEE_TARGET").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(self.partner);
+                        cl.event(id, EVENT_MELEE, melee(self.melee_on as u8, tgt, 0, ahead, 0), now);
                     }
                 }
                 _ => {}

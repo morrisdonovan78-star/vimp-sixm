@@ -89,6 +89,12 @@ pub struct Client {
     out: Vec<Vec<u8>>,
 }
 
+/// SIX M: the server password a bot gives (VIMP_PASSWORD in its environment; empty: none), so test bots can join a
+/// locked server without the password on their command line.
+fn bot_password() -> String {
+    std::env::var("VIMP_PASSWORD").unwrap_or_default()
+}
+
 /// A session number for a new start: never 0, different for each start in this process.
 fn new_session(name: &str) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -464,9 +470,9 @@ impl Client {
                 let ver = env!("CARGO_PKG_VERSION");
                 self.out.push(match (&self.key, self.session) {
                     (k, s) if s != 0 && self.discord_pass.is_some() => {
-                        Msg::hello_with_discord(&self.name, k.as_deref().unwrap_or(""), "", s, ver, "", self.discord_pass.as_deref().unwrap_or(""))
+                        Msg::hello_with_discord(&self.name, k.as_deref().unwrap_or(""), &bot_password(), s, ver, "", self.discord_pass.as_deref().unwrap_or(""))
                     }
-                    (k, s) if s != 0 => Msg::hello_with_version(&self.name, k.as_deref().unwrap_or(""), "", s, env!("CARGO_PKG_VERSION")),
+                    (k, s) if s != 0 => Msg::hello_with_version(&self.name, k.as_deref().unwrap_or(""), &bot_password(), s, env!("CARGO_PKG_VERSION")),
                     (Some(k), _) => Msg::hello_with_key(&self.name, k),
                     (None, _) => Msg::Hello { version: VERSION, name: self.name.clone() }.encode(),
                 });
