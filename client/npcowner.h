@@ -47,6 +47,15 @@ inline bool yields(int me, const float mine[3], const float at[3], const std::ve
     return false;
 }
 
+// Whether any other player (sharing or not: a game that makes nothing near us still sees what ours makes) is within
+// `reach` of `at`. SIX M: a person or car of our own there that we do not share would stand on our screen only, solid
+// and invisible to that player, so it is shared or removed (npcsync / trafficsync scan).
+inline bool nearAny(const std::vector<Sharer>& players, const float at[3], float reach) {
+    for (const Sharer& p : players)
+        if (reaches(p.pos, at, reach, 0.0f)) return true;
+    return false;
+}
+
 // Players seen owning a shared person lately.
 struct Sharers {
     std::unordered_map<uint16_t, uint64_t> seen;

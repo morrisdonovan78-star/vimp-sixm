@@ -251,7 +251,9 @@ void step(Ped me, uint64_t now) {
     }
     if (ourPeds) {
         // Sharing people with the server (npcsync.h): the game makes them again, npc_density of its usual number.
-        float d = npcsync::active() && !pedsYield ? g_cfg.npcDensity : 0.0f;
+        // SIX M: at the shared cap with another player in range, none either: they could not be shared and would be
+        // removed again (npcsync::scan), or stand on our screen only.
+        float d = npcsync::active() && !pedsYield && !npcsync::fullNearOther() ? g_cfg.npcDensity : 0.0f;
         PED::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME(d);
         PED::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME(d);
         vh::invoke<void>(0x1DF591DA54F2AAC0ull, d);  // _SET_WANDERING_PED_DENSITY_MULTIPLIER_THIS_FRAME (rage.tools)
@@ -263,8 +265,9 @@ void step(Ped me, uint64_t now) {
         g_empty.sphere = -1;
     }
     if (ourCars) {
-        float vd = trafficsync::drivenActive() && !carsYield ? 0.5f : 0.0f;
-        float pd = trafficsync::parkedActive() && !carsYield ? 0.5f : 0.0f;
+        const bool carsFull = trafficsync::fullNearOther();  // SIX M: as people above
+        float vd = trafficsync::drivenActive() && !carsYield && !carsFull ? 0.5f : 0.0f;
+        float pd = trafficsync::parkedActive() && !carsYield && !carsFull ? 0.5f : 0.0f;
         VEHICLE::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(vd);
         VEHICLE::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(vd);
         VEHICLE::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(pd);

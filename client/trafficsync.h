@@ -40,9 +40,10 @@ struct State {
     // Where another game makes the cars (npcowner.h).
     npcowner::Sharers sharers;
     std::vector<npcowner::Sharer> others;
+    std::vector<npcowner::Sharer> players;  // every other player, sharing or not (npcowner::nearAny)
     std::unordered_set<uint16_t> yieldSaid;
     float myPos[3] = {};
-    uint32_t yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0;
+    uint32_t yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0, unsharedRemoved = 0;
 } g;
 
 constexpr float kKeepMargin = 25.0f;  // a shared car is kept up to traffic_radius + 25 m from its player
@@ -65,6 +66,7 @@ inline void reset() {
     g.remoteKind.clear();
     g.sharers = npcowner::Sharers{};
     g.others.clear();
+    g.players.clear();
     g.yieldSaid.clear();
 }
 
@@ -75,16 +77,29 @@ inline void lookAtSharers(uint64_t now) {
             g.sharers.saw(rm.owner, now);
     g.sharers.forget(now);
     g.others.clear();
+    g.players.clear();
     for (auto& [id, rm] : g_remotes) {
-        if (rm.kind != ENTITY_PLAYER || id == kMirrorId || rm.stale || rm.samples.empty() || !g.sharers.is(id, now)) continue;
+        if (rm.kind != ENTITY_PLAYER || id == kMirrorId || rm.stale || rm.samples.empty()) continue;
         npcowner::Sharer s;
         s.id = id;
         std::memcpy(s.pos, rm.samples.back().second.pos, sizeof s.pos);
+        g.players.push_back(s);
+        if (!g.sharers.is(id, now)) continue;
         g.others.push_back(s);
         if (static_cast<int>(id) < g_myId && g.yieldSaid.insert(id).second)
             logf("traffic: player %u shares cars too and has the lower id: where its area meets ours, its game makes the "
                  "cars and ours are removed", id);
     }
+}
+
+// Whether another player is near enough to a place to see or hit a car there (its traffic range and the keep margin).
+inline bool nearOther(float x, float y, float z) {
+    const float at[3] = {x, y, z};
+    return npcowner::nearAny(g.players, at, g_cfg.trafficRadius + kKeepMargin);
+}
+// At the cap with another player in range: the game makes no more cars of its own (they could not be shared).
+bool fullNearOther() {
+    return g.active && full() && npcowner::nearAny(g.players, g.myPos, 2.0f * (g_cfg.trafficRadius + kKeepMargin));
 }
 
 // Whether the cars at a place are another game's to make (npcowner.h).
@@ -283,6 +298,10 @@ inline void step(Ped me, uint64_t now) {
         if (g.sumAt && (driven || parked || g.claimed || g.released || g.handoversIn || g.matchedOnEntry))
             logf("traffic: sharing %d driven, %d parked (claimed %u, released %u, handoverIn %u, matched %u)",
                  driven, parked, g.claimed, g.released, g.handoversIn, g.matchedOnEntry);
+        if (g.unsharedRemoved)
+            logf("traffic: %u of the game's own cars near another player removed: past the shared cap or our range, so "
+                 "they would have stood on our screen only", g.unsharedRemoved);
+        g.unsharedRemoved = 0;
         if (g.yieldedOut || g.yieldedDeleted || g.yieldFailed)
             logf("traffic: where a lower id makes the cars: %u of ours dropped, %u of the game's own removed, %u kept (a "
                  "player or a script's person in it) (%zu sharing players near)", g.yieldedOut, g.yieldedDeleted,
@@ -355,14 +374,24 @@ inline void step(Ped me, uint64_t now) {
                 if (uintptr_t p = resolveEntity(&v)) skip.insert(p);
         }
         const float r2 = g_cfg.trafficRadius * g_cfg.trafficRadius;
-        constexpr int kYieldDeletes = 8;  // the game's own cars removed a scan where another game makes them
+        constexpr int kYieldDeletes = 12;  // the game's own cars removed a scan (another game's place, or unshared near a player)
         int deletes = 0;
+        // The game's own cars within our range, and any further off that another player is near; nearest first, so
+        // the cap keeps the cars closest to us and anything removed is the furthest.
+        struct Near { float d2; uintptr_t ptr; float x, y, z; };
+        std::vector<Near> cand;
         for (uintptr_t ptr : poolEntries(2, 2048)) {
             if (skip.count(ptr) || g.byPtr.count(ptr)) continue;
             float x = 0, y = 0, z = 0;
             if (!population::entityPos(ptr, x, y, z)) continue;
             float d2 = (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z);
-            if (d2 > r2) continue;
+            if (d2 > r2 && !nearOther(x, y, z)) continue;
+            cand.push_back({d2, ptr, x, y, z});
+        }
+        std::sort(cand.begin(), cand.end(), [](const Near& a, const Near& b) { return a.d2 < b.d2; });
+        for (const Near& n : cand) {
+            const uintptr_t ptr = n.ptr;
+            const float x = n.x, y = n.y, z = n.z;
             Entity ref;
             if (!clearworld::refOf(ptr, ref) || !ENTITY::DOES_ENTITY_EXIST(ref)) continue;
             bool isMission = false;
@@ -377,8 +406,19 @@ inline void step(Ped me, uint64_t now) {
             Entity driver = pedInSeat(ref, -1);
             bool hasDriver = driver.valid() && ENTITY::DOES_ENTITY_EXIST(driver);
             uint8_t k = hasDriver ? TRAFFIC_DRIVEN : TRAFFIC_PARKED;
-            if (k == TRAFFIC_DRIVEN && (!g.drivenOk || driven >= g.maxDriven)) continue;
-            if (k == TRAFFIC_PARKED && (!g.parkedOk || parked >= g.maxParked)) continue;
+            const bool kindOn = k == TRAFFIC_DRIVEN ? g.drivenOk : g.parkedOk;
+            const bool capped = k == TRAFFIC_DRIVEN ? driven >= g.maxDriven : parked >= g.maxParked;
+            if (!kindOn) continue;  // this kind is not shared on this server at all
+            if (n.d2 > r2 || capped) {
+                // Not sharable (past our range or the cap): near another player it would stand on our screen only,
+                // a car they cannot see and we can hit, so it goes; with no one near it stays the game's own.
+                if (deletes < kYieldDeletes && nearOther(x, y, z)) {
+                    ++deletes;
+                    if (removeCar(ref)) ++g.unsharedRemoved;
+                    else ++g.yieldFailed;
+                }
+                continue;
+            }
             uint16_t local = static_cast<uint16_t>(kLocalTrafficBase + g.nextLocal);
             g.nextLocal = static_cast<uint16_t>((g.nextLocal + 1) % 0x1FFF);
             SharedVeh& sv = g.mine[local];

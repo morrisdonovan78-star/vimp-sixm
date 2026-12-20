@@ -52,6 +52,15 @@ int main() {
         if (reaches(p1, at, cr, cm) || reaches(p2, at, cr, cm)) check(by1 != by2, "one maker for a car either reaches");
     }
 
+    // SIX M: every other player counts for share-or-remove, sharing or not (nearAny).
+    std::vector<Sharer> players{{7, {300, 0, 0}}};
+    float near1[3] = {300, 170, 0}, far1[3] = {300, 180, 0};
+    check(nearAny(players, near1, cr + cm), "a car 170 m from another player: in its 175 m, so it must be shared or removed");
+    check(!nearAny(players, far1, cr + cm), "180 m from every other player: no one sees it, it may stay the game's own");
+    check(!nearAny({}, near1, cr + cm), "no other player: nothing to remove");
+    float between[3] = {225, 0, 0};
+    check(nearAny(players, between, cr + cm) && (between[0] * between[0] > cr * cr), "a car past our 150 m but near the other player is caught");
+
     Sharers s;
     check(!s.is(4, 1000), "never seen: not a sharer");
     s.saw(4, 1000);

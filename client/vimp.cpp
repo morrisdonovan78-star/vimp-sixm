@@ -476,6 +476,7 @@ void hello();
 }  // namespace grimesync
 namespace npcsync {
 bool full();
+bool fullNearOther();
 float radius();
 void step(Ped me, uint64_t now);
 }
@@ -487,6 +488,7 @@ bool drivenActive();
 bool parkedActive();
 bool shares(uintptr_t p);
 bool full();
+bool fullNearOther();
 float radius();
 }
 namespace population {

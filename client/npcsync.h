@@ -91,9 +91,10 @@ struct State {
     // Where another game makes the people (npcowner.h).
     npcowner::Sharers sharers;
     std::vector<npcowner::Sharer> others;  // sharing players and where they are, every scan
+    std::vector<npcowner::Sharer> players;  // every other player, sharing or not (npcowner::nearAny)
     std::unordered_set<uint16_t> yieldSaid;
     float myPos[3] = {};  // where we were at the last scan
-    int yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0;
+    int yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0, unsharedRemoved = 0;
 } g;
 
 bool active() { return g.active && g_cfg.npcSync; }
@@ -102,6 +103,10 @@ constexpr uint8_t KIND_NPC_HIT = 28, KIND_NPC_HURT = 29;
 bool shares(uintptr_t p) { return g.byPtr.count(p) != 0; }
 bool full() { return static_cast<int>(g.mine.size()) >= g.max; }
 float radius() { return g_cfg.npcRadius; }
+// Whether another player (sharing or not) is near enough to a place to see a person there.
+bool nearOther(const float at[3]) { return npcowner::nearAny(g.players, at, g_cfg.npcRadius + npcowner::kMargin); }
+// At the cap with another player in range: the game makes no more people of its own (they could not be shared).
+bool fullNearOther() { return active() && full() && npcowner::nearAny(g.players, g.myPos, 2.0f * (g_cfg.npcRadius + npcowner::kMargin)); }
 
 // Who shares people, and where they are: a player who owns a shared person lately (an older game shares none).
 void lookAtSharers(uint64_t now) {
@@ -109,11 +114,14 @@ void lookAtSharers(uint64_t now) {
         if (rm.kind == ENTITY_PED && !rm.left && rm.owner && static_cast<int>(rm.owner) != g_myId) g.sharers.saw(rm.owner, now);
     g.sharers.forget(now);
     g.others.clear();
+    g.players.clear();
     for (auto& [id, rm] : g_remotes) {
-        if (rm.kind != ENTITY_PLAYER || id == kMirrorId || rm.stale || rm.samples.empty() || !g.sharers.is(id, now)) continue;
+        if (rm.kind != ENTITY_PLAYER || id == kMirrorId || rm.stale || rm.samples.empty()) continue;
         npcowner::Sharer s;
         s.id = id;
         std::memcpy(s.pos, rm.samples.back().second.pos, sizeof s.pos);
+        g.players.push_back(s);
+        if (!g.sharers.is(id, now)) continue;
         g.others.push_back(s);
         if (static_cast<int>(id) < g_myId && g.yieldSaid.insert(id).second)
             logf("npcs: player %u shares people too and has the lower id: where its area meets ours, its game makes the "
@@ -172,6 +180,7 @@ void hello() {
     for (auto& [id, rm] : g_remotes) rm.npcReaction = REACT_NONE;
     g.sharers = npcowner::Sharers{};
     g.others.clear();
+    g.players.clear();
     g.yieldSaid.clear();
     g.active = false;
     g.damage = false;
@@ -418,6 +427,10 @@ void scan(Ped me, uint64_t now) {
         if (!population::entityPos(p, x, y, z)) continue;
         float d2 = (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z);
         if (d2 <= r2) close.push_back({d2, p, {x, y, z}});
+        else {
+            const float pos[3] = {x, y, z};
+            if (nearOther(pos)) close.push_back({d2, p, {x, y, z}});  // past our range, but another player sees it
+        }
     }
     std::sort(close.begin(), close.end(), [](const Near& a, const Near& b) { return a.d2 < b.d2; });
     constexpr int kYieldDeletes = 16;  // the game's own people removed a scan where another game makes them
@@ -425,7 +438,11 @@ void scan(Ped me, uint64_t now) {
     for (const Near& n : close) {
         uintptr_t p = n.p;
         bool yield = yieldsAt(n.pos[0], n.pos[1], n.pos[2]);
-        if (yield ? deletes >= kYieldDeletes : full()) continue;
+        // Not sharable (past our range or the cap): near another player it would stand on our screen only, so it
+        // goes; with no one near it stays the game's own.
+        bool spare = !yield && (n.d2 > r2 || full());
+        if (spare && !nearOther(n.pos)) continue;
+        if ((yield || spare) && deletes >= kYieldDeletes) continue;
         Entity ref;
         if (!clearworld::refOf(p, ref)) continue;
         bool mission = false, player = false;
@@ -435,9 +452,9 @@ void scan(Ped me, uint64_t now) {
             g.notOurs[p] = now + 5000;
             continue;
         }
-        if (yield) {  // the game's own person where another game makes the people: its copy is there instead
+        if (yield || spare) {  // another game's place (its copy is there instead), or unshared near a player
             ++deletes;
-            if (clearworld::guardedDelete(ref, false) && !ENTITY::DOES_ENTITY_EXIST(ref)) ++g.yieldedDeleted;
+            if (clearworld::guardedDelete(ref, false) && !ENTITY::DOES_ENTITY_EXIST(ref)) ++(yield ? g.yieldedDeleted : g.unsharedRemoved);
             else {
                 ++g.yieldFailed;
                 g.notOurs[p] = now + 5000;
@@ -694,6 +711,10 @@ void step(Ped me, uint64_t now) {
         if (g.yieldedOut || g.yieldedDeleted || g.yieldFailed)
             logf("npcs: where a lower id makes the people: %d of ours dropped, %d of the game's own removed, %d not removed "
                  "(%zu sharing players near)", g.yieldedOut, g.yieldedDeleted, g.yieldFailed, g.others.size());
+        if (g.unsharedRemoved)
+            logf("npcs: %d of the game's own people near another player removed: past the shared cap or our range, so "
+                 "they would have stood on our screen only", g.unsharedRemoved);
+        g.unsharedRemoved = 0;
         g.saidAt = now;
         g.claimed = g.dropped = g.deaths = g.outfitsSent = g.outfitsFailed = g.refsSent = 0;
         g.yieldedOut = g.yieldedDeleted = g.yieldFailed = 0;
