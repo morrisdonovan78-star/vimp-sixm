@@ -39,6 +39,7 @@ struct State {
     int beforePeds = 0, beforeVehs = 0;  // within 150 m just before a clear, for "cleared: N fewer"
     bool oneSecLogged = true;
     bool roadsOff = false;
+    bool pedsYield = false, carsYield = false;  // where we stand is another game's to fill (step)
 } g;
 
 // Our ped's position inside its entity: three floats within 0.5 m of our coordinates, either in the entity itself
@@ -235,9 +236,22 @@ void step(Ped me, uint64_t now) {
     }
     bool ourPeds = !(freeroam::g.on && freeroam::g.peds >= 0);
     bool ourCars = !(freeroam::g.on && freeroam::g.cars >= 0);
+    // Where we stand is another game's to fill (SIX M): its people and cars are shown here as copies, and ours there
+    // are removed as they appear. The game was still told to make them, so it made and lost about 1,500 people a
+    // minute beside another player (a 19-12 log): people popping in and out, and frames spent on nothing. It makes
+    // none here while that lasts; past the other game's range ours come back as before.
+    Vector3 here = me.valid() ? ENTITY::GET_ENTITY_COORDS(me, FALSE) : vec(0, 0, 0);
+    const bool pedsYield = me.valid() && npcsync::active() && npcsync::yieldsAt(here.x, here.y, here.z);
+    const bool carsYield = me.valid() && trafficsync::active() && trafficsync::yieldsAt(here.x, here.y, here.z);
+    if (pedsYield != g.pedsYield || carsYield != g.carsYield) {
+        logf("population: here is %s game's to fill: the game makes %s people and %s cars of its own here",
+             (pedsYield || carsYield) ? "another" : "our", pedsYield ? "no" : "its", carsYield ? "no" : "its");
+        g.pedsYield = pedsYield;
+        g.carsYield = carsYield;
+    }
     if (ourPeds) {
         // Sharing people with the server (npcsync.h): the game makes them again, npc_density of its usual number.
-        float d = npcsync::active() ? g_cfg.npcDensity : 0.0f;
+        float d = npcsync::active() && !pedsYield ? g_cfg.npcDensity : 0.0f;
         PED::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME(d);
         PED::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME(d);
         vh::invoke<void>(0x1DF591DA54F2AAC0ull, d);  // _SET_WANDERING_PED_DENSITY_MULTIPLIER_THIS_FRAME (rage.tools)
@@ -249,8 +263,8 @@ void step(Ped me, uint64_t now) {
         g_empty.sphere = -1;
     }
     if (ourCars) {
-        float vd = trafficsync::drivenActive() ? 0.5f : 0.0f;
-        float pd = trafficsync::parkedActive() ? 0.5f : 0.0f;
+        float vd = trafficsync::drivenActive() && !carsYield ? 0.5f : 0.0f;
+        float pd = trafficsync::parkedActive() && !carsYield ? 0.5f : 0.0f;
         VEHICLE::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(vd);
         VEHICLE::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(vd);
         VEHICLE::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(pd);

@@ -142,8 +142,11 @@ void step(Ped me, uint64_t now) {
         for (Seen& s : g_seen)
             if (dist2(s.p, p) < (s.theirs ? kTheirsM * kTheirsM : kSameM * kSameM)) same = &s;
         if (same) {
-            if (!same->theirs) same->t = now;  // the same one, still going
-            else if (!same->counted) {
+            // The same one, still going. Someone else's too (SIX M): it was forgotten kTheirsMs after it was shown,
+            // while a burning wreck was still there, so it was told back as ours, shown again in the first game, told
+            // back... every 3 s until one game froze. Seen again, it stays theirs for as long as it lasts.
+            same->t = now;
+            if (same->theirs && !same->counted) {
                 same->counted = true;
                 ++g_skipped;
             }
