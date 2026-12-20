@@ -945,7 +945,7 @@ void dress(uint16_t net, Copy& c, uint32_t want, bool listed, uint64_t now) {
     if (!applyPreset(c.v, want)) {
         g_look = 0;
         logf("veh look: off: _APPLY_VEHICLE_PRESET_BY_HASH failed (guarded)");
-    }
+    } else deformationsync::invalidate(net, now);
 }
 
 // Who gets in or out, for each copy: its doors are the animation's until 3 s after.
@@ -1035,6 +1035,7 @@ void repairAndBreak(uint16_t net, Copy& c, const vehstate::State& want, uint64_t
                 logf("veh state: parts off: a vehicle setter failed (guarded)");
                 return;
             }
+            if (repair) deformationsync::invalidate(net, now);
             if (repair) {
                 std::memcpy(c.have.parts, vehstate::State{}.parts, sizeof to);
                 c.partsAfter = now + 100;

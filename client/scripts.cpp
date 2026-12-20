@@ -1899,6 +1899,33 @@ int h_nui_has_page(lua_State* L) {
     return 1;
 }
 
+// Garage storage uses the same opaque VDF1 bytes as the built-in vehicle sync.
+int l_get_vehicle_deformation(lua_State* L) {
+    Entity v = entityOf(luaL_checkinteger(L, 1));
+    std::string bytes;
+    if (const char* reason = g_env.getDeformation ? g_env.getDeformation(v, bytes) : "not available") {
+        lua_pushnil(L);
+        lua_pushstring(L, reason);
+        return 2;
+    }
+    lua_pushlstring(L, bytes.data(), bytes.size());
+    return 1;
+}
+
+int l_set_vehicle_deformation(lua_State* L) {
+    const Entity v = entityOf(luaL_checkinteger(L, 1));
+    size_t size = 0;
+    luaL_checktype(L, 2, LUA_TSTRING);
+    const char* data = luaL_checklstring(L, 2, &size);
+    if (const char* error = g_env.setDeformation ? g_env.setDeformation(v, data, size) : "not available") {
+        lua_pushboolean(L, 0);
+        lua_pushstring(L, error);
+        return 2;
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 // ---- entities the game makes over a few frames (CreateVehicle), and what takes pointers ---------------
 int h_spawn_vehicle(lua_State* L) {
     if (!g_env.askVehicle) { lua_pushnil(L); return 1; }
@@ -2462,6 +2489,8 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
         {"GetVimpWallet", l_wallet}, {"AddVimpWallet", l_add_wallet},
         {"SetVimpScenes", l_set_scenes}, {"GetVimpScenes", l_scenes},
         {"SetGamePadBlocked", l_block_pad},
+        {"GetVehicleDeformationData", l_get_vehicle_deformation},
+        {"SetVehicleDeformationData", l_set_vehicle_deformation},
     };
     for (const auto& f : drawFns) {
         lua_pushlightuserdata(L, raw);

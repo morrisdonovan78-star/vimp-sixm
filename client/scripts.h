@@ -38,6 +38,8 @@ struct Env {
     // refused. Its result: 0 still being made, 1 made (in `out`), -1 the game would not make it.
     int (*askVehicle)(uint64_t model, float x, float y, float z, float heading) = nullptr;
     int (*vehicleResult)(int ticket, Entity* out) = nullptr;
+    const char* (*getDeformation)(Entity vehicle, std::string& out) = nullptr;
+    const char* (*setDeformation)(Entity vehicle, const char* data, size_t size) = nullptr;
     // CreateObject: the same for a prop (made frozen where it is asked; `dynamic` false keeps it frozen).
     int (*askObject)(uint64_t model, float x, float y, float z, bool dynamic) = nullptr;
     int (*objectResult)(int ticket, Entity* out) = nullptr;
