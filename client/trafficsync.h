@@ -93,7 +93,7 @@ inline void lookAtSharers(uint64_t now) {
 }
 
 // Whether another player is near enough to a place to see or hit a car there (its traffic range and the keep margin).
-inline bool nearOther(float x, float y, float z) {
+bool nearOther(float x, float y, float z) {
     const float at[3] = {x, y, z};
     return npcowner::nearAny(g.players, at, g_cfg.trafficRadius + kKeepMargin);
 }
@@ -322,23 +322,11 @@ inline void step(Ped me, uint64_t now) {
             auto& sv = it->second;
             float x = 0, y = 0, z = 0;
             bool same = resolveEntity(&sv.ref) == sv.ptr && ENTITY::DOES_ENTITY_EXIST(sv.ref);
+            // SIX M: nothing is removed. One of ours stays shared while it is in our range or another player can see
+            // it; where another game makes the cars it stays too (shared, so both screens show it).
             bool inReach = same && population::entityPos(sv.ptr, x, y, z) &&
-                           (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z) <= out2;
+                           ((x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z) <= out2 || nearOther(x, y, z));
             bool unanswered = !sv.net && now - sv.claimedAt > 10000;
-            if (inReach && yieldsAt(x, y, z)) {  // another game makes the cars here: ours goes, its copy stays
-                if (sv.net) {
-                    Item gi;
-                    gi.kind = ITEM_GONE;
-                    gi.net = sv.net;
-                    g_relSend.push(gi);
-                }
-                Vehicle v = sv.ref;
-                g.byPtr.erase(sv.ptr);
-                it = g.mine.erase(it);
-                ++g.yieldedOut;
-                if (!removeCar(v)) ++g.yieldFailed;
-                continue;
-            }
             if (!same || !inReach || unanswered) {
                 if (sv.net) {
                     if (same && !inReach && g.handover) {
@@ -374,8 +362,6 @@ inline void step(Ped me, uint64_t now) {
                 if (uintptr_t p = resolveEntity(&v)) skip.insert(p);
         }
         const float r2 = g_cfg.trafficRadius * g_cfg.trafficRadius;
-        constexpr int kYieldDeletes = 12;  // the game's own cars removed a scan (another game's place, or unshared near a player)
-        int deletes = 0;
         // The game's own cars within our range, and any further off that another player is near; nearest first, so
         // the cap keeps the cars closest to us and anything removed is the furthest.
         struct Near { float d2; uintptr_t ptr; float x, y, z; };
@@ -396,29 +382,15 @@ inline void step(Ped me, uint64_t now) {
             if (!clearworld::refOf(ptr, ref) || !ENTITY::DOES_ENTITY_EXIST(ref)) continue;
             bool isMission = false;
             if (!guardedIsMissionVeh(ref, isMission) || isMission) continue;
-            if (yieldsAt(x, y, z)) {
-                if (deletes >= kYieldDeletes) continue;
-                ++deletes;
-                if (removeCar(ref)) ++g.yieldedDeleted;
-                else ++g.yieldFailed;
-                continue;
-            }
             Entity driver = pedInSeat(ref, -1);
             bool hasDriver = driver.valid() && ENTITY::DOES_ENTITY_EXIST(driver);
             uint8_t k = hasDriver ? TRAFFIC_DRIVEN : TRAFFIC_PARKED;
             const bool kindOn = k == TRAFFIC_DRIVEN ? g.drivenOk : g.parkedOk;
             const bool capped = k == TRAFFIC_DRIVEN ? driven >= g.maxDriven : parked >= g.maxParked;
             if (!kindOn) continue;  // this kind is not shared on this server at all
-            if (n.d2 > r2 || capped) {
-                // Not sharable (past our range or the cap): near another player it would stand on our screen only,
-                // a car they cannot see and we can hit, so it goes; with no one near it stays the game's own.
-                const bool seen = nearOther(x, y, z);
-                if (seen) ++g.unsharedSeen;
-                if (deletes < kYieldDeletes && seen) {
-                    ++deletes;
-                    if (removeCar(ref)) ++g.unsharedRemoved;
-                    else ++g.yieldFailed;
-                }
+            if (capped) {
+                // SIX M: nothing is removed. At the cap it stays the game's own (counted when another player is near).
+                if (nearOther(x, y, z)) ++g.unsharedSeen;
                 continue;
             }
             uint16_t local = static_cast<uint16_t>(kLocalTrafficBase + g.nextLocal);

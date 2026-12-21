@@ -389,14 +389,12 @@ void scan(Ped me, uint64_t now) {
         Mine& m = it->second;
         float x = 0, y = 0, z = 0;
         bool same = resolveEntity(&m.ref) == m.ptr && ENTITY::DOES_ENTITY_EXIST(m.ref);
-        bool inReach = same && population::entityPos(m.ptr, x, y, z) &&
-                    (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z) <= out2;
-        if (inReach && yieldsAt(x, y, z)) {  // another game makes the people here: ours goes, its copy stays
-            Entity ref = m.ref;
-            drop(it++);
-            ++g.yieldedOut;
-            if (!clearworld::guardedDelete(ref, false)) ++g.yieldFailed;
-            continue;
+        // SIX M: nothing is removed. One of ours stays shared while it is in our range or another player can see it;
+        // where another game makes the people it stays too (shared, so both screens show it).
+        bool inReach = false;
+        if (same && population::entityPos(m.ptr, x, y, z)) {
+            const float pos[3] = {x, y, z};
+            inReach = (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z) <= out2 || nearOther(pos);
         }
         bool inCar = same && ridesUnshared(m.ref);
         // A CLAIM the server never answered (past its limit, say): its place is freed.
@@ -433,17 +431,14 @@ void scan(Ped me, uint64_t now) {
         }
     }
     std::sort(close.begin(), close.end(), [](const Near& a, const Near& b) { return a.d2 < b.d2; });
-    constexpr int kYieldDeletes = 16;  // the game's own people removed a scan where another game makes them
-    int deletes = 0;
     for (const Near& n : close) {
         uintptr_t p = n.p;
-        bool yield = yieldsAt(n.pos[0], n.pos[1], n.pos[2]);
-        // Not sharable (past our range or the cap): near another player it would stand on our screen only, so it
-        // goes; with no one near it stays the game's own.
-        bool spare = !yield && (n.d2 > r2 || full());
-        if (spare && !nearOther(n.pos)) continue;
-        if (spare) ++g.unsharedSeen;
-        if ((yield || spare) && deletes >= kYieldDeletes) continue;
+        // SIX M: nothing is removed. In our range, or where another player can see it, it is shared while there is
+        // room; at the cap it stays the game's own (counted when another player is near).
+        if (full()) {
+            if (nearOther(n.pos)) ++g.unsharedSeen;
+            continue;
+        }
         Entity ref;
         if (!clearworld::refOf(p, ref)) continue;
         bool mission = false, player = false;
@@ -451,15 +446,6 @@ void scan(Ped me, uint64_t now) {
             ridesUnshared(ref) ||
             ENTITY::IS_ENTITY_DEAD(ref)) {
             g.notOurs[p] = now + 5000;
-            continue;
-        }
-        if (yield || spare) {  // another game's place (its copy is there instead), or unshared near a player
-            ++deletes;
-            if (clearworld::guardedDelete(ref, false) && !ENTITY::DOES_ENTITY_EXIST(ref)) ++(yield ? g.yieldedDeleted : g.unsharedRemoved);
-            else {
-                ++g.yieldFailed;
-                g.notOurs[p] = now + 5000;
-            }
             continue;
         }
         uint16_t local = static_cast<uint16_t>(kLocalBase + g.nextLocal);

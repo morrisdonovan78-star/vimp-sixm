@@ -114,9 +114,13 @@ void count(Ped me, const char* when) {
 }
 
 // VI's own switches for traffic; guarded (verified in ViceHook sdk/inc/natives.h).
+// SIX M: DISABLE_AMBIENT_ROAD_POPULATION(FALSE, FALSE) does not undo a DISABLE(TRUE, TRUE): the game has its own
+// ENABLE_AMBIENT_ROAD_POPULATION (0x1ADD715E436F420B, no arguments; docs/natives-named.json). Called with FALSE, the
+// roads stayed empty for the whole session once the startup had switched them off ("sharing 0 driven" in every log).
 bool guardedRoads(bool disable) {
     __try {
-        vh::invoke<void>(0x577DA37A39233D5Cull, disable ? TRUE : FALSE, disable ? TRUE : FALSE);  // DISABLE_AMBIENT_ROAD_POPULATION
+        if (disable) vh::invoke<void>(0x577DA37A39233D5Cull, TRUE, TRUE);  // DISABLE_AMBIENT_ROAD_POPULATION
+        else vh::invoke<void>(0x1ADD715E436F420Bull);                       // ENABLE_AMBIENT_ROAD_POPULATION
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -148,6 +152,7 @@ bool guardedGenerators(bool on) {
     hi.x = hi.y = 30000.0f, hi.z = 5000.0f;
     __try {
         vh::invoke<void>(kGeneratorsInArea, lo, hi, on ? TRUE : FALSE, FALSE);
+        if (on) vh::invoke<void>(0x775FD3DBC2A69191ull);  // SET_ALL_VEHICLE_GENERATORS_ACTIVE: the game's own "all back on"
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -266,8 +271,9 @@ void step(Ped me, uint64_t now) {
     }
     if (ourCars) {
         const bool carsFull = trafficsync::fullNearOther();  // SIX M: as people above
-        float vd = trafficsync::drivenActive() && !carsYield && !carsFull ? 0.5f : 0.0f;
-        float pd = trafficsync::parkedActive() && !carsYield && !carsFull ? 0.5f : 0.0f;
+        // SIX M: npc_density for cars too (it was 0.5 here, on top of the game's own traffic setting).
+        float vd = trafficsync::drivenActive() && !carsYield && !carsFull ? g_cfg.npcDensity : 0.0f;
+        float pd = trafficsync::parkedActive() && !carsYield && !carsFull ? g_cfg.npcDensity : 0.0f;
         VEHICLE::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(vd);
         VEHICLE::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(vd);
         VEHICLE::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(pd);
@@ -278,7 +284,7 @@ void step(Ped me, uint64_t now) {
         }
         if (trafficsync::drivenActive() && g.roadsOff) {
             g.roadsOff = false;
-            logf("population: driven traffic is shared: DISABLE_AMBIENT_ROAD_POPULATION(FALSE) %s",
+            logf("population: driven traffic is shared: ENABLE_AMBIENT_ROAD_POPULATION %s",
                  guardedRoads(false) ? "called" : "failed (guarded)");
         }
         if (!trafficsync::drivenActive() && !trafficsync::parkedActive()) {

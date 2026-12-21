@@ -292,8 +292,20 @@ void probe(Ped me, uint64_t now) {
     }
 }
 
+uint64_t g_pageUntil = 0;  // disable_phone=3: the game's phone stays away until then (a page was open)
+bool g_pageWas = false;
+
 void step(Ped me, uint64_t now) {
-    keyfilter::step(g_phoneKeys, g_phoneOff, now);
+    // disable_phone=3: only while a page holds the mouse, and 1 s after (its closing press is not the game's).
+    bool page = nui::focused();
+    if (page) g_pageUntil = now + 1000;
+    if (g_phoneWhilePage && page != g_pageWas) {
+        logf("phone: a page %s: the game's phone %s", page ? "holds the mouse" : "let go of the mouse",
+             page ? "is kept away while it is open" : "works again in 1 s");
+    }
+    g_pageWas = page;
+    const bool off = g_phoneOff && (!g_phoneWhilePage || page || now < g_pageUntil);
+    keyfilter::step(g_phoneKeys, off, now);
     if (GetTickCount64() < keyfilter::g_escHideUntil.load(std::memory_order_relaxed)) {
         static const uint32_t kPause = joaat("INPUT_FRONTEND_PAUSE"), kPauseAlt = joaat("INPUT_FRONTEND_PAUSE_ALTERNATE");
         static bool broken = false;
@@ -302,7 +314,7 @@ void step(Ped me, uint64_t now) {
             logf("pause: DISABLE_CONTROL_ACTION faulted (guarded): the pad's pause is not kept from the game");
         }
     }
-    int keysNow = g_phoneOff ? static_cast<int>(g_phoneKeys.size()) : 0;
+    int keysNow = off ? static_cast<int>(g_phoneKeys.size()) : 0;
     if (keysNow != g_lastSaidKey) {
         std::string names;
         char one[8];
@@ -319,7 +331,7 @@ void step(Ped me, uint64_t now) {
     g_keptSaid = kept;
     if (g_broken) return;
     probe(me, now);
-    if (g_phoneOff && g_phoneActionOn) {
+    if (off && g_phoneActionOn) {
         if (!guardedDisable(g_phoneAction)) {
             logf("phone: DISABLE_CONTROL_ACTION failed; phone_action is left alone");
             g_phoneActionOn = false;
@@ -327,8 +339,8 @@ void step(Ped me, uint64_t now) {
             logf("phone: action 0x%08X disabled every frame (phone_action)", g_phoneAction);
             g_lastSaidAction = g_phoneAction;
         }
-    } else if (!g_phoneOff && g_lastSaidAction != -1) {
-        logf("phone: not disabled (disable_phone=0)");
+    } else if (!off && g_lastSaidAction != -1) {
+        if (!g_phoneWhilePage) logf("phone: not disabled (disable_phone=0)");
         g_lastSaidAction = -1;
     } else if (g_phoneOff && !g_said && g_phoneKeys.empty() && !g_phoneActionOn) {
         logf("phone: disable_phone=1 but neither phone_key nor phone_action is set: nothing disabled");

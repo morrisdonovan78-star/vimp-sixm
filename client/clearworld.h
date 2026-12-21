@@ -54,7 +54,7 @@ struct Job {
     std::vector<Target> list;
     size_t at = 0;
     int deleted = 0, failed = 0, gone = 0, occupied = 0;
-    int skipOwn = 0, skipRemote = 0, skipMission = 0, skipPlayer = 0, skipFar = 0, skipBad = 0, skipShared = 0;
+    int skipOwn = 0, skipRemote = 0, skipMission = 0, skipPlayer = 0, skipFar = 0, skipBad = 0, skipShared = 0, skipAlone = 0;
     int beforePeds = 0, beforeVehs = 0;
     uint64_t doneAt = 0;  // the "after" count 1 s later
     bool afterSaid = true;
@@ -67,9 +67,10 @@ bool g_refBroken = false;
 // world_sweep's totals, said every 60 s.
 struct Sweep {
     uint64_t last = 0, saidAt = 0;
-    int runs = 0, peds = 0, cars = 0, failed = 0, failSaid = 0;
+    int runs = 0, peds = 0, cars = 0, failed = 0, failSaid = 0, alone = 0;
     bool startSaid = false;
 } g_sweep;
+
 
 bool guardedMakeRef(uintptr_t obj, Entity& out) {
     out = Entity{};
@@ -208,6 +209,12 @@ bool start(Ped me, bool peds, bool cars, const char* why, float radius = kRadius
                 ++(ours.count(p) ? j.skipOwn : j.skipRemote);
                 continue;
             }
+            // SIX M: sharing people or traffic, a world sweep removes nothing: what another player can see is shared
+            // (npcsync.h, trafficsync.h), and the rest of the world stays full.
+            if (quiet && (npcsync::active() || trafficsync::active())) {
+                ++j.skipAlone;
+                continue;
+            }
             // Sharing people (npcsync.h) / traffic (trafficsync.h): a world sweep leaves what we share, and
             // ambient candidates while we still have room to claim them.
             bool sharing = quiet && type == 3 && npcsync::active();
@@ -278,6 +285,7 @@ bool start(Ped me, bool peds, bool cars, const char* why, float radius = kRadius
                  j.skipOwn, j.skipRemote, j.skipMission, j.skipPlayer);
         }
     }
+    if (quiet) g_sweep.alone += j.skipAlone;
     j.on = true;
     g = std::move(j);
     if (g.list.empty()) {
@@ -314,7 +322,7 @@ struct NewPeds {
     std::unordered_set<uintptr_t> seen;
     std::vector<uintptr_t> waiting;   // new ones not looked at yet (over kNewPerFrame)
     uint64_t saidAt = 0;
-    int deleted = 0, kept = 0, failed = 0, failSaid = 0;
+    int deleted = 0, kept = 0, failed = 0, failSaid = 0, alone = 0;
     bool startSaid = false;
 } g_new;
 
@@ -359,6 +367,11 @@ void newPedsStep(Ped me, uint64_t now) {
                 ++g_new.kept;
                 continue;
             }
+            // SIX M: sharing people or traffic, nothing is removed (see start()).
+            if (npcsync::active() || trafficsync::active()) {
+                ++g_new.alone;
+                continue;
+            }
             Entity ref;
             if (!refOf(p, ref)) {
                 ++g_new.kept;
@@ -388,12 +401,12 @@ void newPedsStep(Ped me, uint64_t now) {
         g_new.waiting.erase(g_new.waiting.begin(), g_new.waiting.begin() + static_cast<std::ptrdiff_t>(i));
     }
     if (now - g_new.saidAt >= 60000) {
-        if (g_new.deleted || g_new.failed)
+        if (g_new.deleted || g_new.failed || g_new.alone)
             logf("world sweep new: %d new people deleted as they appeared in the last %llu s (%d kept: ours, players' or "
-                 "shared; %d failed; %zu waiting)", g_new.deleted, (unsigned long long)((now - g_new.saidAt) / 1000), g_new.kept,
-                 g_new.failed, g_new.waiting.size());
+                 "shared; %d left alone: sharing; %d failed; %zu waiting)", g_new.deleted,
+                 (unsigned long long)((now - g_new.saidAt) / 1000), g_new.kept, g_new.alone, g_new.failed, g_new.waiting.size());
         g_new.saidAt = now;
-        g_new.deleted = g_new.kept = g_new.failed = 0;
+        g_new.deleted = g_new.kept = g_new.failed = g_new.alone = 0;
     }
 }
 
@@ -480,12 +493,12 @@ void step(Ped me, uint64_t now) {
             start(me, peds, cars, "world_sweep", g_cfg.worldSweepRadius, true);
         }
         if (now - g_sweep.saidAt >= 60000) {
-            if (g_sweep.peds || g_sweep.cars || g_sweep.failed)
-                logf("world sweep: deleted %d people and %d cars within %.0f m in the last %llu s (%d sweeps, %d failed)",
-                     g_sweep.peds, g_sweep.cars, g_cfg.worldSweepRadius, (unsigned long long)((now - g_sweep.saidAt) / 1000),
-                     g_sweep.runs, g_sweep.failed);
+            if (g_sweep.peds || g_sweep.cars || g_sweep.failed || g_sweep.alone)
+                logf("world sweep: deleted %d people and %d cars within %.0f m in the last %llu s (%d sweeps, %d failed; "
+                     "%d left alone: sharing)", g_sweep.peds, g_sweep.cars, g_cfg.worldSweepRadius,
+                     (unsigned long long)((now - g_sweep.saidAt) / 1000), g_sweep.runs, g_sweep.failed, g_sweep.alone);
             g_sweep.saidAt = now;
-            g_sweep.peds = g_sweep.cars = g_sweep.failed = g_sweep.runs = 0;
+            g_sweep.peds = g_sweep.cars = g_sweep.failed = g_sweep.runs = g_sweep.alone = 0;
         }
     }
     if (g_cfg.clearWorldEvery > 0 && me.valid() && !DLC::GET_IS_LOADING_SCREEN_ACTIVE() && CAM::IS_SCREEN_FADED_IN()) {

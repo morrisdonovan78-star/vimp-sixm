@@ -366,6 +366,10 @@ struct Settings {
 // The game's phone (phone.h): disable_phone=1 keeps phone_key from the game (T: larp's dpad_up) and disables
 // control action phone_action (-1: not known yet); disable_phone=2 also puts the phone away when it comes out.
 bool g_phoneOff = true;
+// disable_phone=3 (SIX M): the game's phone is kept away only while a page holds the mouse (our phone, Battles,
+// Story) and for a moment after it closes (the press that closed it does not take the game's phone out); otherwise
+// it works as in the game.
+bool g_phoneWhilePage = false;
 bool g_phonePutAway = false;
 // phone_action: VI's controls are the joaat of V's names (the controls probe saw INPUT_PHONE = 0x4CF871D0 when the
 // phone came out, 2026-12-10 19:57); a name, 0x<hash>, a number, or -1 for none.
@@ -439,6 +443,7 @@ void step(Ped me, uint64_t now);
 namespace npcsync {  // below, after clearworld.h
 void hello();
 bool keepsNew(uintptr_t p, Ped me);
+bool nearOther(const float at[3]);
 bool yieldsAt(float x, float y, float z);
 bool damage();
 bool onBlob(uint8_t kind, const std::vector<uint8_t>& b);
@@ -489,6 +494,7 @@ bool parkedActive();
 bool shares(uintptr_t p);
 bool full();
 bool fullNearOther();
+bool nearOther(float x, float y, float z);
 float radius();
 }
 namespace population {
@@ -919,6 +925,7 @@ void loadSettings() {
         std::string dp = iniString("disable_phone", "1");
         g_phoneOff = dp != "0";
         g_phonePutAway = dp == "2";
+        g_phoneWhilePage = dp == "3";
         std::string pa = iniString("phone_action", "INPUT_PHONE");
         g_phoneActionOn = pa != "-1" && pa != "none" && !pa.empty();
         if (pa.rfind("0x", 0) == 0 || pa.rfind("0X", 0) == 0) g_phoneAction = static_cast<uint32_t>(std::strtoul(pa.c_str(), nullptr, 16));
