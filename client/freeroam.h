@@ -4,6 +4,9 @@
 // What it does, once the world is up:
 // - Asks the server where players start (INFO; the server's --spawn) and puts us there, once per start.
 //   freeroam_spawn=x,y,z[,heading] in vimp.ini wins over the server's.
+//   SIX M: freeroam_server_spawn=0 (play-online.ps1 sets it when the game starts from the player's own save): no
+//   move at all, each player starts where their save puts them, as in the story. Before, every player was moved to
+//   the server's one spawn point every launch, and the game's next autosave kept them there.
 // - No police: wanted level capped at 0 and cleared every second (freeroam_wanted=1 leaves it alone).
 // - Lists the game's script threads (hash of each) in vimp.log at start and whenever the list changes, so
 //   the story's scripts can be named; freeroam_kill=hash,hash,... ends those threads whenever they run. The story
@@ -24,7 +27,7 @@ struct State {
     bool wanted = false;               // freeroam_wanted=1: keep the police
     float peds = -1.0f, cars = -1.0f;  // density multipliers, -1: leave the game's
     std::vector<uint32_t> kill;        // script hashes to end
-    bool haveLocalSpawn = false;
+    bool haveLocalSpawn = false, serverSpawnOn = true;
     float spawn[4] = {};
     // the server's answer
     bool asked = false, answered = false, serverSpawn = false;
@@ -97,8 +100,10 @@ void load() {
         g.haveLocalSpawn = true;
         for (size_t k = 0; k < 4; ++k) g.spawn[k] = k < sp.size() ? sp[k] : 0.0f;
     }
+    g.serverSpawnOn = iniString("freeroam_server_spawn", "1") != "0";
     logf("freeroam: on (police %s, peds %.2f, cars %.2f, %zu scripts to end, looked for every %d ms, spawn %s)",
-         g.wanted ? "on" : "off", g.peds, g.cars, g.kill.size(), g.killMs, g.haveLocalSpawn ? "from vimp.ini" : "from the server");
+         g.wanted ? "on" : "off", g.peds, g.cars, g.kill.size(), g.killMs,
+         g.haveLocalSpawn ? "from vimp.ini" : g.serverSpawnOn ? "from the server" : "where your save puts you");
 }
 
 // INFO_REPLY (type 13): u64 t, u16 version, string name, u8 players, u8 max, u8 has spawn, [4 Ã— f32].
@@ -120,7 +125,7 @@ void onInfo(const uint8_t* b, size_t n) {
     if (!r.ok || g.answered) return;
     g.answered = true;
     logf("freeroam: server \"%s\" (%d/%d players)%s", name.c_str(), players, max, has ? "" : ", no spawn point");
-    if (has && !g.haveLocalSpawn) {
+    if (has && !g.haveLocalSpawn && g.serverSpawnOn) {
         g.serverSpawn = true;
         std::memcpy(g.spawn, s, sizeof s);
         logf("freeroam: spawn %.1f %.1f %.1f, heading %.0f", s[0], s[1], s[2], s[3]);
