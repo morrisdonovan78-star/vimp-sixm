@@ -15,6 +15,7 @@ mod jumptest;
 
 mod scenario;
 mod synctest;
+mod watch;
 
 use vimp_proto::blob;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -331,6 +332,54 @@ fn gait(vel: [f32; 3]) -> u8 {
 
 /// `--scenario car --for <player> [--name botcar] [--path line|circle|park] [--speed 5] [--drive 30] [--car-model 0x..] [--wait 300]`
 /// (and `--server`): one scripted bot (scenario.rs) instead of the walking ones.
+/// SIX M: `--watch <player> [--server a] [--name botwatch] [--seconds 120] [--hit N --hit-every 3 --damage 5]
+/// [--gun 0x..] [--hellos]`: see watch.rs.
+fn watch_args() -> Option<watch::Watch> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.iter().position(|a| a == "--watch")?;
+    let mut w = watch::Watch {
+        server: format!("127.0.0.1:{DEFAULT_PORT}").parse().unwrap(),
+        name: "botwatch".into(),
+        target: String::new(),
+        seconds: 120,
+        ped_model: DEFAULT_MODEL,
+        gun: 0x1B06_D571,
+        hits: 0,
+        hit_every_s: 3.0,
+        damage: 5,
+        hellos: false,
+        center: [0.0; 3],
+    };
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a == "--hellos" {
+            w.hellos = true;
+            continue;
+        }
+        let v = it.next().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--watch" => w.target = v,
+            "--center" => {
+                let p: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if p.len() < 3 {
+                    usage()
+                }
+                w.center = [p[0], p[1], p[2]];
+            }
+            "--server" => w.server = v.to_socket_addrs().ok().and_then(|mut i| i.next()).unwrap_or_else(|| usage()),
+            "--name" => w.name = v,
+            "--seconds" => w.seconds = v.parse().unwrap_or_else(|_| usage()),
+            "--hit" => w.hits = v.parse().unwrap_or_else(|_| usage()),
+            "--hit-every" => w.hit_every_s = v.parse().unwrap_or_else(|_| usage()),
+            "--damage" => w.damage = v.parse().unwrap_or_else(|_| usage()),
+            "--gun" => w.gun = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),
+            "--model" => w.ped_model = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),
+            _ => usage(),
+        }
+    }
+    Some(w)
+}
+
 fn scenario_args() -> Option<scenario::Scenario> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let i = args.iter().position(|a| a == "--scenario")?;
@@ -379,6 +428,9 @@ fn main() {
             println!("{}", lane.name());
         }
         return;
+    }
+    if let Some(w) = watch_args() {
+        std::process::exit(watch::run(w));
     }
     if let Some(s) = scenario_args() {
         std::process::exit(scenario::run(s));

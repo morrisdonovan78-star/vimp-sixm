@@ -4,6 +4,9 @@
 // What it does, once the world is up:
 // - Asks the server where players start (INFO; the server's --spawn) and puts us there, once per start.
 //   freeroam_spawn=x,y,z[,heading] in vimp.ini wins over the server's.
+//   SIX M: freeroam_story=1 (play-online.ps1 sets it when the game starts from the player's own save): the story
+//   stays. No story script is ended, the missions stay on the map and the pause map's Story list, the police are
+//   the game's: each player goes on with their own story on the live server, with everyone else around them.
 //   SIX M: freeroam_server_spawn=0 (play-online.ps1 sets it when the game starts from the player's own save): no
 //   move at all, each player starts where their save puts them, as in the story. Before, every player was moved to
 //   the server's one spawn point every launch, and the game's next autosave kept them there.
@@ -27,7 +30,7 @@ struct State {
     bool wanted = false;               // freeroam_wanted=1: keep the police
     float peds = -1.0f, cars = -1.0f;  // density multipliers, -1: leave the game's
     std::vector<uint32_t> kill;        // script hashes to end
-    bool haveLocalSpawn = false, serverSpawnOn = true;
+    bool haveLocalSpawn = false, serverSpawnOn = true, story = false;
     float spawn[4] = {};
     // the server's answer
     bool asked = false, answered = false, serverSpawn = false;
@@ -76,7 +79,8 @@ void load() {
     g.loaded = true;
     g.on = iniString("freeroam", "0") == "1";
     if (!g.on) return;
-    g.wanted = iniString("freeroam_wanted", "0") == "1";
+    g.story = iniString("freeroam_story", "0") == "1";
+    g.wanted = g.story || iniString("freeroam_wanted", "0") == "1";
     auto peds = floats(iniString("freeroam_peds", ""));
     auto cars = floats(iniString("freeroam_cars", ""));
     if (!peds.empty()) g.peds = peds[0];
@@ -85,6 +89,7 @@ void load() {
     // 02FF4AE9, the story's script of a game past the prologue (a save, VI:MP's base save). freeroam_kill adds to
     // them (a vimp.ini written by an older version names only the prologue).
     g.kill = {0xF024C932u, 0x02FF4AE9u};
+    if (g.story) g.kill.clear();  // SIX M: the story's own scripts run
     std::string kill = iniString("freeroam_kill", "");
     for (const char* p = kill.c_str(); *p;) {
         char* end = nullptr;
@@ -101,6 +106,7 @@ void load() {
         for (size_t k = 0; k < 4; ++k) g.spawn[k] = k < sp.size() ? sp[k] : 0.0f;
     }
     g.serverSpawnOn = iniString("freeroam_server_spawn", "1") != "0";
+    if (g.story) logf("freeroam: your story stays (freeroam_story=1): its scripts run, its missions stay on the map, police as in the story");
     logf("freeroam: on (police %s, peds %.2f, cars %.2f, %zu scripts to end, looked for every %d ms, spawn %s)",
          g.wanted ? "on" : "off", g.peds, g.cars, g.kill.size(), g.killMs,
          g.haveLocalSpawn ? "from vimp.ini" : g.serverSpawnOn ? "from the server" : "where your save puts you");
@@ -144,7 +150,7 @@ void scanScripts(Ped me, uint64_t now) {
     }
     // A mission's own script starts when the player comes near its blip, story script or not: one that starts within
     // kMissionRange of a mission blip joins the scripts to end. 71BD9CF7 starts everywhere, all the time; 5B5EEFFE is ours.
-    if (!g.storyAt.empty() && !g.threads.empty()) {
+    if (!g.story && !g.storyAt.empty() && !g.threads.empty()) {
         Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
         bool close = false;
         for (auto& b : g.storyAt) close = close || std::hypot(b.x - at.x, b.y - at.y) < kMissionRange;
@@ -446,7 +452,7 @@ void step(Ped me, uint64_t now) {
         CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE, 0);
     }
     if (!g.placed && (g.haveLocalSpawn || g.serverSpawn)) place(me, now);
-    if (now >= g.blipNext) {
+    if (!g.story && now >= g.blipNext) {
         g.blipNext = now + 2000;
         hideStoryBlips();  // first: it notes where the missions are before hideMissions() takes their blips
         hideMissions();
