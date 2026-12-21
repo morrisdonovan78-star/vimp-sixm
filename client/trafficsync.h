@@ -141,8 +141,8 @@ inline void hello() {
 inline bool onBlob(uint8_t kind, const std::vector<uint8_t>& b) {
     if (kind != KIND_HELLO_TRAFFIC) return false;
     if (b.size() < 3) return true;
-    g.maxDriven = std::min<int>(b[0], 48);
-    g.maxParked = std::min<int>(b[1], 48);
+    g.maxDriven = std::min<int>(b[0], 255);  // SIX M: the server's cap (a byte), was held at 48 here
+    g.maxParked = std::min<int>(b[1], 255);
     g.handover = (b[2] & 1) != 0;
     g.parkedOk = g.maxParked > 0 && (b[2] & 2) != 0;
     g.drivenOk = g.maxDriven > 0;

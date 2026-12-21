@@ -12,7 +12,9 @@ pub const TRAFFIC_PARKED: u8 = 2;
 
 pub const DEFAULT_TRAFFIC_MAX: usize = 12;
 pub const DEFAULT_PARKED_MAX: usize = 16;
-pub const MAX_TRAFFIC_CLAIMS: usize = 48;
+// SIX M: 128 (was 48): every car near a player is shared, so all players see the same traffic. HELLO_TRAFFIC carries
+// it as a byte (at most 255).
+pub const MAX_TRAFFIC_CLAIMS: usize = 128;
 
 #[derive(Debug, Default)]
 pub struct TrafficState {

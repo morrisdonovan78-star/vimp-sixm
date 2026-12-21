@@ -80,7 +80,8 @@ pub const PER_PACKET: usize = 27;
 pub const MAX_CLAIMS: usize = 16;
 /// People (ENTITY_PED) one player may share at once: vimp_npc_max, default and ceiling.
 pub const DEFAULT_NPC_CLAIMS: usize = 24;
-pub const MAX_NPC_CLAIMS: usize = 64;
+// SIX M: 160 (was 64): every person near a player is shared (HELLO_NPCS carries it as a byte, at most 255).
+pub const MAX_NPC_CLAIMS: usize = 160;
 /// The most poses of one entity a snapshot carries besides its newest (those that came since the last tick).
 pub const FRESH_KEPT: usize = 3;
 /// Chat: at most this many lines from one player in `CHAT_WINDOW_MS`.

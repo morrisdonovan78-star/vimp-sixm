@@ -1,0 +1,49 @@
+# SIX M: the Linux server only, from this source, for the SIX M server (a tag sixm-server-*). It builds and tests
+# vimp-server as release.yml does, and attaches the binary with its SHA-256 to a pre-release of that tag, so the
+# server can fetch it and check the hash. Not the official VI:MP; no game files.
+name: sixm-server
+
+on:
+  push:
+    tags: ['sixm-server-*']
+
+permissions:
+  contents: write
+
+jobs:
+  linux-server:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Build and test vimp-server
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=vimp
+        run: |
+          cargo build --release --locked -p vimp-server
+          cargo test --release --locked -q -p vimp-proto -p vimp-server
+          ./target/release/vimp-server --help | head -2 || true
+          echo "newest glibc symbol it needs: $(objdump -T target/release/vimp-server | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
+
+      - name: Attach to a pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out
+          cp target/release/vimp-server out/vimp-server-linux-x64
+          (cd out && sha256sum vimp-server-linux-x64 > vimp-server-linux-x64.sha256 && cat vimp-server-linux-x64.sha256)
+          gh release create "${{ github.ref_name }}" out/* --prerelease --title "SIX M server ${{ github.ref_name }}" \
+            --notes "Linux vimp-server built from this tag's source by the sixm-server workflow. Not the official VI:MP. No game files." \
+            --repo "${{ github.repository }}"
