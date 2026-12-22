@@ -64,6 +64,9 @@
 #include "personal.h"
 #include "voice.h"
 #include "pending.h"
+#include "oneworld.h"
+#include "headcheck.h"
+#include "ride.h"
 #include "pads.h"
 #include "vehstate.h"
 #include "pushask.h"
@@ -440,11 +443,13 @@ void reset();
 bool onBlob(uint8_t kind, const std::vector<uint8_t>& b, uint64_t now);
 void step(Ped me, uint64_t now);
 }
+bool letGo(Entity e, bool vehicle);  // below: a copy that is ours now goes back to the game
 namespace npcsync {  // below, after clearworld.h
 void hello();
 bool keepsNew(uintptr_t p, Ped me);
 bool nearOther(const float at[3]);
 bool yieldsAt(float x, float y, float z);
+float makePart();
 bool damage();
 bool onBlob(uint8_t kind, const std::vector<uint8_t>& b);
 bool onEntity(uint16_t net, uint16_t local);
@@ -488,6 +493,9 @@ void step(Ped me, uint64_t now);
 namespace trafficsync {
 bool active();
 bool yieldsAt(float x, float y, float z);
+float makePart();
+bool sharedCopy(uint16_t net);
+bool makeRoom(uint16_t owner, const float at[3]);
 void takenByUs(Vehicle v);
 bool drivenActive();
 bool parkedActive();
@@ -1396,6 +1404,7 @@ struct Remote {
     Ped lipsPed{};             // lipsFrame: the copy its mouth was last set on, and whether it was set talking
     bool lipsTalking = false;
     uint64_t nextSpawnTry = 0;
+    uint64_t heldSince = 0;    // since when its copy waits for not appearing right in front of us (holdInFront)
     int spawnFails = 0;
     uint64_t lastTask = 0;
     bool standing = false;
@@ -1507,6 +1516,7 @@ struct Remote {
     int carBoat = -1;                     // car_air: its model is a boat (-1 not asked)
     int carAirN = 0;                      // frames its height followed its pose (for the log)
     bool carPlaced = false;
+    ride::Angles ride;      // its angles while we sit in it (ride.h)
     bool carStill = false;  // at rest at its pose: left to its own physics (driveVehicle; hysteresis)
     // Animation sync (animsync.h).
     anim::MotionNode motion;           // its NODE_MOTION (an older client sends none), as it came: getting in acts on it
@@ -4102,6 +4112,34 @@ void deletePed(Remote& rm) {
     rm.ped = Ped{};
 }
 
+// SIX M: a copy the server handed to us (its player drove off) is our game's from now on: it walks or drives on by
+// itself, and the game may take it away once nobody is near, as any of its own. A copy has no will of its own: kept as
+// it was, its car would stand in the road for good.
+Entity pedInSeat(Vehicle v, int seat);
+bool letGo(Entity e, bool vehicle) {
+    __try {
+        Entity ref = e;  // the *_AS_NO_LONGER_NEEDED natives take the address of a reference, as DELETE_* do
+        ENTITY::SET_ENTITY_INVINCIBLE(e, FALSE);
+        if (vehicle) {
+            vh::invoke<void>(0xBE729DC69D64058Bull, reinterpret_cast<Any>(&ref));  // SET_VEHICLE_AS_NO_LONGER_NEEDED
+            return true;
+        }
+        PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(e, FALSE);
+        PED::SET_PED_CAN_RAGDOLL(e, TRUE);
+        const Vehicle v = vh::invoke<Entity>(0xE5D157829F6B52FEull, e, FALSE);  // GET_VEHICLE_PED_IS_USING
+        if (!v.valid()) {
+            TASK::CLEAR_PED_TASKS(e, FALSE, FALSE);
+            vh::invoke<void>(0xD8B095E444631F88ull, e, 10.0f, 10);  // TASK_WANDER_STANDARD
+        } else if (pedInSeat(v, -1) == e) {
+            vh::invoke<void>(0x62CC82FFB7FEBD6Aull, e, v, 13.0f, 786603u, FALSE);  // TASK_VEHICLE_DRIVE_WANDER: as traffic drives
+        }
+        vh::invoke<void>(0xC9AB631CDA6A22BDull, reinterpret_cast<Any>(&ref));  // SET_PED_AS_NO_LONGER_NEEDED
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // ---- stage 2: vehicles, weapons, health (remote side) ---------------------------------------
 Entity pedInSeat(Vehicle v, int seat) { return vh::invoke<Entity>(0x8F49AC9944BF22DDull, v, seat); }  // GET_PED_IN_VEHICLE_SEAT
 
@@ -4210,6 +4248,10 @@ const char* spotTaken(uint16_t id, const float at[3]) {
         float dx = c.x - at[0], dy = c.y - at[1], dz = c.z - at[2];
         return dx * dx + dy * dy + dz * dz < 3.0f * 3.0f;
     };
+    // SIX M: a car shared as traffic. Cars of one game stand beside each other there too, so they do here (3 m between
+    // centres kept every second car of a car park away); people beside it are not in its way.
+    const bool shared = trafficsync::sharedCopy(id);
+    const uint16_t owner = shared ? g_remotes[id].owner : 0;
     if (near3(ENTITY::GET_ENTITY_COORDS(PLAYER::PLAYER_PED_ID(), FALSE))) return "we stand there";
     // One of our own cars: after we joined again (a new session), the server may still hold our car under its old
     // id (kept, or handed to someone near) while we claim it anew; a copy of the old one would be made inside it.
@@ -4218,6 +4260,13 @@ const char* spotTaken(uint16_t id, const float at[3]) {
     for (auto& [oid, o] : g_remotes) {
         if (oid == id || !o.spawned || !ENTITY::DOES_ENTITY_EXIST(o.ped)) continue;
         if (o.kind == ENTITY_PLAYER && o.vehNet == id) continue;
+        if (shared) {
+            if (o.kind == ENTITY_PED || (o.kind == ENTITY_VEHICLE && o.owner == owner)) continue;
+            const Vector3 c = ENTITY::GET_ENTITY_COORDS(o.ped, FALSE);
+            const float oc[3] = {c.x, c.y, c.z};
+            if (oneworld::samePlace(oc, at, oneworld::kSameCarM)) return o.kind == ENTITY_VEHICLE ? "another car is there" : "a player stands there";
+            continue;
+        }
         if (near3(ENTITY::GET_ENTITY_COORDS(o.ped, FALSE))) return o.kind == ENTITY_VEHICLE ? "another car is there" : "a player stands there";
     }
     return nullptr;
@@ -4304,40 +4353,59 @@ struct SpawnJob {
     BOOL ok = FALSE;
     Entity out{};
     uint64_t asked = 0, done = 0;
-} g_job;
+};
+// SIX M: four at a time, each on a fiber of its own (spawnWorker makes the first; one car took 0.27 s, so a street of
+// another player's cars and people took most of a minute to come).
+constexpr int kJobs = 4;
+SpawnJob g_jobs[kJobs];
+
+SpawnJob* jobFor(uint16_t id) {
+    for (SpawnJob& j : g_jobs)
+        if (j.state && j.id == id) return &j;
+    return nullptr;
+}
+SpawnJob* freeJob() {
+    for (SpawnJob& j : g_jobs)
+        if (!j.state) return &j;
+    return nullptr;
+}
+// May a copy of `id` be asked for now: none of it under way, and a fiber free.
+bool mayAsk(uint16_t id) { return !jobFor(id) && freeJob(); }
 
 void askSpawn(uint16_t id, const Remote& rm, bool vehicle, uint64_t model, const float pos[3], float heading,
               uint64_t now) {
-    g_job = SpawnJob{};
-    g_job.state = 1;
-    g_job.id = id;
-    g_job.firstSeen = rm.firstSeen;
-    g_job.vehicle = vehicle;
-    g_job.player = rm.kind == ENTITY_PLAYER;
-    g_job.playerStamp = rm.playerSpawn;
-    g_job.model = model;
-    g_job.pos = vec(pos[0], pos[1], pos[2]);
-    g_job.heading = heading;
-    g_job.asked = now;
+    SpawnJob* j = freeJob();
+    if (!j) return;  // mayAsk was not asked: the next try finds one
+    *j = SpawnJob{};
+    j->id = id;
+    j->firstSeen = rm.firstSeen;
+    j->vehicle = vehicle;
+    j->player = rm.kind == ENTITY_PLAYER;
+    j->playerStamp = rm.playerSpawn;
+    j->model = model;
+    j->pos = vec(pos[0], pos[1], pos[2]);
+    j->heading = heading;
+    j->asked = now;
+    j->state = 1;
 }
 
-bool playerJobCurrent(const Remote& rm) {
-    return player_spawn::complete(g_job.playerStamp, rm.playerSpawn,
+bool playerJobCurrent(const SpawnJob& job, const Remote& rm) {
+    return player_spawn::complete(job.playerStamp, rm.playerSpawn,
                                    rm.kind == ENTITY_PLAYER && !rm.left && !rm.stale && !rm.spawned,
                                    true) == player_spawn::Outcome::adopt;
 }
 
-bool playerJobCancelled() {
-    auto f = g_remotes.find(g_job.id);
-    return f == g_remotes.end() || !playerJobCurrent(f->second);
+template <int I> bool playerJobCancelled() {
+    auto f = g_remotes.find(g_jobs[I].id);
+    return f == g_remotes.end() || !playerJobCurrent(g_jobs[I], f->second);
 }
 
 // The job's result for this remote: true and the job freed when it is there (ok, out, asked, done copied out).
 bool spawnResult(uint16_t id, const Remote& rm, SpawnJob& got) {
-    if (g_job.state != 3 || g_job.id != id ||
-        (g_job.player ? !playerJobCurrent(rm) : g_job.firstSeen != rm.firstSeen)) return false;
-    got = g_job;
-    g_job = SpawnJob{};
+    SpawnJob* j = jobFor(id);
+    if (!j || j->state != 3 || (j->player ? !playerJobCurrent(*j, rm) : j->firstSeen != rm.firstSeen)) return false;
+    got = *j;
+    *j = SpawnJob{};
     return true;
 }
 
@@ -4358,13 +4426,14 @@ player_spawn::Load preparePlayerModel(uint64_t model, uint64_t now) {
 }
 
 // Called by the worker, on its fiber.
-void spawnJobStep() {
+template <int I> void spawnJobStep() {
+    SpawnJob& g_job = g_jobs[I];
     if (g_job.state != 1) return;
     g_job.state = 2;
     Entity e{};
     char what[48];
     snprintf(what, sizeof what, "%s %u", g_job.vehicle ? "vehicle" : "player", g_job.id);
-    if (!waitModel(g_job.model, what, g_job.player ? playerJobCancelled : nullptr, &g_job.modelTimedOut)) g_job.ok = FALSE;
+    if (!waitModel(g_job.model, what, g_job.player ? playerJobCancelled<I> : nullptr, &g_job.modelTimedOut)) g_job.ok = FALSE;
     else
         g_job.ok = g_job.vehicle ? spawnVehicle(g_job.model, g_job.pos, g_job.heading, &e)
                                  : spawnPed(g_job.model, g_job.pos, g_job.heading, &e);
@@ -4374,12 +4443,12 @@ void spawnJobStep() {
 }
 
 // A made copy nobody is waiting for any more (its remote left): deleted, and the job freed.
-void spawnOrphans() {
+void spawnOrphan(SpawnJob& g_job) {
     if (g_job.state != 3) return;
     auto f = g_remotes.find(g_job.id);
     // A remote with no news (stale) takes no copy until its news comes again: its job would hold every other one.
     if (f != g_remotes.end() &&
-        (g_job.player ? playerJobCurrent(f->second)
+        (g_job.player ? playerJobCurrent(g_job, f->second)
                       : f->second.firstSeen == g_job.firstSeen && !f->second.spawned && !f->second.stale)) return;
     if (g_job.player)
         logf("player %u: discarded obsolete spawn (scope=%llu appearance=%llu life=%llu)", g_job.id,
@@ -4396,17 +4465,55 @@ void spawnOrphans() {
     }
     g_job = SpawnJob{};
 }
+void spawnOrphans() {
+    for (SpawnJob& j : g_jobs) spawnOrphan(j);
+}
+template <int I> void copyWorker() {
+    while (true) {
+        spawnJobStep<I>();
+        WAIT(0);
+    }
+}
+
+// A shared car or person that would appear right in front of us while we drive waits, 4 s at most (oneworld.h).
+bool holdInFront(Remote& rm, const float at[3], uint64_t now) {
+    static float lastPos[3] = {}, vel[3] = {};
+    static uint64_t lastT = 0;
+    const Vector3 c = ENTITY::GET_ENTITY_COORDS(PLAYER::PLAYER_PED_ID(), FALSE);
+    const float me[3] = {c.x, c.y, c.z};
+    if (now - lastT >= 200) {
+        const float dt = static_cast<float>(now - lastT) / 1000.0f;
+        for (int k = 0; k < 3; ++k) {
+            vel[k] = lastT && dt < 2.0f ? (me[k] - lastPos[k]) / dt : 0.0f;
+            lastPos[k] = me[k];
+        }
+        if (vel[0] * vel[0] + vel[1] * vel[1] > 120.0f * 120.0f) vel[0] = vel[1] = vel[2] = 0;  // put somewhere else
+        lastT = now;
+    }
+    if (!oneworld::popsInFront(me, vel, at)) {
+        rm.heldSince = 0;
+        return false;
+    }
+    if (!rm.heldSince) rm.heldSince = now;
+    return now - rm.heldSince < oneworld::kInFrontMaxMs;
+}
 
 // The remote's own model, never another one; never given up: every 3 s, then every 10 s after four failures and
 // every 30 s after eight. Not while someone stands where it goes.
 bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     SpawnJob got;
     if (!spawnResult(id, rm, got)) {
-        if (g_job.state) return false;  // one being made (this one or another): one at a time
+        if (!mayAsk(id)) return false;  // it is being made, or every fiber is busy
         if (!rm.haveInfo) return false;  // its model first
         Pose p;
         if (!poseAt(rm, renderTime(rm, now), p)) return false;
         float at[3] = {p.pos[0], p.pos[1], p.pos[2]};
+        const bool shared = trafficsync::sharedCopy(id);
+        if (shared && holdInFront(rm, at, now)) {
+            setState(id, rm, "waiting: right in front of us", now);
+            rm.nextSpawnTry = now + 200;
+            return false;
+        }
         if (const char* why = spotTaken(id, p.pos)) {
             // Beta 4b: a car whose owner stood beside it waited 84 s for a player joining late ("a player stands
             // there": its owner's copy) and only came when its owner got in. A remote player's copy at the spot: the
@@ -4431,7 +4538,13 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
             rm.nextSpawnTry = now + 500;
             return false;
         }
-        if (rm.spawnFails == 0) clearForCopy(id, p.pos);
+        if (shared) {
+            if (!trafficsync::makeRoom(rm.owner, p.pos)) {
+                setState(id, rm, "waiting: our own car is on its spot", now);
+                rm.nextSpawnTry = now + 500;
+                return false;
+            }
+        } else if (rm.spawnFails == 0) clearForCopy(id, p.pos);
         ++rm.spawnTries;
         char st[48];
         snprintf(st, sizeof st, "creating (try %d)", rm.spawnTries);
@@ -4655,6 +4768,27 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         if (h < 0.0f) h += 6.2831853f;
         ENTITY::SET_ENTITY_HEADING(rm.ped, h);
     };
+    // SIX M: the car we ride in: its angles follow its driver's every frame (ride.h).
+    static uint64_t rideAt = 0;
+    static Vehicle rideCar;
+    if (rideAt != now) {
+        rideAt = now;
+        rideCar = vh::invoke<Entity>(0xE5D157829F6B52FEull, PLAYER::PLAYER_PED_ID(), FALSE);  // GET_VEHICLE_PED_IS_USING
+    }
+    if (rideCar.valid() && rideCar == rm.ped && !resting && !snap && poseSpeed > 0.3f) {
+        if (!rm.ride.have) {  // from where it is now, not with a jerk
+            rm.ride.a[0] = rRot.x, rm.ride.a[1] = rRot.y, rm.ride.a[2] = rRot.z;
+            rm.ride.have = true;
+        }
+        const float dt = rm.carPrevT && now > rm.carPrevT ? static_cast<float>(now - rm.carPrevT) / 1000.0f : 0.033f;
+        const float want[3] = {p.rot[0], p.rot[1], p.heading};
+        ride::step(rm.ride, want, p.hasSpin ? p.spin[2] : 0.0f, dt);
+        vh::invoke<void>(0x0121BBE16337CEB2ull, rm.ped, vec(rm.ride.a[0], rm.ride.a[1], rm.ride.a[2]), 2, TRUE);  // SET_ENTITY_ROTATION
+        ++rm.car.rotSet;
+        rotOff = false;
+    } else {
+        rm.ride.have = false;
+    }
     if (rotOff) {
         bool localTilted = std::fabs(rRot.x) >= 0.04f || std::fabs(rRot.y) >= 0.04f;
         if (resting) {
@@ -5064,13 +5198,13 @@ bool holdDead(Remote& rm);
 
 bool trySpawn(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.spawned) return false;
-    if (rm.kind == ENTITY_VEHICLE) return now >= rm.nextSpawnTry || g_job.id == id ? trySpawnVehicle(id, rm, now) : false;
+    if (rm.kind == ENTITY_VEHICLE) return now >= rm.nextSpawnTry || jobFor(id) ? trySpawnVehicle(id, rm, now) : false;
     if (rm.kind == ENTITY_PED) {
         // A person someone shares: players' copies first, its own model only (no fallback: a crowd of our model).
-        if (!g_job.state && !npcsync::mayMake(rm)) return false;
+        if (!jobFor(id) && !npcsync::mayMake(rm)) return false;
         // S11: adopt a matching local ambient ped within 2.5 m instead of double-spawning.
         Ped adopted;
-        if (!g_job.state && npcsync::adoptAmbient(rm, adopted)) {
+        if (!jobFor(id) && now >= rm.nextSpawnTry && npcsync::adoptAmbient(rm, adopted)) {
             rm.ped = adopted;
             rm.spawned = true;
             rm.spawnedModel = rm.model;
@@ -5086,7 +5220,7 @@ bool trySpawn(uint16_t id, Remote& rm, uint64_t now) {
     } else if (rm.kind != ENTITY_PLAYER) return false;
     SpawnJob got;
     if (!spawnResult(id, rm, got)) {
-        if (now < rm.nextSpawnTry || (g_job.state && rm.kind != ENTITY_PLAYER)) return false;
+        if (now < rm.nextSpawnTry || (!mayAsk(id) && rm.kind != ENTITY_PLAYER)) return false;
         // Wait up to 2 s for the name and model; then go with ours.
         if (!rm.haveInfo && now - rm.firstSeen < 2000) return false;
         Pose p;
@@ -5105,13 +5239,17 @@ bool trySpawn(uint16_t id, Remote& rm, uint64_t now) {
                      rm.playerSpawn.useFallback() && model != g_cfg.model ? "try fallback" : "retry");
                 return false;
             case player_spawn::Load::ready:
-                if (g_job.state) return false;  // creation itself is still serialized
+                if (!mayAsk(id)) return false;  // it is being made, or every fiber is busy
                 break;
             }
         }
         // A shared person's copy waits while the reference pool is nearly full; a player's copy never does.
         if (rm.kind == ENTITY_PED && !newcars::refsFree(pending::kCopySpare, "a person's copy")) {
             rm.nextSpawnTry = now + 500;
+            return false;
+        }
+        if (rm.kind == ENTITY_PED && !rm.vehNet && holdInFront(rm, p.pos, now)) {
+            rm.nextSpawnTry = now + 200;
             return false;
         }
         setState(id, rm, "creating", now);
@@ -6979,7 +7117,7 @@ void spawnWorker() {
         if (g_carAsk && g_carMe.valid()) carStep(g_carMe);
         scriptCarStep();
         scriptPropStep();
-        spawnJobStep();
+        spawnJobStep<0>();
         playerModelStep();
         WAIT(0);
     }
@@ -9651,10 +9789,11 @@ void tickBody() {
             drive(id, rm, nowMs());
         }
         std::sort(pending.begin(), pending.end());
+        int asked = 0;  // two a frame: one made and one asked for
         for (auto& [d, id] : pending) {
             Remote& rm = g_remotes[id];
             if (rm.kind == ENTITY_VEHICLE && carsMade >= g_cfg.carCopiesMax) continue;
-            if (trySpawn(id, rm, now)) break;
+            if (trySpawn(id, rm, now) && ++asked >= 2) break;
         }
     }
 
@@ -9974,6 +10113,9 @@ void scriptMain() {
     }).detach();
     integrity::start(g_self, &g_keepAlive);  // scans only once a server asks (HELLO_INTEGRITY)
     scriptRegister(g_self, spawnWorker);  // the test car, the scripts' cars and the remotes' copies, on a fiber of their own
+    scriptRegister(g_self, copyWorker<1>);  // the remotes' copies, three more at a time
+    scriptRegister(g_self, copyWorker<2>);
+    scriptRegister(g_self, copyWorker<3>);
     scriptRegister(g_self, mapWorker);    // the props of resources' map files (mapper.h)
     while (true) {
         tick();

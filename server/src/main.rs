@@ -160,8 +160,18 @@ fn config() -> (String, Config, Opts) {
                         log(&format!("server.cfg: {always} is ignored: the game's own people, traffic and parked cars are always shared"));
                     }
                 }
-                // Handing people and cars over is not available for now. These settings do nothing.
-                for gone in ["vimp_npc_handover", "vimp_npc_in_vehicles", "vimp_traffic_handover"] {
+                // SIX M: people and cars change hands when their player drives off (off by default, as VI:MP has it: it
+                // needs clients that keep one car a spot, client/oneworld.h).
+                for (name, to) in [("vimp_npc_handover", &mut c.npc_handover), ("vimp_traffic_handover", &mut c.traffic_handover)] {
+                    if let Some(d) = cfg.var(name).filter(|s| !s.trim().is_empty()) {
+                        match d.trim().to_ascii_lowercase().as_str() {
+                            "on" | "1" | "true" | "yes" => *to = true,
+                            "off" | "0" | "false" | "no" => *to = false,
+                            _ => log(&format!("server.cfg: {name} {d} is not on or off: keeping {}", if *to { "on" } else { "off" })),
+                        }
+                    }
+                }
+                for gone in ["vimp_npc_in_vehicles"] {
                     if cfg.var(gone).is_some_and(|s| !s.trim().is_empty()) {
                         log(&format!("server.cfg: {gone} is ignored: it is not available in this version"));
                     }

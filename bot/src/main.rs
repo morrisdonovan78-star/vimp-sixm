@@ -14,6 +14,7 @@ mod activities;
 mod jumptest;
 
 mod scenario;
+mod twin;
 mod synctest;
 mod watch;
 
@@ -380,6 +381,23 @@ fn watch_args() -> Option<watch::Watch> {
     Some(w)
 }
 
+fn twin_args() -> Option<twin::Twin> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.iter().position(|a| a == "--twin")?;
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let center: Vec<f32> = get("--center").unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    Some(twin::Twin {
+        server: get("--server").unwrap_or(format!("127.0.0.1:{DEFAULT_PORT}")).to_socket_addrs().ok().and_then(|mut i| i.next()).unwrap_or_else(|| usage()),
+        target: get("--twin").unwrap_or_else(|| usage()),
+        seconds: get("--seconds").and_then(|v| v.parse().ok()).unwrap_or(120),
+        leave: get("--leave").and_then(|v| v.parse().ok()).unwrap_or(0),
+        center: if center.len() == 3 { [center[0], center[1], center[2]] } else { [0.0; 3] },
+        model: DEFAULT_MODEL,
+        name: get("--name").unwrap_or("bottwin".into()),
+        seed: get("--seed").and_then(|v| v.parse().ok()).unwrap_or(0),
+    })
+}
+
 fn scenario_args() -> Option<scenario::Scenario> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let i = args.iter().position(|a| a == "--scenario")?;
@@ -431,6 +449,9 @@ fn main() {
     }
     if let Some(w) = watch_args() {
         std::process::exit(watch::run(w));
+    }
+    if let Some(t) = twin_args() {
+        std::process::exit(twin::run(t));
     }
     if let Some(s) = scenario_args() {
         std::process::exit(scenario::run(s));

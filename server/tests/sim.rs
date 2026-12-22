@@ -4192,6 +4192,60 @@ fn traffic_and_crime_sync_end_to_end() {
     assert!(w.cl[b].blobs.iter().any(|(k, _)| *k == blob::KIND_CRIME_EVENT));
 }
 
+/// SIX M: Ana drives off and her game's car stays for Bea, the same entity; Bea's word on it counts from then on. With
+/// nobody near, it goes (it is not kept in the road).
+#[test]
+fn traffic_goes_on_with_the_player_who_stays() {
+    use vimp_proto::blob;
+    let mut w = World::new(Conditions::PERFECT, 45);
+    w.core.cfg.traffic_sync = true;
+    w.core.cfg.parked_sync = true;
+    w.core.cfg.traffic_handover = true;
+    let a = w.add("Ana");
+    let b = w.add("Bea");
+    let stand = |w: &mut World| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(20.0));
+    };
+    w.run(400, stand);
+    for i in [a, b] {
+        w.cl[i].send_blob(blob::KIND_HELLO_VEHICLES, &[]);
+        w.cl[i].send_blob(blob::KIND_HELLO_TRAFFIC, &[]);
+    }
+    w.run(400, stand);
+    w.cl[a].claim(0x3001, ENTITY_VEHICLE);
+    w.run(400, stand);
+    let car = *w.cl[a].mine.get(&0x3001).expect("car claimed");
+    for kind in [1, 2, 1] {
+        w.cl[a].set_node(car, vimp_proto::NODE_TRAFFIC, vimp_proto::traffic_meta(kind, 0));
+    }
+    w.run(400, |w| {
+        stand(w);
+        w.cl[a].send_move(car, at(10.0), w.now + w.skew[a]);
+    });
+    w.cl[a].send_blob(blob::KIND_TRAFFIC_RELEASE, &blob::npc_release(car));
+    w.run(400, stand);
+    let bea = w.cl[b].id.unwrap();
+    assert_eq!(w.core.vehicle_owner(car).map(|o| o.0), Some(bea), "the car is Bea's now");
+    w.cl[b].set_node(car, vimp_proto::NODE_TRAFFIC, vimp_proto::traffic_meta(2, 0));
+    w.run(400, |w| {
+        stand(w);
+        w.cl[b].send_move(car, at(10.0), w.now + w.skew[b]);
+    });
+    assert!(w.core.traffic.is_parked(car), "Bea's first word on it is taken, though Ana had counted further");
+    w.run(400, |w| {
+        w.walk(a, at(4000.0));
+        w.walk(b, at(20.0));
+        w.cl[b].send_move(car, at(10.0), w.now + w.skew[b]);
+    });
+    w.cl[b].send_blob(blob::KIND_TRAFFIC_RELEASE, &blob::npc_release(car));
+    w.run(400, |w| {
+        w.walk(a, at(4000.0));
+        w.walk(b, at(20.0));
+    });
+    assert_eq!(w.core.vehicle_owner(car), None, "with nobody near it goes, and is not kept in the road");
+}
+
 /// S32: 1-hour simulated soak test verifying bounded server counters and queues with all new subsystems active.
 #[test]
 fn soak_one_hour_keeps_counters_bounded() {

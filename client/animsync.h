@@ -13,12 +13,30 @@ struct GameFn {
     const char* what;
 };
 
-bool headMatches(uintptr_t base, const GameFn& f) {
+bool headBytes(uintptr_t at, uint8_t (&b)[16]) {
     __try {
-        return std::memcmp(reinterpret_cast<const void*>(base + f.rva), f.head, 16) == 0;
+        std::memcpy(b, reinterpret_cast<const void*>(at), 16);
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// The dump's bytes, or the same function with the layer's jump over its start (headcheck.h) that leads to code.
+bool headMatches(uintptr_t base, const GameFn& f) {
+    uint8_t b[16];
+    if (!headBytes(base + f.rva, b)) return false;
+    if (std::memcmp(b, f.head, 16) == 0) return true;
+    if (!headcheck::hooked(b, f.head)) return false;
+    int32_t rel = 0;
+    std::memcpy(&rel, b + 1, 4);
+    MEMORY_BASIC_INFORMATION mi{};
+    const auto* to = reinterpret_cast<const void*>(base + f.rva + 5 + static_cast<intptr_t>(rel));
+    if (!VirtualQuery(to, &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+        !(mi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return false;
+    static std::set<uint32_t> said;
+    if (said.insert(f.rva).second) logf("the %s at +0x%X is hooked by the layer (a jump to code): used as the game uses it", f.what, f.rva);
+    return true;
 }
 
 bool readByte(uintptr_t a, uint8_t& v) {

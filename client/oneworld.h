@@ -1,0 +1,60 @@
+// SIX M: one world for everyone (npcsync.h, trafficsync.h), the decisions that need no game: oneworld_test.exe.
+//
+// Every game makes cars and people round its own player. What it makes it shares, and every other game near shows it.
+// Two games on the same map fill the same parking spaces and benches, so where players meet there were two of each.
+// The rule: the first game to share something on a spot keeps it, and every other game takes its own away from there.
+// Two that shared the same spot at the same moment: the lower id's stays. Nothing changes hands by area, so nothing
+// swaps in front of a player who drives, and each spot has one car on every screen, with 2 players or 100.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace oneworld {
+
+constexpr float kSameCarM = 1.6f;     // centre to centre: cars parked side by side stand 2.3 m apart or more
+constexpr float kSamePersonM = 0.7f;
+constexpr float kSameZ = 2.0f;        // another floor of a car park is another place
+
+inline bool samePlace(const float a[3], const float b[3], float metres) {
+    const float dx = a[0] - b[0], dy = a[1] - b[1];
+    return dx * dx + dy * dy <= metres * metres && std::fabs(a[2] - b[2]) <= kSameZ;
+}
+
+// Ours and another player's on one spot: does theirs stay (and ours go)? claimed: ours is shared too.
+inline bool theirsStays(bool claimed, int me, int owner) { return !claimed || owner < me; }
+
+// How much of its usual number of moving cars and people our game makes: all of it alone, half with another sharing
+// player beside us, a hundredth among a hundred. Others count fully within kNearM and not at all past kFarM.
+constexpr float kNearM = 60.0f, kFarM = 300.0f;
+inline float weight(float dist) { return std::clamp((kFarM - dist) / (kFarM - kNearM), 0.0f, 1.0f); }
+template <typename Players> float makeShare(const float mine[3], const Players& others) {
+    float sum = 1.0f;
+    for (const auto& p : others) {
+        const float dx = p.pos[0] - mine[0], dy = p.pos[1] - mine[1], dz = p.pos[2] - mine[2];
+        sum += weight(std::sqrt(dx * dx + dy * dy + dz * dz));
+    }
+    return 1.0f / sum;
+}
+
+// A shared car's kind now (1 driven: sent 10 times a second, 2 parked: once a second). It was decided once, when the
+// car was first seen: most traffic has no driver yet then, and moved on the others' screens once a second.
+constexpr uint8_t kDriven = 1, kParked = 2;
+constexpr float kMovedM = 0.25f;          // in one scan (500 ms)
+constexpr uint64_t kSettleMs = 10000;     // without a driver and still this long: parked
+inline uint8_t kindNow(uint8_t was, bool driver, float movedM, uint64_t stillMs) {
+    if (driver || movedM > kMovedM) return kDriven;
+    return was == kDriven && stillMs < kSettleMs ? kDriven : kParked;
+}
+
+// Would a copy made at `at` appear right in front of us while we drive (vel: ours, m/s)?
+inline bool popsInFront(const float me[3], const float vel[3], const float at[3]) {
+    const float speed = std::sqrt(vel[0] * vel[0] + vel[1] * vel[1]);
+    if (speed < 8.0f) return false;
+    const float dx = at[0] - me[0], dy = at[1] - me[1], dist = std::sqrt(dx * dx + dy * dy);
+    if (dist > std::clamp(speed * 2.0f, 25.0f, 70.0f)) return false;
+    return dist < 1.0f || (dx * vel[0] + dy * vel[1]) / (dist * speed) > 0.6f;
+}
+constexpr uint64_t kInFrontMaxMs = 4000;  // held back at most this long (one we follow is always in front)
+
+}  // namespace oneworld

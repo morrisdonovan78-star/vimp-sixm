@@ -257,6 +257,10 @@ target_compile_options(throwsync_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(npcowner_test npcowner_test.cpp)
 target_compile_options(npcowner_test PRIVATE /W4 /EHsc /utf-8)
 
+# oneworld_test: one car and one person on each spot for every player, and hooked functions, no game.
+add_executable(oneworld_test oneworld_test.cpp)
+target_compile_options(oneworld_test PRIVATE /W4 /EHsc /utf-8)
+
 # burst_test: automatic fire at its real rate (burst.h), no game.
 add_executable(burst_test burst_test.cpp)
 target_compile_options(burst_test PRIVATE /W4 /EHsc /utf-8)

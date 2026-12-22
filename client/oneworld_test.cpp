@@ -1,0 +1,112 @@
+// oneworld_test: one world for everyone (oneworld.h) and the check of hooked functions (headcheck.h), no game.
+#include "oneworld.h"
+#include "headcheck.h"
+#include "ride.h"
+
+#include <cstdio>
+#include <vector>
+
+static int g_failed = 0;
+static void check(bool ok, const char* what) {
+    std::printf("%s %s\n", ok ? "  ok  " : "  FAIL", what);
+    if (!ok) ++g_failed;
+}
+
+struct P { float pos[3]; };
+struct Car { int owner; float pos[3]; bool claimed; };
+
+// n games fill the same `spaces`; each shares what it made, then every game applies the rule until nothing changes.
+// Returns how many spaces do not have exactly one car.
+static int meet(int n, int spaces, bool sameMoment) {
+    std::vector<Car> cars;
+    for (int g = 1; g <= n; ++g)
+        for (int s = 0; s < spaces; ++s)
+            cars.push_back({g, {s * 2.4f + g * 0.003f, 0, 0}, sameMoment || g == (s % n) + 1});  // else: one was first
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = 0; i < cars.size(); ++i)
+            for (const Car& o : cars)
+                if (o.claimed && o.owner != cars[i].owner && oneworld::samePlace(cars[i].pos, o.pos, oneworld::kSameCarM) &&
+                    oneworld::theirsStays(cars[i].claimed, cars[i].owner, o.owner)) {
+                    cars.erase(cars.begin() + static_cast<long long>(i--));
+                    changed = true;
+                    break;
+                }
+    }
+    int wrong = 0;
+    for (int s = 0; s < spaces; ++s) {
+        int here = 0;
+        for (const Car& c : cars) here += std::fabs(c.pos[0] - s * 2.4f) < 1.0f;
+        wrong += here != 1;
+    }
+    return wrong;
+}
+
+int main() {
+    using namespace oneworld;
+    check(meet(2, 40, true) == 0, "two players, every space shared at the same moment: one car in each");
+    check(meet(2, 40, false) == 0, "two players, one was first in each space: one car in each");
+    check(meet(100, 12, true) == 0 && meet(100, 12, false) == 0, "100 players: one car in each space");
+    const float a[3] = {0, 0, 0}, beside[3] = {2.4f, 0, 0}, above[3] = {0, 0, 3.2f}, on[3] = {0.5f, 0.4f, 0.3f};
+    check(!samePlace(a, beside, kSameCarM), "the car in the next space is another car");
+    check(!samePlace(a, above, kSameCarM), "the car on the next floor is another car");
+    check(samePlace(a, on, kSameCarM), "a car half a metre off is the same space");
+
+    std::vector<P> none, one{{{10, 0, 0}}}, far{{{400, 0, 0}}}, crowd(99, P{{5, 5, 0}});
+    check(makeShare(a, none) == 1.0f && makeShare(a, far) == 1.0f, "alone, or the others far off: the usual number");
+    check(std::fabs(makeShare(a, one) - 0.5f) < 1e-6f, "two together: half each");
+    check(std::fabs(makeShare(a, crowd) - 0.01f) < 1e-6f, "a hundred together: a hundredth each");
+    std::vector<P> mid{{{180, 0, 0}}};
+    check(makeShare(a, mid) > 0.6f && makeShare(a, mid) < 0.7f, "between near and far: in between");
+
+    check(kindNow(kParked, true, 0, 0) == kDriven, "a driver got in: driven");
+    check(kindNow(kParked, false, 5.0f, 0) == kDriven, "it moves, whoever drives: driven");
+    check(kindNow(kDriven, false, 0, 3000) == kDriven && kindNow(kDriven, false, 0, 11000) == kParked, "left standing: parked after 10 s");
+    check(kindNow(kParked, false, 0.1f, 0) == kParked, "a parked car that settles stays parked");
+
+    const float v[3] = {20, 0, 0}, slow[3] = {2, 0, 0}, ahead[3] = {30, 3, 0}, behind[3] = {-30, 0, 0}, off[3] = {120, 0, 0}, side[3] = {5, 30, 0};
+    check(popsInFront(a, v, ahead), "30 m ahead at 20 m/s: held back");
+    check(!popsInFront(a, v, behind) && !popsInFront(a, v, off) && !popsInFront(a, v, side), "behind, far ahead or beside: made");
+    check(!popsInFront(a, slow, ahead), "on foot or slow: made");
+
+    // Dec 22, both players' logs: the lock the clothes need, hooked by the layer.
+    const uint8_t dump[16] = {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C, 0x48};
+    uint8_t now[16] = {0xE9, 0x1B, 0xBE, 0xF9, 0xFF, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0x8B, 0x69, 0x1C, 0x48};
+    check(headcheck::hooked(now, dump), "head: larp's jump over the lock is known");
+    check(!headcheck::hooked(dump, dump), "head: the untouched function is not a hooked one");
+    now[13] = 0x6A;
+    check(!headcheck::hooked(now, dump), "head: another function behind a jump is refused");
+    now[13] = 0x69, now[7] = 0x12;
+    check(!headcheck::hooked(now, dump), "head: something else after the jump is refused");
+    // Dec 22, riding with godbl: turning at 1.4 rad/s, our game at 20 frames a second, a pose every 50 ms.
+    {
+        ride::Angles s;
+        float worst = 0, oldWorst = 0, prev = 0, old = 0, oldPrev = 0;
+        const float rate = 1.4f, dt = 0.05f;
+        for (int f = 0; f < 200; ++f) {
+            const float noise = (f * 7 % 5 - 2) * 0.004f;  // poses a little late or early
+            const float want[3] = {0.05f, 0, rate * dt * f + noise};
+            ride::step(s, want, rate, dt);
+            float w = std::remainder(want[2] - old, 6.2831853f);
+            if (std::fabs(w) > 2.0f / 57.29578f) old = want[2];  // as it was: only past 2 degrees
+            if (f > 20) {
+                worst = std::max(worst, std::fabs(std::remainder(s.a[2] - prev, 6.2831853f) - rate * dt));
+                oldWorst = std::max(oldWorst, std::fabs(std::remainder(old - oldPrev, 6.2831853f) - rate * dt));
+            }
+            prev = s.a[2], oldPrev = old;
+        }
+        std::printf("       a bend: uneven by %.2f degrees a frame at most (was %.2f)\n", worst * 57.29578f, oldWorst * 57.29578f);
+        check(worst < oldWorst * 0.6f && worst < 0.012f, "riding: the view turns evenly through a bend");
+        const float slope[3] = {0.039f, 0, 0}, slope2[3] = {0.041f, 0, 0};
+        ride::Angles r;
+        ride::step(r, slope, 0, dt);
+        const float before = r.a[0];
+        ride::step(r, slope2, 0, dt);
+        check(std::fabs(r.a[0] - before) < 0.002f, "riding: no nod where a slope passes 0.04 rad");
+        const float turned[3] = {0, 0, 3.0f};
+        ride::step(r, turned, 0, dt);
+        check(std::fabs(r.a[2] - 3.0f) < 1e-3f, "riding: a car put somewhere else is followed at once");
+    }
+    std::printf(g_failed ? "oneworld_test: %d FAILED\n" : "oneworld_test: all ok\n", g_failed);
+    return g_failed ? 1 : 0;
+}

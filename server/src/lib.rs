@@ -3367,6 +3367,12 @@ impl Core {
         for net in owned {
             let e = &self.entities[&net];
             match e.pose {
+                Some((_, pose)) if self.cfg.traffic_handover && self.traffic.kind(net) != traffic::TRAFFIC_PLAYER => {
+                    match self.nearest_traffic_capable(pose.pos, &[id], net) {
+                        Some(to) => self.hand_over(net, to, blob::OWNER_LEFT),
+                        None => self.remove_entity(net),
+                    }
+                }
                 Some((_, pose)) if e.kind == ENTITY_VEHICLE && anyone => {
                     let to = self.nearest_capable(pose.pos, &[], net).unwrap_or(0);
                     self.hand_over(net, to, blob::OWNER_LEFT);
@@ -3468,6 +3474,7 @@ impl Core {
         e.epoch = e.epoch.wrapping_add(1);
         e.seq_known = false;
         e.handed_at = Some(now);
+        e.nodes.values_mut().for_each(|n| n.0 = 0); // as hand_over: the new owner counts from 1
         let epoch = e.epoch;
         if let Some(p) = self.players.get_mut(&to) {
             p.sees.remove(&net);
@@ -3519,6 +3526,10 @@ impl Core {
         e.handed_at = (to != 0).then_some(now);
         e.last_hand_at = Some(now);
         e.kept_since = (to == 0).then_some(now);
+        // SIX M: the game's own cars: the new owner counts its nodes from 1, which an old count would refuse.
+        if self.traffic.kind(net) != traffic::TRAFFIC_PLAYER {
+            e.nodes.values_mut().for_each(|n| n.0 = 0);
+        }
         let epoch = e.epoch;
         if let Some(p) = self.players.get_mut(&to) {
             p.sees.remove(&net);
@@ -3912,6 +3923,12 @@ impl Core {
                     self.hand_over_npc(net, to, blob::OWNER_SILENT);
                 } else {
                     self.remove_entity(net);
+                }
+            } else if self.cfg.traffic_handover && self.traffic.kind(net) != traffic::TRAFFIC_PLAYER {
+                // SIX M: the game's own car that nobody near can go on with goes, and is not kept in the road.
+                match pos.and_then(|p| self.nearest_traffic_capable(p, &skip, net)) {
+                    Some(to) => self.hand_over(net, to, blob::OWNER_SILENT),
+                    None => self.remove_entity(net),
                 }
             } else {
                 let to = pos.and_then(|p| self.nearest_capable(p, &skip, net)).unwrap_or(0);

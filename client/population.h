@@ -39,7 +39,7 @@ struct State {
     int beforePeds = 0, beforeVehs = 0;  // within 150 m just before a clear, for "cleared: N fewer"
     bool oneSecLogged = true;
     bool roadsOff = false;
-    bool pedsYield = false, carsYield = false;  // where we stand is another game's to fill (step)
+    float pedPart = 1.0f, carPart = 1.0f;  // our part of the people and moving cars where players meet (step)
 } g;
 
 // Our ped's position inside its entity: three floats within 0.5 m of our coordinates, either in the entity itself
@@ -246,19 +246,21 @@ void step(Ped me, uint64_t now) {
     // minute beside another player (a 19-12 log): people popping in and out, and frames spent on nothing. It makes
     // none here while that lasts; past the other game's range ours come back as before.
     Vector3 here = me.valid() ? ENTITY::GET_ENTITY_COORDS(me, FALSE) : vec(0, 0, 0);
-    const bool pedsYield = me.valid() && npcsync::active() && npcsync::yieldsAt(here.x, here.y, here.z);
-    const bool carsYield = me.valid() && trafficsync::active() && trafficsync::yieldsAt(here.x, here.y, here.z);
-    if (pedsYield != g.pedsYield || carsYield != g.carsYield) {
-        logf("population: here is %s game's to fill: the game makes %s people and %s cars of its own here",
-             (pedsYield || carsYield) ? "another" : "our", pedsYield ? "no" : "its", carsYield ? "no" : "its");
-        g.pedsYield = pedsYield;
-        g.carsYield = carsYield;
+    // Now each game makes its part of the usual number there (oneworld.h makeShare), all of it shared, so together
+    // they make one street's worth and no player's side of it is empty.
+    (void)here;
+    const float pedPart = npcsync::active() ? npcsync::makePart() : 1.0f;
+    const float carPart = trafficsync::active() ? trafficsync::makePart() : 1.0f;
+    if (std::fabs(pedPart - g.pedPart) > 0.1f || std::fabs(carPart - g.carPart) > 0.1f) {
+        logf("population: our game makes %.0f%% of the usual people and %.0f%% of the usual moving cars here", pedPart * 100.f, carPart * 100.f);
+        g.pedPart = pedPart;
+        g.carPart = carPart;
     }
     if (ourPeds) {
         // Sharing people with the server (npcsync.h): the game makes them again, npc_density of its usual number.
         // SIX M: at the shared cap with another player in range, none either: they could not be shared and would be
         // removed again (npcsync::scan), or stand on our screen only.
-        float d = npcsync::active() && !pedsYield && !npcsync::fullNearOther() ? g_cfg.npcDensity : 0.0f;
+        float d = npcsync::active() && !npcsync::fullNearOther() ? g_cfg.npcDensity * pedPart : 0.0f;
         PED::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME(d);
         PED::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME(d);
         vh::invoke<void>(0x1DF591DA54F2AAC0ull, d);  // _SET_WANDERING_PED_DENSITY_MULTIPLIER_THIS_FRAME (rage.tools)
@@ -272,8 +274,8 @@ void step(Ped me, uint64_t now) {
     if (ourCars) {
         const bool carsFull = trafficsync::fullNearOther();  // SIX M: as people above
         // SIX M: npc_density for cars too (it was 0.5 here, on top of the game's own traffic setting).
-        float vd = trafficsync::drivenActive() && !carsYield && !carsFull ? g_cfg.npcDensity : 0.0f;
-        float pd = trafficsync::parkedActive() && !carsYield && !carsFull ? g_cfg.npcDensity : 0.0f;
+        float vd = trafficsync::drivenActive() && !carsFull ? g_cfg.npcDensity * carPart : 0.0f;
+        float pd = trafficsync::parkedActive() && !carsFull ? g_cfg.npcDensity : 0.0f;
         VEHICLE::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(vd);
         VEHICLE::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(vd);
         VEHICLE::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME(pd);

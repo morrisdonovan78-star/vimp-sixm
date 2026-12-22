@@ -66,6 +66,14 @@ struct Mine {
     int8_t sentSeat = -2;
     uint64_t sentWeapon = 0;     // S18/S19: last NODE_WEAPON sent for armed/police NPCs
     uint64_t lastShotAt = 0;     // S18/S19: rate-limit EVENT_SHOOT per NPC
+    float at[3] = {};            // where the last scan saw it
+    int onTheirs = 0;            // scans in a row it stood on another player's person (oneworld.h)
+};
+
+// Another player's shared person on foot that stands: where (scan).
+struct Spot {
+    uint16_t owner = 0;
+    float pos[3] = {};
 };
 
 struct State {
@@ -94,7 +102,9 @@ struct State {
     std::vector<npcowner::Sharer> players;  // every other player, sharing or not (npcowner::nearAny)
     std::unordered_set<uint16_t> yieldSaid;
     float myPos[3] = {};  // where we were at the last scan
+    int handoversSaid = 0;
     int yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0, unsharedRemoved = 0, unsharedSeen = 0;
+    std::unordered_set<uintptr_t> scripted;  // a script's people near us, not shared (counted for the log)
 } g;
 
 bool active() { return g.active && g_cfg.npcSync; }
@@ -105,6 +115,10 @@ bool full() { return static_cast<int>(g.mine.size()) >= g.max; }
 float radius() { return g_cfg.npcRadius; }
 // Whether another player (sharing or not) is near enough to a place to see a person there.
 bool nearOther(const float at[3]) { return npcowner::nearAny(g.players, at, g_cfg.npcRadius + npcowner::kMargin); }
+// A place far from us (100 m) with another player near.
+bool leftBehind(const float at[3]) {
+    return !oneworld::samePlace(at, g.myPos, 100.0f) && npcowner::nearAny(g.players, at, 150.0f);
+}
 // At the cap with another player in range: the game makes no more people of its own (they could not be shared).
 bool fullNearOther() { return active() && full() && npcowner::nearAny(g.players, g.myPos, 2.0f * (g_cfg.npcRadius + npcowner::kMargin)); }
 
@@ -244,7 +258,9 @@ bool onOwner(uint16_t net, uint16_t owner) {
         g.byPtr[ptr] = local;
         g_remotes.erase(it);  // prevent trySpawn from creating a duplicate copy
         ++g.handoversIn;
-        logf("npcs: took over person %u seamlessly (handover)", net);
+        const bool letgo = letGo(m.ref, false);
+        if (++g.handoversSaid <= 20 || !letgo)
+            logf("npcs: took over person %u%s", net, letgo ? "" : ", but could not give them back to the game");
         return true;
     }
     for (auto it = g.mine.begin(); it != g.mine.end(); ++it) {
@@ -374,6 +390,39 @@ bool guardedMission(Entity e, bool& mission, bool& player) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// Our part of the people where we are (population.h).
+float makePart() { return oneworld::makeShare(g.myPos, g.others); }
+
+inline bool guardedCarMission(Entity e, bool& mission) {
+    __try {
+        mission = vh::invoke<BOOL>(0xB24B442EEC7E6F09ull, e) != 0;  // IS_ENTITY_A_MISSION_ENTITY
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+inline std::vector<Spot> spots() {
+    std::vector<Spot> out;
+    for (auto& [id, rm] : g_remotes) {
+        if (rm.kind != ENTITY_PED || rm.left || rm.stale || rm.vehNet || rm.samples.empty() || static_cast<int>(rm.owner) == g_myId) continue;
+        const auto& last = rm.samples.back();
+        if (rm.samples.size() > 1) {  // one that walks only passes by
+            const Pose& was = rm.samples.front().second;
+            const float dx = last.second.pos[0] - was.pos[0], dy = last.second.pos[1] - was.pos[1];
+            if (dx * dx + dy * dy > 0.04f) continue;
+        }
+        Spot s;
+        s.owner = rm.owner;
+        std::memcpy(s.pos, last.second.pos, sizeof s.pos);
+        out.push_back(s);
+    }
+    return out;
+}
+inline bool onTheirs(const std::vector<Spot>& all, const float at[3], bool claimed) {
+    for (const Spot& s : all)
+        if (oneworld::samePlace(s.pos, at, oneworld::kSamePersonM) && oneworld::theirsStays(claimed, g_myId, s.owner)) return true;
+    return false;
+}
+
 // Four times a second: which people we share.
 void scan(Ped me, uint64_t now) {
     if (population::g.posAt == -1) population::findPos(me);
@@ -384,6 +433,7 @@ void scan(Ped me, uint64_t now) {
     g.myPos[1] = at.y;
     g.myPos[2] = at.z;
     float r2 = g_cfg.npcRadius * g_cfg.npcRadius, out2 = (g_cfg.npcRadius + 20) * (g_cfg.npcRadius + 20);
+    const std::vector<Spot> theirPeople = spots();
     // Ours that are gone, another entity now, or left behind.
     for (auto it = g.mine.begin(); it != g.mine.end();) {
         Mine& m = it->second;
@@ -396,12 +446,21 @@ void scan(Ped me, uint64_t now) {
             const float pos[3] = {x, y, z};
             inReach = (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z) <= out2 || nearOther(pos);
         }
+        if (same && (x || y)) m.at[0] = x, m.at[1] = y, m.at[2] = z;
+        // Out of our reach, or taken away by our game far behind us: the player still near goes on with them.
+        const bool toOther = same ? !inReach : leftBehind(m.at);
         bool inCar = same && ridesUnshared(m.ref);
         // A CLAIM the server never answered (past its limit, say): its place is freed.
         bool unanswered = !m.net && now - m.claimedAt > 10000;
         if (unanswered && g.unanswered++ < 3) logf("npcs: a person's CLAIM got no answer in 10 s: dropped");
-        if (!same || !inReach || inCar || unanswered) drop(it++, same && !inReach && !unanswered);
-        else ++it;
+        // Two on one spot (the same bench or stall in both games): the other player's stays (oneworld.h).
+        const float here[3] = {x, y, z};
+        m.onTheirs = same && inReach && !inCar && onTheirs(theirPeople, here, true) ? m.onTheirs + 1 : 0;
+        if (!same || !inReach || inCar || unanswered) drop(it++, toOther && !unanswered);
+        else if (m.onTheirs >= 3 && clearworld::guardedDelete(m.ref, false) && !ENTITY::DOES_ENTITY_EXIST(m.ref)) {
+            ++g.yieldedOut;
+            drop(it++);
+        } else ++it;
     }
     // Not ours to share: us, the copies we show, people whose pointer is a script's or in a car (for 5 s).
     std::unordered_set<uintptr_t> skip;
@@ -443,10 +502,19 @@ void scan(Ped me, uint64_t now) {
         Entity ref;
         if (!clearworld::refOf(p, ref)) continue;
         bool mission = false, player = false;
-        if (!guardedMission(ref, mission, player) || mission || player ||
-            ridesUnshared(ref) ||
-            ENTITY::IS_ENTITY_DEAD(ref)) {
+        if (!guardedMission(ref, mission, player) || mission || player || ENTITY::IS_ENTITY_DEAD(ref)) {
+            if (mission && !player) g.scripted.insert(p);
             g.notOurs[p] = now + 5000;
+            continue;
+        }
+        // In a car that is not shared yet: looked at again soon (it was 5 s, and drivers and police came that late).
+        if (ridesUnshared(ref)) {
+            g.notOurs[p] = now + 500;
+            continue;
+        }
+        if (onTheirs(theirPeople, n.pos, false) && !PED::IS_PED_IN_ANY_VEHICLE(ref, FALSE, FALSE, FALSE)) {
+            if (clearworld::guardedDelete(ref, false) && !ENTITY::DOES_ENTITY_EXIST(ref)) ++g.yieldedDeleted;
+            else g.notOurs[p] = now + 5000;
             continue;
         }
         uint16_t local = static_cast<uint16_t>(kLocalBase + g.nextLocal);

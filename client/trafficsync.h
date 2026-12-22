@@ -26,6 +26,16 @@ struct SharedVeh {
     uint64_t lastMove = 0, claimedAt = 0;
     double nextMove = 0;  // when its next pose goes (syncrates::due)
     uint16_t version = 0;
+    float at[3] = {};        // where the last scan saw it, and since when it stands there
+    uint64_t movedAt = 0;
+    float prev[3] = {};      // at its last pose: its speed comes from the way since
+    uint64_t prevT = 0;
+};
+
+// A shared car of another player: where it stands now (step, makeRoom).
+struct Spot {
+    uint16_t net = 0, owner = 0;
+    float pos[3] = {};
 };
 
 struct State {
@@ -44,6 +54,8 @@ struct State {
     std::unordered_set<uint16_t> yieldSaid;
     float myPos[3] = {};
     uint32_t yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0, unsharedRemoved = 0, unsharedSeen = 0;
+    uint32_t nowDriven = 0, nowParked = 0;    // cars whose kind changed (oneworld::kindNow)
+    std::unordered_set<uintptr_t> scripted;   // a script's cars near us, not shared (counted for the log)
 } g;
 
 constexpr float kKeepMargin = 25.0f;  // a shared car is kept up to traffic_radius + 25 m from its player
@@ -54,9 +66,8 @@ inline bool parkedActive() { return g.active && g.parkedOk; }
 inline bool shares(uintptr_t p) { return g.byPtr.count(p) != 0; }
 inline float radius() { return g_cfg.trafficRadius; }
 inline bool full() {
-    int driven = 0, parked = 0;
-    for (const auto& [_, sv] : g.mine) ++(sv.kind == TRAFFIC_PARKED ? parked : driven);
-    return (!g.drivenOk || driven >= g.maxDriven) && (!g.parkedOk || parked >= g.maxParked);
+    // SIX M: one limit for both, as the server counts them: a car park of 200 left every car past 128 on one screen only.
+    return static_cast<int>(g.mine.size()) >= g.maxDriven + g.maxParked;
 }
 
 inline void reset() {
@@ -102,6 +113,11 @@ bool fullNearOther() {
     return g.active && full() && npcowner::nearAny(g.players, g.myPos, 2.0f * (g_cfg.trafficRadius + kKeepMargin));
 }
 
+// A place far from us (100 m) with another player near.
+bool leftBehind(const float at[3]) {
+    return !oneworld::samePlace(at, g.myPos, 100.0f) && npcowner::nearAny(g.players, at, 150.0f);
+}
+
 // Whether the cars at a place are another game's to make (npcowner.h).
 bool yieldsAt(float x, float y, float z) {
     if (!g.active) return false;
@@ -126,6 +142,33 @@ inline bool removeCar(Vehicle v) {
 
 inline void forget(uint16_t net) { g.remoteKind.erase(net); }
 
+// Our part of the moving cars where we are (population.h).
+float makePart() { return oneworld::makeShare(g.myPos, g.others); }
+// A copy of a car another game shares as traffic or parked (not a player's own car).
+bool sharedCopy(uint16_t net) { return g.remoteKind.count(net) != 0; }
+
+// The others' shared cars that stand or roll slowly: two games' cars on one spot are told by these.
+inline std::vector<Spot> spots() {
+    std::vector<Spot> out;
+    for (auto& [net, rm] : g_remotes) {
+        if (rm.kind != ENTITY_VEHICLE || rm.left || rm.stale || rm.samples.empty() || static_cast<int>(rm.owner) == g_myId || !sharedCopy(net)) continue;
+        const Pose& p = rm.samples.back().second;
+        if (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] > 9.0f) continue;
+        Spot s;
+        s.net = net;
+        s.owner = rm.owner;
+        std::memcpy(s.pos, p.pos, sizeof s.pos);
+        out.push_back(s);
+    }
+    return out;
+}
+// The one on this place whose car stays while ours goes (oneworld.h); null: ours stays.
+inline const Spot* theirs(const std::vector<Spot>& all, const float at[3], bool claimed) {
+    for (const Spot& s : all)
+        if (oneworld::samePlace(s.pos, at, oneworld::kSameCarM) && oneworld::theirsStays(claimed, g_myId, s.owner)) return &s;
+    return nullptr;
+}
+
 inline void onNode(uint16_t net, const std::vector<uint8_t>& d) {
     if (!d.empty() && (d[0] == TRAFFIC_DRIVEN || d[0] == TRAFFIC_PARKED)) g.remoteKind[net] = d[0];
 }
@@ -136,6 +179,45 @@ inline void hello() {
         g.asked = true;
         sendBlob(KIND_HELLO_TRAFFIC, {});
     }
+}
+
+// Before a copy of another game's shared car is made at `at`: our own game's car on that very spot goes, and only that
+// one (CLEAR_AREA took every car within 4 m, ours that the others saw too: 275 times in one session). false: ours
+// stays there (we shared it and have the lower id, or a player is in it): the copy waits, its owner takes it away.
+bool makeRoom(uint16_t owner, const float at[3]) {
+    if (population::g.posAt < 0) return true;
+    std::unordered_set<uintptr_t> keep;
+    for (auto& [_, mv] : g_myVehicles)
+        if (uintptr_t p = resolveEntity(&mv.veh)) keep.insert(p);
+    for (auto& [_, rm] : g_remotes)
+        if (rm.kind == ENTITY_VEHICLE && rm.spawned)
+            if (uintptr_t p = resolveEntity(&rm.ped)) keep.insert(p);
+    for (uintptr_t ptr : poolEntries(2, 2048)) {
+        float c[3] = {};
+        if (keep.count(ptr) || !population::entityPos(ptr, c[0], c[1], c[2]) || !oneworld::samePlace(c, at, oneworld::kSameCarM)) continue;
+        auto b = g.byPtr.find(ptr);
+        if (!oneworld::theirsStays(b != g.byPtr.end(), g_myId, owner)) return false;
+        Entity ref;
+        bool mission = false;
+        if (!clearworld::refOf(ptr, ref)) return false;
+        if (!npcsync::guardedCarMission(ref, mission) || mission || !removeCar(ref)) {
+            ++g.yieldFailed;
+            return false;
+        }
+        ++g.yieldedDeleted;
+        if (b == g.byPtr.end()) continue;
+        auto it = g.mine.find(b->second);
+        g.byPtr.erase(b);
+        if (it == g.mine.end()) continue;
+        if (it->second.net) {
+            Item gi;
+            gi.kind = ITEM_GONE;
+            gi.net = it->second.net;
+            g_relSend.push(gi);
+        }
+        g.mine.erase(it);
+    }
+    return true;
 }
 
 inline bool onBlob(uint8_t kind, const std::vector<uint8_t>& b) {
@@ -219,6 +301,7 @@ inline bool onOwner(uint16_t net, uint16_t owner) {
         g.byPtr[ptr] = local;
         g_remotes.erase(it);  // prevent trySpawn from creating a duplicate copy
         ++g.handoversIn;
+        if (!letGo(sv.ref, true)) logf("traffic: car %u is ours now, but could not be given back to the game", net);
         return true;
     }
     for (auto it = g.mine.begin(); it != g.mine.end(); ++it) {
@@ -302,11 +385,12 @@ inline void step(Ped me, uint64_t now) {
             logf("traffic: %zu other players in the world; the game's own cars near one that we could not share: %u seen "
                  "(scans), %u removed (else they would stand on our screen only)", g.players.size(), g.unsharedSeen, g.unsharedRemoved);
         g.unsharedRemoved = g.unsharedSeen = 0;
-        if (g.yieldedOut || g.yieldedDeleted || g.yieldFailed)
-            logf("traffic: where a lower id makes the cars: %u of ours dropped, %u of the game's own removed, %u kept (a "
-                 "player or a script's person in it) (%zu sharing players near)", g.yieldedOut, g.yieldedDeleted,
-                 g.yieldFailed, g.others.size());
-        g.yieldedOut = g.yieldedDeleted = g.yieldFailed = 0;
+        if (g.yieldedOut || g.yieldedDeleted || g.yieldFailed || g.nowDriven || g.nowParked || !g.scripted.empty())
+            logf("traffic: one car a spot: %u of ours we shared and %u of the game's own made way for another player's, %u kept (a "
+                 "player or a script's person in it) (%zu sharing players near); %u now driven, %u now parked; %zu of a script's not shared",
+                 g.yieldedOut, g.yieldedDeleted, g.yieldFailed, g.others.size(), g.nowDriven, g.nowParked, g.scripted.size());
+        g.yieldedOut = g.yieldedDeleted = g.yieldFailed = g.nowDriven = g.nowParked = 0;
+        g.scripted.clear();
         g.sumAt = now;
     }
     if (population::g.posAt < 0) return;
@@ -317,6 +401,7 @@ inline void step(Ped me, uint64_t now) {
         g.myPos[0] = at.x;
         g.myPos[1] = at.y;
         g.myPos[2] = at.z;
+        const std::vector<Spot> theirCars = spots();
         const float out2 = (g_cfg.trafficRadius + 25.f) * (g_cfg.trafficRadius + 25.f);
         for (auto it = g.mine.begin(); it != g.mine.end();) {
             auto& sv = it->second;
@@ -329,7 +414,8 @@ inline void step(Ped me, uint64_t now) {
             bool unanswered = !sv.net && now - sv.claimedAt > 10000;
             if (!same || !inReach || unanswered) {
                 if (sv.net) {
-                    if (same && !inReach && g.handover) {
+                    // Out of our reach, or taken away by our game far behind us: the player still near it goes on with it.
+                    if (!unanswered && g.handover && (same ? !inReach : leftBehind(sv.at))) {
                         std::vector<uint8_t> b(2);
                         std::memcpy(b.data(), &sv.net, 2);
                         sendBlob(KIND_TRAFFIC_RELEASE, b);
@@ -344,6 +430,42 @@ inline void step(Ped me, uint64_t now) {
                 g.byPtr.erase(sv.ptr);
                 it = g.mine.erase(it);
             } else {
+                const float pos[3] = {x, y, z};
+                float moved = std::sqrt((x - sv.at[0]) * (x - sv.at[0]) + (y - sv.at[1]) * (y - sv.at[1]) + (z - sv.at[2]) * (z - sv.at[2]));
+                if (!sv.movedAt) moved = 0;
+                if (!sv.movedAt || moved > oneworld::kMovedM) sv.movedAt = now;
+                std::memcpy(sv.at, pos, sizeof sv.at);
+                // Another player's car on the same spot, shared too, and theirs stays: ours goes.
+                if (moved < 1.5f && theirs(theirCars, pos, true)) {
+                    if (removeCar(sv.ref)) {
+                        if (sv.net) {
+                            Item gi;
+                            gi.kind = ITEM_GONE;
+                            gi.net = sv.net;
+                            g_relSend.push(gi);
+                        }
+                        ++g.yieldedOut;
+                        g.byPtr.erase(sv.ptr);
+                        it = g.mine.erase(it);
+                        continue;
+                    }
+                    ++g.yieldFailed;
+                }
+                Entity atWheel = pedInSeat(sv.ref, -1);
+                const uint8_t kindIs = oneworld::kindNow(sv.kind, atWheel.valid() && ENTITY::DOES_ENTITY_EXIST(atWheel), moved, now - sv.movedAt);
+                if (kindIs != sv.kind) {
+                    ++(kindIs == TRAFFIC_DRIVEN ? g.nowDriven : g.nowParked);
+                    sv.kind = kindIs;
+                    if (sv.metaSent) {
+                        Item tm;
+                        tm.kind = ITEM_NODE;
+                        tm.net = sv.net;
+                        tm.node = NODE_TRAFFIC;
+                        tm.version = ++sv.version;
+                        tm.data = {sv.kind, 0, 0};
+                        g_relSend.push(tm);
+                    }
+                }
                 ++it;
             }
         }
@@ -382,12 +504,23 @@ inline void step(Ped me, uint64_t now) {
             Entity ref;
             if (!clearworld::refOf(ptr, ref) || !ENTITY::DOES_ENTITY_EXIST(ref)) continue;
             bool isMission = false;
-            if (!guardedIsMissionVeh(ref, isMission) || isMission) continue;
+            if (!guardedIsMissionVeh(ref, isMission) || isMission) {
+                g.scripted.insert(ptr);
+                continue;
+            }
+            const float pos[3] = {x, y, z};
+            if (theirs(theirCars, pos, false)) {  // another player's car is on this spot already: ours goes
+                if (removeCar(ref)) {
+                    ++g.yieldedDeleted;
+                    continue;
+                }
+                ++g.yieldFailed;
+            }
             Entity driver = pedInSeat(ref, -1);
             bool hasDriver = driver.valid() && ENTITY::DOES_ENTITY_EXIST(driver);
             uint8_t k = hasDriver ? TRAFFIC_DRIVEN : TRAFFIC_PARKED;
             const bool kindOn = k == TRAFFIC_DRIVEN ? g.drivenOk : g.parkedOk;
-            const bool capped = k == TRAFFIC_DRIVEN ? driven >= g.maxDriven : parked >= g.maxParked;
+            const bool capped = driven + parked >= g.maxDriven + g.maxParked;
             if (!kindOn) continue;  // this kind is not shared on this server at all
             if (capped) {
                 // SIX M: nothing is removed. At the cap it stays the game's own (counted when another player is near).
@@ -441,6 +574,18 @@ inline void step(Ped me, uint64_t now) {
         p.pos[0] = c.x; p.pos[1] = c.y; p.pos[2] = c.z;
         p.heading = ENTITY::GET_ENTITY_HEADING(sv.ref);
         p.flags = 1 << 5;
+        // Its lean and speed too, as a player's own car sends them (vimp.cpp): without a speed the copies stood still
+        // between two poses and jumped to the next one.
+        Vector3 r = vh::invoke<Vector3>(0x3CD34B701F635079ull, sv.ref, 2);  // GET_ENTITY_ROTATION
+        p.rot[0] = r.x;
+        p.rot[1] = r.y;
+        if (sv.kind == TRAFFIC_DRIVEN && sv.prevT && now > sv.prevT && now - sv.prevT < 500) {
+            const float dt = static_cast<float>(now - sv.prevT) / 1000.0f;
+            for (int k = 0; k < 3; ++k) p.vel[k] = (p.pos[k] - sv.prev[k]) / dt;
+            if (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] > 100.f * 100.f) p.vel[0] = p.vel[1] = p.vel[2] = 0;
+        }
+        std::memcpy(sv.prev, p.pos, sizeof sv.prev);
+        sv.prevT = now;
         Writer w(MOVE);
         w.put<uint16_t>(sv.net);
         w.put<uint32_t>(++g_seq);
