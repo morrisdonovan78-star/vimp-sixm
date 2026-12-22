@@ -16,6 +16,7 @@
 // What crashwatch.h takes from vimp.cpp.
 FILE* g_log = nullptr;
 const char* g_step = "";
+void* getGameBase() { return nullptr; }
 std::atomic<bool> g_keepAlive{true};
 uint64_t nowMs() { return GetTickCount64(); }
 bool gameInFront() { return true; }
@@ -61,6 +62,10 @@ static int child(const char* path) {
         crashwatch::beat(nowMs());
         Sleep(50);
     }
+    std::thread([] {  // the one that would hold the game up
+        const uint64_t t = nowMs();
+        while (nowMs() - t < 4000) {}
+    }).detach();
     standStill();
     crashwatch::beat(nowMs());
     Sleep(600);  // the watch sees the pass again
@@ -85,9 +90,42 @@ static void filterLoop() {
     crashwatch::g_crashed = crashed;
 }
 
+// The game's script lock: a pass that ends with it taken more often than it began gives it back; one another thread
+// has, or one the game itself took before our pass, stays as it is.
+static void lockKept() {
+    using namespace crashwatch;
+    ScriptLock lock = {~0ull << 32, 0, 0};
+    auto take = [&](DWORD who) { lock.state = static_cast<uint64_t>(who) << 32, ++lock.depth; };
+    passBegins();  // no game: nothing found, nothing done
+    passEnds();
+    check(!g_scriptLock, "no lock without the game");
+    g_scriptLock = &lock;
+    g_scriptUnlock = [](ScriptLock* l) {
+        l->depth = l->depth - 1;
+        if (!l->depth) l->state = ~0ull << 32;
+    };
+    const DWORD me = GetCurrentThreadId();
+    passBegins();
+    take(me), take(me);
+    passEnds();
+    check(!lock.depth && lock.state == ~0ull << 32, "taken twice in our pass: given back, free again");
+    take(me);
+    passBegins();
+    take(me);
+    passEnds();
+    check(lock.depth == 1, "what was taken before our pass stays taken");
+    lock.depth = 0;
+    passBegins();
+    take(me + 4);
+    passEnds();
+    check(lock.depth == 1, "another thread's stays that thread's");
+    g_scriptLock = nullptr;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "child") == 0) return child(argv[2]);
     filterLoop();
+    lockKept();
 
     char self[MAX_PATH], tmp[MAX_PATH], path[MAX_PATH];
     GetModuleFileNameA(nullptr, self, MAX_PATH);
@@ -123,6 +161,7 @@ int main(int argc, char** argv) {
     check(has("hang: our pass has not run for"), "the stand-still was seen");
     check(has("our step standing still on purpose"), "the hang line has our step");
     check(has("crashwatch_test.exe+0x"), "the hang line has where the script thread stood");
+    check(has("hang: thread "), "the thread that was busy meanwhile is named, with its stack");
     check(has("hang: over: our pass ran again after"), "its end was seen");
     check(has("crash: the game is closing: EXCEPTION_ACCESS_VIOLATION (0xC0000005) at crashwatch_test.exe+0x"),
           "the crash: its code and place");

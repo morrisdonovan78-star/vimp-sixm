@@ -115,10 +115,8 @@ bool full() { return static_cast<int>(g.mine.size()) >= g.max; }
 float radius() { return g_cfg.npcRadius; }
 // Whether another player (sharing or not) is near enough to a place to see a person there.
 bool nearOther(const float at[3]) { return npcowner::nearAny(g.players, at, g_cfg.npcRadius + npcowner::kMargin); }
-// A place far from us (100 m) with another player near.
-bool leftBehind(const float at[3]) {
-    return !oneworld::samePlace(at, g.myPos, 100.0f) && npcowner::nearAny(g.players, at, 150.0f);
-}
+// A place we left and another player is at (oneworld.h).
+bool leftBehind(const float at[3]) { return oneworld::leftBehind(at, g.myPos, g.players); }
 // At the cap with another player in range: the game makes no more people of its own (they could not be shared).
 bool fullNearOther() { return active() && full() && npcowner::nearAny(g.players, g.myPos, 2.0f * (g_cfg.npcRadius + npcowner::kMargin)); }
 
@@ -457,7 +455,7 @@ void scan(Ped me, uint64_t now) {
         const float here[3] = {x, y, z};
         m.onTheirs = same && inReach && !inCar && onTheirs(theirPeople, here, true) ? m.onTheirs + 1 : 0;
         if (!same || !inReach || inCar || unanswered) drop(it++, toOther && !unanswered);
-        else if (m.onTheirs >= 3 && clearworld::guardedDelete(m.ref, false) && !ENTITY::DOES_ENTITY_EXIST(m.ref)) {
+        else if (m.onTheirs >= 3 && clearworld::guardedDelete(m.ref, false)) {  // it goes with this frame
             ++g.yieldedOut;
             drop(it++);
         } else ++it;
@@ -513,8 +511,8 @@ void scan(Ped me, uint64_t now) {
             continue;
         }
         if (onTheirs(theirPeople, n.pos, false) && !PED::IS_PED_IN_ANY_VEHICLE(ref, FALSE, FALSE, FALSE)) {
-            if (clearworld::guardedDelete(ref, false) && !ENTITY::DOES_ENTITY_EXIST(ref)) ++g.yieldedDeleted;
-            else g.notOurs[p] = now + 5000;
+            if (clearworld::guardedDelete(ref, false)) ++g.yieldedDeleted;
+            g.notOurs[p] = now + 1000;  // it goes with this frame
             continue;
         }
         uint16_t local = static_cast<uint16_t>(kLocalBase + g.nextLocal);

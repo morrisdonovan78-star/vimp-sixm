@@ -1327,7 +1327,7 @@ impl Core {
     }
 
     fn server_net_caps(&self) -> u8 {
-        blob::NET_BATCH | blob::NET_QUANT | blob::NET_TOKEN | blob::NET_PLAYER_BASELINE
+        blob::NET_BATCH | blob::NET_QUANT | blob::NET_TOKEN | blob::NET_PLAYER_BASELINE | blob::NET_RADIANS
     }
 
     /// The datagrams to send, for the caller to take.
@@ -2066,7 +2066,8 @@ impl Core {
             if use_quant {
                 p.quant_seq = p.quant_seq.wrapping_add(1).max(1);
                 let qseq = p.quant_seq;
-                let chunks = Msg::encode_snapshot_quant(qseq, &moved, ack_opt.take(), max_dgram);
+                let radians = (p.net_caps & blob::NET_RADIANS) != 0;
+                let chunks = Msg::encode_snapshot_quant_as(qseq, &moved, ack_opt.take(), max_dgram, radians);
                 for dgram in chunks {
                     self.send_player_raw(a, tok, dgram);
                 }
@@ -2789,7 +2790,7 @@ impl Core {
                         p.traffic = true;
                         let max_t = if self.cfg.traffic_sync { self.cfg.traffic_max.min(traffic::MAX_TRAFFIC_CLAIMS) as u8 } else { 0 };
                         let max_p = if self.cfg.parked_sync { self.cfg.parked_max.min(traffic::MAX_TRAFFIC_CLAIMS) as u8 } else { 0 };
-                        let mut flags = 0u8;
+                        let mut flags = blob::TRAFFIC_HITS;
                         if self.cfg.traffic_handover {
                             flags |= blob::TRAFFIC_HANDOVER;
                         }
@@ -2834,6 +2835,11 @@ impl Core {
                                     self.blob_to(i, blob::KIND_CRIME_EVENT, &wire);
                                 }
                             }
+                        }
+                    }
+                    blob::KIND_CAR_HIT if p.traffic => {
+                        if let Some((net, state)) = blob::read_car_hit(&body) {
+                            self.on_car_hit(id, net, state);
                         }
                     }
                     blob::KIND_NPC_HIT if p.npcs => {
@@ -3091,6 +3097,35 @@ impl Core {
         }
         self.combat.npc_hits_delivered += 1;
         self.blob_to(owner, blob::KIND_NPC_HURT, &blob::npc_hurt(npc, id, damage.min(combat::DAMAGE_CAP), weapon));
+    }
+
+    /// SIX M: a hit on the copy of another game's car (KIND_CAR_HIT): to the car's owner as KIND_CAR_HURT, under the rules
+    /// of a hit on a person; with a player sitting in it, only if that player may be hurt by the hitter.
+    fn on_car_hit(&mut self, id: u16, net: u16, state: [u8; 7]) {
+        let now = self.now;
+        let car = self
+            .entities
+            .get(&net)
+            .filter(|e| e.kind == ENTITY_VEHICLE)
+            .map(|e| (e.owner, e.pose.map(|(_, p)| p.pos), e.seats.values().map(|s| s.0).filter(|&s| s != id).collect::<Vec<u16>>()));
+        let ok = car.as_ref().is_some_and(|(owner, ..)| *owner != id && self.players.get(owner).is_some_and(|p| p.traffic))
+            && self.players.get(&id).is_some_and(|p| p.sees.contains(&net))
+            && combat::hit_in_range(self.player_pos(id), car.as_ref().and_then(|c| c.1))
+            && self.players.get_mut(&id).is_some_and(|p| p.hits.take(now, combat::HIT_RATE, combat::HIT_BURST));
+        let Some((owner, _, inside)) = car.filter(|_| ok) else {
+            self.combat.npc_hits_dropped += 1;
+            return;
+        };
+        let me = self.pvp_key(id);
+        for who in inside {
+            let them = self.pvp_key(who);
+            if self.players.contains_key(&who) && self.pvp.may_damage(&me, &them, now).is_err() {
+                self.combat.npc_hits_dropped += 1;
+                return;
+            }
+        }
+        self.combat.npc_hits_delivered += 1;
+        self.blob_to(owner, blob::KIND_CAR_HURT, &blob::car_hurt(net, id, state));
     }
 
     /// A hit the scripts let through (or any, with no scripts): to its victim, as KIND_HURT. The shooter may not
@@ -4167,7 +4202,8 @@ impl Core {
                 }
                 p.quant_seq = p.quant_seq.wrapping_add(1).max(1);
                 let qseq = p.quant_seq;
-                out.extend(Msg::encode_snapshot_quant(qseq, moved, ack_opt.take(), max_dgram));
+                let radians = (p.net_caps & blob::NET_RADIANS) != 0;
+                out.extend(Msg::encode_snapshot_quant_as(qseq, moved, ack_opt.take(), max_dgram, radians));
             } else {
                 if moved.is_empty() {
                     if ack_opt.is_some() {

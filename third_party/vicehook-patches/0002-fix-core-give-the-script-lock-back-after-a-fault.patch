@@ -1,0 +1,60 @@
+From: SIX M <morrisdonovan78@users.noreply.github.com>
+Subject: [PATCH] fix(core): a native that faults gives the script lock of the game back
+
+A handler that faults was caught, but the lock it had taken stayed taken, and the
+next game thread to call a native waited for it for ever (GTA VI 1.0.2.1).
+---
+diff --git a/src/core.cpp b/src/core.cpp
+index f14492f..9c921d9 100644
+--- a/src/core.cpp
++++ b/src/core.cpp
+@@ -695,6 +695,32 @@ void warnOnce(uint64_t id, const char* what) {
+     vhLog("native 0x%016llX: %s", static_cast<unsigned long long>(id), what);
+ }
+ 
++// The game's script lock. Nearly every native's handler takes it, does its work and gives it back (6 700 of them in
++// 1.0.2.1). A handler that faults never comes to the giving back: the fault was caught here, this thread went on (the
++// lock counts for its owner), and the next of the game's threads to call a native waited for it for ever. The game
++// stood still until its own watchdog closed it 30 s later. So a fault gives back what the handler took.
++struct ScriptLock {
++    volatile uint64_t state;  // the high half: the owner's thread id, all ones when free; the low half: who waits
++    uint64_t signals;
++    volatile int depth;  // how often the owner took it
++};
++constexpr uintptr_t kScriptLock = 0xAAD44E0, kScriptUnlock = 0x4D9DAB0;  // 1.0.2.1
++constexpr uint8_t kScriptUnlockStart[] = {0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75};  // mov rax,[rcx]; dec [rcx+10h]; jne
++
++ScriptLock* scriptLock() {
++    static ScriptLock* lock = [] {
++        const bool known = g_build == kKnownBuild && !memcmp(g_base + kScriptUnlock, kScriptUnlockStart, sizeof(kScriptUnlockStart));
++        vhLog(known ? "script lock: given back after a native that faults" : "script lock: not known in this build");
++        return known ? reinterpret_cast<ScriptLock*>(g_base + kScriptLock) : nullptr;
++    }();
++    return lock;
++}
++
++// How often this thread has it now.
++int scriptLockDepth(ScriptLock* lock) {
++    return lock && static_cast<uint32_t>(lock->state >> 32) == GetCurrentThreadId() ? lock->depth : 0;
++}
++
+ int callHandler(void* handler, NativeContext* ctx) {
+     __try {
+         reinterpret_cast<Handler>(handler)(ctx);
+@@ -727,9 +753,14 @@ VH_API uint64_t* nativeCall() {
+         return g_ret;
+     }
+     NativeContext ctx{g_args, g_ret, g_argc, 4};
++    ScriptLock* lock = scriptLock();
++    const int held = scriptLockDepth(lock);
+     if (int code = callHandler(it->second, &ctx)) {
+-        char msg[64];
+-        snprintf(msg, sizeof(msg), "faulted (0x%08X)", static_cast<unsigned>(code));
++        int back = 0;
++        for (; back < 16 && scriptLockDepth(lock) > held; ++back)
++            reinterpret_cast<void (*)(ScriptLock*)>(g_base + kScriptUnlock)(lock);
++        char msg[96];
++        snprintf(msg, sizeof(msg), "faulted (0x%08X)%s", static_cast<unsigned>(code), back ? ", its script lock given back" : "");
+         warnOnce(g_id, msg);
+         memset(g_ret, 0, sizeof(g_ret));
+         g_lastFault = code;

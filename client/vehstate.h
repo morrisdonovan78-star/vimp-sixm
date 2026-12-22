@@ -134,6 +134,65 @@ inline bool needsRepair(const uint8_t (&have)[kParts], const uint8_t (&want)[kPa
     return want[kBody] == 250 && want[kEngine] == 250 && (have[kBody] <= 242 || have[kEngine] <= 242);
 }
 
+// SIX M: the game says "not intact" of a window that was never there too (a motorcycle's six, a sedan's 4 and 5), so
+// whole cars were sent with their glass gone. Gone is only one this game saw whole on that car before (`seen`), or
+// one the car is known to miss (`known`: what its owner said, or we said last).
+inline uint8_t windowsGone(uint8_t notIntact, uint8_t& seen, uint8_t known) {
+    seen |= static_cast<uint8_t>(~notIntact & 0x3F);
+    return static_cast<uint8_t>(notIntact & (seen | known));
+}
+
+// SIX M: a hit on another game's car, told to that game (KIND_CAR_HIT, carstate.h): how the copy looks after it.
+constexpr uint8_t kHitWreck = 1, kHitFire = 2;
+struct CarHit {
+    uint8_t parts[kParts] = {0, 0, 0, 0, 250, 250};
+    uint8_t flags = 0;
+};
+
+// What of `seen` is worse than `base` (doors standing open are nobody's damage).
+inline bool isWorse(const uint8_t (&seen)[kParts], const uint8_t (&base)[kParts]) {
+    for (int i : {kDoorsBroken, kTyres, kWindows})
+        if (seen[i] & ~base[i]) return true;
+    return seen[kBody] + 8 <= base[kBody] || seen[kEngine] + 8 <= base[kEngine];
+}
+
+// What happened to a copy since its owner's state was put on it. The setters are not exact (body set for 150 reads 112
+// on one model, 150 on another) and one part takes others along (a door its window), so a copy is measured against how
+// it read just after (`base`), not against its owner's numbers: a car would lose a little more at every hit told.
+inline void sinceBase(const uint8_t (&read)[kParts], const uint8_t (&base)[kParts], const uint8_t (&owner)[kParts], uint8_t (&out)[kParts]) {
+    for (int i : {kDoorsOpen, kDoorsBroken, kTyres, kWindows})
+        out[i] = static_cast<uint8_t>((read[i] & ~(base[i] & ~owner[i])) | (owner[i] & ~base[i]));
+    for (int i : {kBody, kEngine}) {
+        const int v = owner[i] + read[i] - base[i];
+        out[i] = static_cast<uint8_t>(v < 0 ? 0 : v > 250 ? 250 : v);
+    }
+}
+
+// Does a copy look other than its owner's car: a part broken in only one of them, or its health well off? What the
+// setters cannot do exactly (a few hundredths) is left. Doors standing open are looked after elsewhere.
+inline bool looksOther(const uint8_t (&copy)[kParts], const uint8_t (&owner)[kParts]) {
+    for (int i : {kDoorsBroken, kTyres, kWindows})
+        if (copy[i] != owner[i]) return true;
+    return std::abs(copy[kBody] - owner[kBody]) >= 40 || std::abs(copy[kEngine] - owner[kEngine]) >= 25;
+}
+
+// The worse of both, part by part. Two games that each tell the other what they broke end at the same car.
+inline void addWorse(uint8_t (&parts)[kParts], const uint8_t (&hit)[kParts]) {
+    for (int i : {kDoorsBroken, kTyres, kWindows}) parts[i] |= hit[i];
+    for (int i : {kBody, kEngine})
+        if (hit[i] < parts[i]) parts[i] = hit[i];
+}
+
+// SIX M: what to give the setters so that the getters then read `y` (0..250). They do not have the same scale
+// (measured in 1.0.2.1, 22-12-2026): SET_VEHICLE_ENGINE_HEALTH 0.9 reads 0.5, 0.8 reads 0, and under 0.8 the car burns
+// and is dead; SET_VEHICLE_BODY_HEALTH 0.5 reads 0.6, 0 reads 0.2. A car with its engine at three quarters, set as
+// read, was a burning wreck in the other games.
+inline float engineToSet(uint8_t y) { return 0.8f + 0.2f * (y > 250 ? 250 : y) / 250.f; }
+inline float bodyToSet(uint8_t y) {
+    const float x = ((y > 250 ? 250 : y) / 250.f - 0.2f) / 0.8f;
+    return x > 0.f ? x : 0.f;
+}
+
 // Health 0..1, as this build's natives have it, to 0..250 and back.
 inline uint8_t health(float v) {
     if (!(v >= 0.f)) return v < 0.f ? 0 : 250;  // not a number: taken as whole

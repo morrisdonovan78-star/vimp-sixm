@@ -21,14 +21,27 @@ pub struct Twin {
     pub center: [f32; 3],
     pub model: u64,
     pub name: String,
-    /// Cars of our own from the start, side by side from `center` on: two bots then test the server with no game.
+    /// Cars of our own from the start, in a ring round `center`: two bots then test the server with no game.
     pub seed: u32,
+    /// After this many seconds: a car of ours burns, one has burst tyres, one blows up (their copies must follow), and
+    /// the same is told of three of theirs (KIND_CAR_HIT: their game must do it and say so).
+    pub hurt: u64,
+    /// Where we stand from the player.
+    pub offset: [f32; 2],
 }
 
 struct Own {
     pose: Pose,
     of: u16,
     meta: bool,
+}
+
+/// NODE_VEHSTATE of parts and flags (1 blown up, 2 on fire).
+fn state(s: &[u8; 7]) -> Vec<u8> {
+    let mut d = s[..6].to_vec();
+    d.extend_from_slice(&[0, 0, 0, 0, 0]);
+    d.extend_from_slice(&[64 | (s[6] & 1), 0, s[6] & 2]); // body known, dirt, on fire
+    d
 }
 
 fn near(a: [f32; 3], b: [f32; 3], m: f32) -> bool {
@@ -53,6 +66,10 @@ pub fn run(w: Twin) -> i32 {
     let (mut next_scan, mut next_say, mut next_local) = (0u64, 5000u64, 0x3000u16);
     let (mut made, mut ours_gave, mut left, mut doubles, mut best) = (0u32, 0u32, false, 0usize, 0usize);
     let mut handed: Vec<u16> = Vec::new();
+    let mut hit: Vec<(u16, [u8; 7])> = Vec::new();
+    let mut hurt_done = false;
+    let mut looks: BTreeMap<u16, [u8; 7]> = BTreeMap::new();
+    let mut changed: Vec<u16> = Vec::new();
     while ms() < w.seconds * 1000 {
         let now = ms();
         while let Ok((n, _)) = sock.recv_from(&mut buf) {
@@ -79,7 +96,10 @@ pub fn run(w: Twin) -> i32 {
         if own.is_empty() && next_local == 0x3000 && w.seed > 0 && cl.vehicles {
             for i in 0..w.seed {
                 let mut p = Pose { pos: w.center, ..Pose::default() };
-                p.pos[0] += 10.0 + 2.4 * i as f32;
+                // round `center`, far enough from each other for one to blow up alone
+                let turn = std::f32::consts::TAU * i as f32 / w.seed as f32;
+                p.pos[0] += 15.0 * turn.cos();
+                p.pos[1] += 15.0 * turn.sin();
                 done.insert(i as u16, 0xAB8A_9425_D879_B1C4);
                 cl.claim(next_local, ENTITY_VEHICLE);
                 own.insert(next_local, Own { pose: p, of: i as u16, meta: false });
@@ -98,6 +118,22 @@ pub fn run(w: Twin) -> i32 {
             for (n, p) in given {
                 cl.send_vehicle_move(n, p, now);
             }
+        }
+        // What the player's game did to our cars: taken as a game takes it, and said to everyone.
+        for (kind, body) in &cl.blobs {
+            let Some((net, by, s)) = (*kind == blob::KIND_CAR_HURT).then(|| blob::read_car_hurt(body)).flatten() else { continue };
+            let st = looks.entry(net).or_insert([0, 0, 0, 0, 250, 250, 0]);
+            for i in 0..4 {
+                st[i] |= s[i];
+            }
+            st[4] = st[4].min(s[4]);
+            st[5] = st[5].min(s[5]);
+            st[6] |= s[6];
+            say(format!("our car {net} was hit by {by}: {s:?}, now {st:?}"));
+            changed.push(net);
+        }
+        for net in changed.drain(..) {
+            cl.set_node(net, vimp_proto::NODE_VEHSTATE, state(&looks[&net]));
         }
         cl.blobs.clear();
         cl.events.clear();
@@ -126,7 +162,7 @@ pub fn run(w: Twin) -> i32 {
             say(format!("found {} (id {pid}): {} id is lower", w.target, if me < pid { "our" } else { "their" }));
         }
         if !left && w.seed == 0 {
-            stand.pos = [ppos[0] + 4.0, ppos[1] + 4.0, ppos[2]];
+            stand.pos = [ppos[0] + w.offset[0], ppos[1] + w.offset[1], ppos[2]];
         }
         // Theirs, standing: what our game would have made there too.
         let theirs: Vec<(u16, u64, Pose, u8)> = cl
@@ -186,6 +222,35 @@ pub fn run(w: Twin) -> i32 {
             own.clear();
             say(format!("walked 400 m off and handed over {} cars", handed.len()));
         }
+        if w.hurt > 0 && !hurt_done && now > w.hurt * 1000 {
+            hurt_done = true;
+            // parts, then flags (1 blown up, 2 on fire)
+            let ways: [[u8; 7]; 5] = [
+                [0, 0, 0, 0, 200, 60, 2],
+                [0, 0, 3, 0, 150, 250, 0],
+                [0, 0, 0, 0, 0, 0, 1],
+                [0, 0, 0, 0, 150, 175, 0], // a tired engine, not on fire
+                [0, 3, 0, 0, 200, 240, 0], // two of its second byte's parts gone
+            ];
+            let close = |p: &Pose| (p.pos[0] - ppos[0]).hypot(p.pos[1] - ppos[1]);
+            let mut mine: Vec<(f32, u16)> = own.iter().filter_map(|(l, o)| Some((close(&o.pose), *cl.mine.get(l)?))).collect();
+            let mut their: Vec<(f32, u16)> = theirs.iter().filter(|t| t.3 == 2).map(|t| (close(&t.2), t.0)).collect();
+            if w.seed == 0 {
+                mine.sort_by(|a, b| a.0.total_cmp(&b.0));
+                mine.retain(|c| c.0 > 9.0);
+            }
+            their.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (s, (m, net)) in ways.iter().zip(mine.iter()) {
+                looks.insert(*net, *s);
+                cl.set_node(*net, vimp_proto::NODE_VEHSTATE, state(s));
+                say(format!("our car {net}, {m:.0} m from them: now {s:?}"));
+            }
+            for (s, (m, net)) in ways.iter().zip(their.iter().filter(|c| c.0 > 9.0)) {
+                cl.send_blob(blob::KIND_CAR_HIT, &blob::car_hit(*net, *s));
+                hit.push((*net, *s));
+                say(format!("their car {net}, {m:.0} m from them: told {s:?}"));
+            }
+        }
         doubles = own.values().filter(|o| o.meta && theirs.iter().any(|t| near(t.2.pos, o.pose.pos, 1.6))).count();
         best = best.max(doubles);
         if now >= next_say {
@@ -201,6 +266,12 @@ pub fn run(w: Twin) -> i32 {
                 own.len()
             ));
             gaps.clear();
+            let states = theirs.iter().filter(|t| cl.remotes.get(&t.0).is_some_and(|r| r.nodes.contains_key(&vimp_proto::NODE_VEHSTATE))).count();
+            say(format!("their cars whose look and damage we know: {states} of {}", theirs.len()));
+            for (net, s) in &hit {
+                let d = cl.remotes.get(net).and_then(|r| r.nodes.get(&vimp_proto::NODE_VEHSTATE)).map(|(_, d)| d.clone());
+                say(format!("their car {net}, told {s:?}: they say {d:?}"));
+            }
             if left {
                 let by = handed.iter().filter_map(|n| cl.owners.get(n)).fold(BTreeMap::new(), |mut m, o| {
                     *m.entry(o.0).or_insert(0) += 1;

@@ -394,6 +394,8 @@ fn twin_args() -> Option<twin::Twin> {
         center: if center.len() == 3 { [center[0], center[1], center[2]] } else { [0.0; 3] },
         model: DEFAULT_MODEL,
         name: get("--name").unwrap_or("bottwin".into()),
+        hurt: get("--hurt").and_then(|v| v.parse().ok()).unwrap_or(0),
+        offset: get("--offset").and_then(|v| v.split_once(',').and_then(|(x, y)| Some([x.parse().ok()?, y.parse().ok()?]))).unwrap_or([4.0, 4.0]),
         seed: get("--seed").and_then(|v| v.parse().ok()).unwrap_or(0),
     })
 }

@@ -26,7 +26,7 @@ enum : uint8_t {
     Q_FLAGS = 1 << 4, Q_ROT = 1 << 5, Q_SPIN = 1 << 6,
 };
 enum : uint8_t {
-    NET_BATCH = 1 << 0, NET_QUANT = 1 << 1, NET_DELTA = 1 << 2, NET_TOKEN = 1 << 3,
+    NET_BATCH = 1 << 0, NET_QUANT = 1 << 1, NET_DELTA = 1 << 2, NET_TOKEN = 1 << 3, NET_RADIANS = 1 << 5,
     NET_PLAYER_BASELINE = 1 << 4,
 };
 enum : uint8_t { ITEM_ENTITY = 1, ITEM_GONE = 2, ITEM_NODE = 3, ITEM_EVENT = 4, ITEM_CLAIM = 5, ITEM_BLOB = 6, ITEM_PLAYER_BASELINE = 7 };
@@ -299,7 +299,9 @@ struct QuantDecoder {
                 p.pos[1] += static_cast<float>(r.get<int16_t>()) / 1000.0f;
                 p.pos[2] += static_cast<float>(r.get<int16_t>()) / 1000.0f;
             }
-            if (mask & Q_HEADING) p.heading = static_cast<float>(r.get<uint16_t>()) * (360.0f / 65536.0f);
+            // SIX M: flag 4: angles in radians (proto QF_RADIANS); without it an older server's, packed as degrees.
+            const bool radians = (flags & 4) != 0;
+            if (mask & Q_HEADING) p.heading = static_cast<float>(r.get<uint16_t>()) * ((radians ? 6.2831853f : 360.0f) / 65536.0f);
             if (mask & Q_VEL) {
                 p.vel[0] = static_cast<float>(r.get<int16_t>()) / 100.0f;
                 p.vel[1] = static_cast<float>(r.get<int16_t>()) / 100.0f;
@@ -307,8 +309,9 @@ struct QuantDecoder {
             }
             if (mask & Q_FLAGS) p.flags = r.get<uint8_t>();
             if (mask & Q_ROT) {
-                p.rot[0] = static_cast<float>(r.get<int16_t>()) / 100.0f;
-                p.rot[1] = static_cast<float>(r.get<int16_t>()) / 100.0f;
+                const float unit = radians ? 10000.0f : 100.0f;
+                p.rot[0] = static_cast<float>(r.get<int16_t>()) / unit;
+                p.rot[1] = static_cast<float>(r.get<int16_t>()) / unit;
             }
             if (mask & Q_SPIN) {
                 p.hasSpin = true;

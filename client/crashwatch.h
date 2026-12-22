@@ -14,6 +14,12 @@
 //
 // Log lines start "crash:" and "hang:". VI:MP's own.
 #pragma once
+#include <windows.h>
+#include <tlhelp32.h>
+#include <algorithm>
+#include <cstring>
+#include <utility>
+#include <vector>
 
 #include "crashlog.h"
 
@@ -157,9 +163,8 @@ void keepFilter() {
     first = false;
 }
 
-// Where the script thread is now: held for the moment its context and stack are read.
-int scriptStack(uint64_t* out, int max) {
-    DWORD tid = g_scriptThread.load();
+// Where a thread is now: held for the moment its context and stack are read.
+int threadStack(DWORD tid, uint64_t* out, int max) {
     if (!tid) return 0;
     HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
     if (!h) return 0;
@@ -172,6 +177,110 @@ int scriptStack(uint64_t* out, int max) {
     }
     CloseHandle(h);
     return n;
+}
+
+int scriptStack(uint64_t* out, int max) { return threadStack(g_scriptThread.load(), out, max); }
+
+uint64_t cpuOf(DWORD tid) {
+    HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (!h) return 0;
+    FILETIME a, b, k, u;
+    uint64_t t = 0;
+    if (GetThreadTimes(h, &a, &b, &k, &u))
+        t = (static_cast<uint64_t>(k.dwHighDateTime) << 32 | k.dwLowDateTime) + (static_cast<uint64_t>(u.dwHighDateTime) << 32 | u.dwLowDateTime);
+    CloseHandle(h);
+    return t / 10000;  // ms
+}
+
+// SIX M: the script thread only waits in such a stand-still; the one that holds the game up is another. The threads
+// that used the processor in the last 0.4 s, and those in the middle of one of the game's jobs (its runner calls them
+// from +0x221C29A), each with its stack.
+void sayBusy() {
+    std::vector<std::pair<DWORD, uint64_t>> all;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 e = {sizeof e};
+    const DWORD pid = GetCurrentProcessId(), me = GetCurrentThreadId();
+    for (BOOL ok = Thread32First(snap, &e); ok; ok = Thread32Next(snap, &e))
+        if (e.th32OwnerProcessID == pid && e.th32ThreadID != me) all.push_back({e.th32ThreadID, cpuOf(e.th32ThreadID)});
+    CloseHandle(snap);
+    Sleep(400);
+    for (auto& t : all) t.second = cpuOf(t.first) - t.second;
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    int said = 0;
+    static char text[1200];
+    for (auto& t : all) {
+        if (said >= 8) break;
+        uint64_t f[20];
+        const int n = threadStack(t.first, f, 20);
+        if (n <= 0) continue;
+        stackText(f, n, text, sizeof text);
+        const bool job = std::strstr(text, "+0x221C29C") != nullptr;
+        if (t.second < 40 && !job) continue;
+        ++said;
+        logf("hang: thread %lu%s used %llu ms of the last 400: %s", t.first, job ? " (in a job of the game's)" : "",
+             static_cast<unsigned long long>(t.second), text);
+    }
+}
+
+// SIX M: the game's script lock. Its natives take it and give it back; a call that faulted under one of our guards
+// left it taken, and the game stood still for good (the next thread that called a native waited for it). ViceHook
+// gives it back after a native that faults (third_party/vicehook-patches/0002). Here: a pass of ours that ends with
+// it taken more often than it began gives it back too and says so, and a stand-still names who has it.
+struct ScriptLock {
+    volatile uint64_t state;  // high half: the owner's thread id, all ones when free; low half: who waits
+    uint64_t signals;
+    volatile int depth;
+};
+constexpr uintptr_t kScriptLock = 0xAAD44E0, kScriptUnlock = 0x4D9DAB0;  // 1.0.2.1
+ScriptLock* g_scriptLock = nullptr;
+void (*g_scriptUnlock)(ScriptLock*) = nullptr;
+int g_lockDepth = 0;
+uint32_t g_lockGiven = 0;
+
+void findLock() {
+    static bool looked = false;
+    if (looked) return;
+    looked = true;
+    const uint8_t start[] = {0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75};  // mov rax,[rcx]; dec [rcx+10h]; jne
+    uint8_t is[sizeof start] = {};
+    const uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
+    SIZE_T got = 0;
+    const bool ok = base && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(base + kScriptUnlock), is, sizeof is, &got) &&
+                    got == sizeof is && !std::memcmp(is, start, sizeof is);
+    if (ok) {
+        g_scriptLock = reinterpret_cast<ScriptLock*>(base + kScriptLock);
+        g_scriptUnlock = reinterpret_cast<void (*)(ScriptLock*)>(base + kScriptUnlock);
+    }
+    logf("script lock: %s", ok ? "watched: a pass that ends with it taken gives it back" : "not found in this build");
+}
+int lockDepth() {
+    return g_scriptLock && static_cast<uint32_t>(g_scriptLock->state >> 32) == GetCurrentThreadId() ? g_scriptLock->depth : 0;
+}
+void passBegins() {
+    findLock();
+    g_lockDepth = lockDepth();
+}
+void passEnds() {
+    int back = 0;
+    for (; back < 16 && lockDepth() > g_lockDepth; ++back) g_scriptUnlock(g_scriptLock);
+    if (back && (++g_lockGiven <= 20 || !(g_lockGiven & 63)))
+        logf("script lock: our pass ended with it taken %d time(s) too many: given back (%u so far), last step %s", back, g_lockGiven,
+             *g_step ? g_step : "-");
+}
+
+void sayLock() {
+    if (!g_scriptLock) return;
+    const uint64_t s = g_scriptLock->state;
+    const DWORD owner = static_cast<DWORD>(s >> 32);
+    if (owner == 0xFFFFFFFFu) return logf("hang: the script lock is free, %u wait", static_cast<unsigned>(s & 0xFFFFFFFFu));
+    uint64_t f[20];
+    const int n = threadStack(owner, f, 20);
+    static char text[1200];
+    stackText(f, n, text, sizeof text);
+    logf("hang: the script lock: thread %lu%s has it %d time(s), %u wait; it is at: %s", owner,
+         owner == g_scriptThread.load() ? " (our script thread)" : "", g_scriptLock->depth, static_cast<unsigned>(s & 0xFFFFFFFFu),
+         n > 0 ? text : "(no such thread any more)");
 }
 
 void sayHang(const char* what, uint64_t standing) {
@@ -205,7 +314,7 @@ void start(bool crashLog, int hangMs) {
             Sleep(250);
             uint64_t now = nowMs();
             switch (w.check(now, g_beat.load())) {
-            case crashlog::Watch::STUCK: sayHang("our pass has not run for", w.standing(now)); break;
+            case crashlog::Watch::STUCK: sayHang("our pass has not run for", w.standing(now)); sayLock(); sayBusy(); break;
             case crashlog::Watch::STILL: sayHang("still standing:", w.standing(now)); break;
             case crashlog::Watch::OVER: logf("hang: over: our pass ran again after %.1f s", w.lasted / 1000.0); break;
             default: break;

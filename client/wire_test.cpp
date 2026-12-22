@@ -535,6 +535,25 @@ void phase0AndPolishChecks() {
               std::fabs(entries[0].pose.pos[0] - 12.345f) < 0.002f && std::fabs(entries[0].pose.heading - 90.0f) < 0.02f,
           "N3: SNAPSHOT_QUANT full quantized decode");
 
+    // SIX M: the same with its angles in radians (flag 4): below zero, and a tilt of a third of a degree.
+    {
+        QuantDecoder qr;
+        Writer q(SNAPSHOT_QUANT);
+        q.put<uint32_t>(10u);
+        q.put<uint8_t>(1);
+        q.put<uint8_t>(4);
+        q.put<uint16_t>(7);
+        q.put<uint32_t>(1000u);
+        q.put<uint8_t>(Q_HEADING | Q_ROT);
+        q.put<uint16_t>(64910);  // -0.060 rad
+        q.put<int16_t>(-60);
+        q.put<int16_t>(52);
+        const bool ok = qr.decode(q.b.data(), q.b.size(), tickOut, hasAck, au, am, entries);
+        check(ok && entries.size() == 1 && std::fabs(std::remainder(entries[0].pose.heading + 0.060f, 6.2831853f)) < 0.0002f &&
+                  std::fabs(entries[0].pose.rot[0] + 0.0060f) < 0.0001f && std::fabs(entries[0].pose.rot[1] - 0.0052f) < 0.0001f,
+              "SNAPSHOT_QUANT with its angles in radians");
+    }
+
     Writer q2(SNAPSHOT_QUANT);
     q2.put<uint32_t>(11u);
     q2.put<uint8_t>(1);

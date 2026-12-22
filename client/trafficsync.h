@@ -40,6 +40,7 @@ struct Spot {
 
 struct State {
     bool asked = false, active = false, handover = false, drivenOk = false, parkedOk = false;
+    bool hits = false;  // the server tells a car's owner what another game did to it (carstate.h)
     int maxDriven = 0, maxParked = 0;
     std::map<uint16_t, SharedVeh> mine;
     std::unordered_map<uintptr_t, uint16_t> byPtr;
@@ -113,10 +114,8 @@ bool fullNearOther() {
     return g.active && full() && npcowner::nearAny(g.players, g.myPos, 2.0f * (g_cfg.trafficRadius + kKeepMargin));
 }
 
-// A place far from us (100 m) with another player near.
-bool leftBehind(const float at[3]) {
-    return !oneworld::samePlace(at, g.myPos, 100.0f) && npcowner::nearAny(g.players, at, 150.0f);
-}
+// A place we left and another player is at (oneworld.h).
+bool leftBehind(const float at[3]) { return oneworld::leftBehind(at, g.myPos, g.players); }
 
 // Whether the cars at a place are another game's to make (npcowner.h).
 bool yieldsAt(float x, float y, float z) {
@@ -126,7 +125,8 @@ bool yieldsAt(float x, float y, float z) {
 }
 
 // A car of the game's own where another game makes the cars: the people in it who are not players, then the car.
-// false: one sits in it who is a player or a script's, so it stays.
+// false: one sits in it who is a player or a script's, so it stays. The game takes it away with the frame, so it may
+// still be there right after (counted as "kept" at first, and shared for one more scan).
 inline bool removeCar(Vehicle v) {
     std::vector<Entity> riders;
     for (int s = -1; s < 8; ++s) {
@@ -137,7 +137,7 @@ inline bool removeCar(Vehicle v) {
         riders.push_back(p);
     }
     for (Entity p : riders) clearworld::guardedDelete(p, false);
-    return clearworld::guardedDelete(v, true) && !ENTITY::DOES_ENTITY_EXIST(v);
+    return clearworld::guardedDelete(v, true);
 }
 
 inline void forget(uint16_t net) { g.remoteKind.erase(net); }
@@ -146,6 +146,13 @@ inline void forget(uint16_t net) { g.remoteKind.erase(net); }
 float makePart() { return oneworld::makeShare(g.myPos, g.others); }
 // A copy of a car another game shares as traffic or parked (not a player's own car).
 bool sharedCopy(uint16_t net) { return g.remoteKind.count(net) != 0; }
+
+// One of our game's shared cars is within `m` of this place.
+bool ownCarAt(const float at[3], float m) {
+    for (auto& [l, sv] : g.mine)
+        if (oneworld::samePlace(sv.at, at, m)) return true;
+    return false;
+}
 
 // The others' shared cars that stand or roll slowly: two games' cars on one spot are told by these.
 inline std::vector<Spot> spots() {
@@ -186,6 +193,7 @@ inline void hello() {
 // stays there (we shared it and have the lower id, or a player is in it): the copy waits, its owner takes it away.
 bool makeRoom(uint16_t owner, const float at[3]) {
     if (population::g.posAt < 0) return true;
+    bool still = false;
     std::unordered_set<uintptr_t> keep;
     for (auto& [_, mv] : g_myVehicles)
         if (uintptr_t p = resolveEntity(&mv.veh)) keep.insert(p);
@@ -205,6 +213,7 @@ bool makeRoom(uint16_t owner, const float at[3]) {
             return false;
         }
         ++g.yieldedDeleted;
+        still = still || ENTITY::DOES_ENTITY_EXIST(ref);
         if (b == g.byPtr.end()) continue;
         auto it = g.mine.find(b->second);
         g.byPtr.erase(b);
@@ -217,7 +226,7 @@ bool makeRoom(uint16_t owner, const float at[3]) {
         }
         g.mine.erase(it);
     }
-    return true;
+    return !still;
 }
 
 inline bool onBlob(uint8_t kind, const std::vector<uint8_t>& b) {
@@ -226,6 +235,7 @@ inline bool onBlob(uint8_t kind, const std::vector<uint8_t>& b) {
     g.maxDriven = std::min<int>(b[0], 255);  // SIX M: the server's cap (a byte), was held at 48 here
     g.maxParked = std::min<int>(b[1], 255);
     g.handover = (b[2] & 1) != 0;
+    g.hits = (b[2] & 4) != 0;
     g.parkedOk = g.maxParked > 0 && (b[2] & 2) != 0;
     g.drivenOk = g.maxDriven > 0;
     g.active = g.asked && (g.drivenOk || g.parkedOk);

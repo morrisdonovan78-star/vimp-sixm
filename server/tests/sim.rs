@@ -4223,9 +4223,21 @@ fn traffic_goes_on_with_the_player_who_stays() {
         stand(w);
         w.cl[a].send_move(car, at(10.0), w.now + w.skew[a]);
     });
+    let bea = w.cl[b].id.unwrap();
+    // Bea's game damaged and lit Ana's car: Ana's game is told, once, and by whom. Ana's own word on it goes nowhere.
+    let state = [0, 0, 3, 1, 120, 40, 2];
+    w.cl[a].blobs.clear();
+    w.cl[b].blobs.clear();
+    w.cl[a].send_blob(blob::KIND_CAR_HIT, &blob::car_hit(car, state));
+    w.cl[b].send_blob(blob::KIND_CAR_HIT, &blob::car_hit(car, state));
+    w.run(400, stand);
+    let told = |w: &World, i: usize| -> Vec<_> {
+        w.cl[i].blobs.iter().filter(|(k, _)| *k == blob::KIND_CAR_HURT).filter_map(|(_, d)| blob::read_car_hurt(d)).collect()
+    };
+    assert_eq!(told(&w, a), vec![(car, bea, state)]);
+    assert!(told(&w, b).is_empty());
     w.cl[a].send_blob(blob::KIND_TRAFFIC_RELEASE, &blob::npc_release(car));
     w.run(400, stand);
-    let bea = w.cl[b].id.unwrap();
     assert_eq!(w.core.vehicle_owner(car).map(|o| o.0), Some(bea), "the car is Bea's now");
     w.cl[b].set_node(car, vimp_proto::NODE_TRAFFIC, vimp_proto::traffic_meta(2, 0));
     w.run(400, |w| {

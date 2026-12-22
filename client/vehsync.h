@@ -73,6 +73,12 @@ struct Copy {
     uint64_t busyUntil = 0, saidAt = 0;
     Entity seats[4] = {};
     bool seatsRead = false, weIn = false;
+    // SIX M: made invincible; nothing can be broken on it then, not by its owner's state either (22-12-2026).
+    bool shielded = true;
+    uint64_t openUntil = 0;  // open for a moment, to take its owner's state
+    uint8_t base[vehstate::kParts] = {};  // how it read once its owner's state was on it (vehstate::sinceBase)
+    bool baseKnown = false;
+    uint64_t baseAt = 0;
     bool wrecked = false;  // blown up here because its driver's blew up (veh_wreck)
     bool horn = false, engineOn = false, sirenAudio = false, locked = false;  // horn: the copy's is sounding (ours)
     uint64_t sirenAt = 0;     // when the copy's siren was last set (at most every 1.5 s)
@@ -272,9 +278,25 @@ bool askParts(Vehicle v, uint8_t (&b)[vehstate::kParts]) {
     }
 }
 
-bool readParts(Vehicle v, uint8_t (&b)[vehstate::kParts]) {
+struct Glass {
+    uint8_t seen = 0;
+    uint64_t at = 0;
+};
+std::map<std::pair<uint64_t, uint64_t>, Glass> g_glass;  // by the car: its windows this game saw whole
+
+// `knownGone`: the windows this car is known to miss.
+bool readParts(Vehicle v, uint8_t (&b)[vehstate::kParts], uint8_t knownGone) {
     if (!g_cfg.vehParts || g_partsBroken) return false;
-    if (askParts(v, b)) return true;
+    if (askParts(v, b)) {
+        const uint64_t now = nowMs();
+        Glass& g = g_glass[{v.a, v.b}];
+        if (now - g.at > 120000) g.seen = 0;  // not looked at for long: the game may have given the name to another car
+        g.at = now;
+        b[vehstate::kWindows] = vehstate::windowsGone(b[vehstate::kWindows], g.seen, knownGone);
+        if (g_glass.size() > 512)
+            for (auto it = g_glass.begin(); it != g_glass.end();) it = now - it->second.at > 120000 ? g_glass.erase(it) : std::next(it);
+        return true;
+    }
     g_partsBroken = true;
     logf("veh state: parts off: a vehicle query failed (guarded)");
     return false;
@@ -288,15 +310,14 @@ int putParts(Vehicle v, const uint8_t (&have0)[vehstate::kParts], const uint8_t 
         int calls = 0;
         if (vehstate::needsRepair(have, want)) {
             vh::invoke<void>(0x562E51A9867EED7Dull, v);  // SET_VEHICLE_FIXED
-            ++calls;
-            std::memcpy(have, vehstate::State{}.parts, sizeof have);
+            return 1;  // the rest in a later frame (repairAndBreak)
         }
         if (std::abs(want[vehstate::kBody] - have[vehstate::kBody]) >= 8) {
-            vh::invoke<void>(0x0D73985FAA33551Bull, v, want[vehstate::kBody] / 250.f);  // SET_VEHICLE_BODY_HEALTH
+            vh::invoke<void>(0x0D73985FAA33551Bull, v, vehstate::bodyToSet(want[vehstate::kBody]));  // SET_VEHICLE_BODY_HEALTH
             ++calls;
         }
         if (std::abs(want[vehstate::kEngine] - have[vehstate::kEngine]) >= 8) {
-            vh::invoke<void>(0x74B9AB107423A466ull, v, want[vehstate::kEngine] / 250.f);  // SET_VEHICLE_ENGINE_HEALTH
+            vh::invoke<void>(0x74B9AB107423A466ull, v, vehstate::engineToSet(want[vehstate::kEngine]));  // SET_VEHICLE_ENGINE_HEALTH
             ++calls;
         }
         for (int i = 0; i < 6; ++i) {
@@ -644,7 +665,8 @@ void send(uint16_t net, Known& k, const vehstate::State& st) {
     g_relSend.push(it);
 }
 
-// The vehicles whose pose we report: the one we are in, and those of ours within 30 m (the one just left). Sent
+// The vehicles whose pose we report: the one we are in, and those of ours within 300 m (another player may damage one
+// we left standing: SIX M, it was 30 m). Sent
 // when it changes, and every 15 s while it is not intact.
 void ours(Ped me, uint64_t now) {
     Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
@@ -652,14 +674,14 @@ void ours(Ped me, uint64_t now) {
         if (!mv.net || !ENTITY::DOES_ENTITY_EXIST(mv.veh)) continue;
         Vector3 c = ENTITY::GET_ENTITY_COORDS(mv.veh, FALSE);
         float dx = c.x - at.x, dy = c.y - at.y, dz = c.z - at.z;
-        if (dx * dx + dy * dy + dz * dz > 30.f * 30.f && !PED::IS_PED_IN_VEHICLE(me, mv.veh, FALSE, FALSE, FALSE)) continue;
+        if (dx * dx + dy * dy + dz * dz > 300.f * 300.f && !PED::IS_PED_IN_VEHICLE(me, mv.veh, FALSE, FALSE, FALSE)) continue;
         Known& k = g_known[mv.net];
         vehstate::State st = k.st;  // what a part that is off or unreadable keeps
         uint32_t preset = 0;
         // A car handed to us keeps the preset it came with: our copy of it may not have taken it.
         if (readPreset(mv.veh, preset) && preset && !(mv.handed && st.preset)) st.preset = preset;
         uint8_t parts[vehstate::kParts];
-        if (readParts(mv.veh, parts)) std::memcpy(st.parts, parts, sizeof st.parts);
+        if (readParts(mv.veh, parts, st.parts[vehstate::kWindows])) std::memcpy(st.parts, parts, sizeof st.parts);
         bool burning = false;
         if (g_cfg.vehBurnout && !g_burnoutBroken) {
             if (!askBurnout(mv.veh, burning)) burnoutFailed();
@@ -766,12 +788,22 @@ void watchBoarding(Ped me, uint64_t now) {
     }
 }
 
+// SIX M: a copy can be hurt here once its owner's game takes our hits (carstate.h), but the one we sit in: only its
+// owner's game may end that one. An older server passes no hits on: every copy stays whole but for its owner's state.
+bool g_hitsGo = false;
+void shield(Copy& c, uint64_t now) {
+    const bool want = (c.weIn || !g_hitsGo) && now >= c.openUntil;
+    if (want == c.shielded || now - c.since < 1500) return;
+    c.shielded = want;
+    ENTITY::SET_ENTITY_INVINCIBLE(c.v, want ? TRUE : FALSE);
+}
+
 // The parts and the burnout on a copy: only what differs from what we last put on it.
 void repairAndBreak(uint16_t net, Copy& c, const vehstate::State& want, uint64_t now) {
     if (now - c.since < 1500 || now < c.partsAfter) return;
     if (g_cfg.vehParts && !g_partsBroken) {
         if (!c.haveRead) {
-            if (!readParts(c.v, c.have.parts)) return;
+            if (!readParts(c.v, c.have.parts, want.parts[vehstate::kWindows])) return;
             c.haveRead = true;
         }
         uint8_t to[vehstate::kParts];
@@ -782,13 +814,26 @@ void repairAndBreak(uint16_t net, Copy& c, const vehstate::State& want, uint64_t
             if (vehstate::needsRepair(c.have.parts, to)) std::memcpy(to, c.have.parts, sizeof to);
         }
         if (std::memcmp(to, c.have.parts, sizeof to) != 0) {
+            if (c.shielded) {  // opened now, put on at the next look
+                c.openUntil = now + 1500;
+                c.partsAfter = now + 100;
+                return shield(c, now);
+            }
+            // SIX M: a repair is done at the frame's end and undoes all that is broken in that frame, before or after
+            // it: alone in its frame, the rest at the next look.
+            const bool repair = vehstate::needsRepair(c.have.parts, to);
+            c.baseKnown = false;
+            c.baseAt = now + 600;  // the setters do it at the frame's end, a door falls a moment later
             int calls = putParts(c.v, c.have.parts, to);
             if (calls < 0) {
                 g_partsBroken = true;
                 logf("veh state: parts off: a vehicle setter failed (guarded)");
                 return;
             }
-            std::memcpy(c.have.parts, to, sizeof to);
+            if (repair) {
+                std::memcpy(c.have.parts, vehstate::State{}.parts, sizeof to);
+                c.partsAfter = now + 100;
+            } else std::memcpy(c.have.parts, to, sizeof to);
             if (calls && now - c.saidAt >= 1000) {
                 c.saidAt = now;
                 logf("veh state: vehicle %u applied (%d calls): %s%s", net, calls, partsText(want).c_str(),
@@ -888,7 +933,10 @@ void copies(Ped me, uint64_t now) {
     for (auto& [net, c] : g_copies) {
         auto f = g_remotes.find(net);
         if (f == g_remotes.end() || !f->second.spawned || !(f->second.ped == c.v) || !ENTITY::DOES_ENTITY_EXIST(c.v)) continue;
+        if (!c.wrecked) shield(c, now);  // also one whose owner has not said yet how it looks
         auto k = g_known.find(net);
+        if (!c.baseKnown && now - c.since >= 1500 && now >= c.baseAt)
+            c.baseKnown = readParts(c.v, c.base, k != g_known.end() ? k->second.st.parts[vehstate::kWindows] : 0);
         if (k == g_known.end() || !k->second.any) continue;
         if (g_look == 1) dress(net, c, k->second.st.preset, now);
         const vehstate::State& st = k->second.st;
@@ -901,6 +949,8 @@ void copies(Ped me, uint64_t now) {
             c.sirenParts = true;
         }
         bool wreck = (st.flags2 & vehstate::kWrecked) && g_cfg.vehWreck && !g_wreckBroken;
+        bool deadHere = false;
+        if (wreck && !c.wrecked && isWreck(c.v, deadHere) && deadHere) c.wrecked = true;  // it blew up here first (carstate.h)
         if (wreck && !c.wrecked && now - c.since >= 1500) {
             c.wrecked = true;
             bool quiet = now - c.since < 3000;  // the copy was made of a wreck

@@ -1,5 +1,7 @@
 // oneworld_test: one world for everyone (oneworld.h) and the check of hooked functions (headcheck.h), no game.
 #include "oneworld.h"
+#include "vehstate.h"
+#include <cstring>
 #include "headcheck.h"
 #include "ride.h"
 
@@ -59,6 +61,53 @@ int main() {
     std::vector<P> mid{{{180, 0, 0}}};
     check(makeShare(a, mid) > 0.6f && makeShare(a, mid) < 0.7f, "between near and far: in between");
 
+    {
+        Stuck s;
+        check(!s.step(0.3f, 6, 1000) && !s.step(4, 30, 1100), "a car that follows, or trails a little at speed, is not stuck");
+        check(!s.step(4, 6, 2000) && !s.step(5, 6, 2200) && s.step(5, 6, 2400), "0.35 s far behind: stuck");
+        check(!s.step(0.2f, 6, 2500) && !s.step(4, 6, 2600), "put in place: counted anew");
+        uint8_t a[vehstate::kParts] = {1, 0, 2, 0, 200, 250}, b[vehstate::kParts] = {0, 1, 0, 4, 240, 90};
+        check(vehstate::isWorse(b, a) && vehstate::isWorse(a, b), "each has damage the other lacks");
+        // The game's own scale, as measured: engine reads (set - 0.8) / 0.2, body 0.2 + 0.8 * set.
+        auto reads = [](float v) { return vehstate::health(v); };
+        bool same = true, alive = true;
+        for (int y = 0; y <= 250; ++y) {
+            const float e = vehstate::engineToSet(static_cast<uint8_t>(y)), b1 = vehstate::bodyToSet(static_cast<uint8_t>(y));
+            alive = alive && e >= 0.8f && e <= 1.f;
+            same = same && std::abs(reads((e - 0.8f) / 0.2f) - y) <= 1 && (y < 50 || std::abs(reads(0.2f + 0.8f * b1) - y) <= 1);
+        }
+        check(alive, "no engine health of a living car kills its copy");
+        check(same, "a copy reads the health its owner's car reads");
+        uint8_t bike = 0, car = 0, handed = 0;
+        check(!vehstate::windowsGone(0x3F, bike, 0) && !vehstate::windowsGone(0x30, car, 0), "windows a model never had are not gone");
+        check(vehstate::windowsGone(0x31, car, 0) == 0x01, "one seen whole, then not: gone");
+        const uint8_t asNew[6] = {0, 0, 0, 0, 250, 250}, hurt[6] = {0, 1, 2, 0, 150, 175}, close[6] = {0, 1, 2, 0, 130, 170};
+        check(vehstate::looksOther(asNew, hurt) && vehstate::looksOther(hurt, asNew), "a whole copy of a broken car is put right, and the other way round");
+        check(!vehstate::looksOther(hurt, close) && !vehstate::looksOther(asNew, asNew), "a few hundredths of health are not");
+        const uint8_t owner[6] = {0, 3, 0, 0, 150, 240}, base[6] = {3, 3, 0, 5, 112, 240}, shot[6] = {3, 3, 1, 13, 100, 200};
+        uint8_t got[6];
+        vehstate::sinceBase(base, base, owner, got);
+        check(!vehstate::isWorse(got, owner) && !vehstate::looksOther(got, owner), "a copy nothing happened to is its owner's car");
+        vehstate::sinceBase(shot, base, owner, got);
+        check(got[1] == 3 && got[2] == 1 && got[3] == 8 && got[4] == 138 && got[5] == 200, "only what was done to it since is told");
+        const uint8_t none[6] = {0, 0, 0, 0, 250, 250};
+        vehstate::sinceBase(none, none, owner, got);
+        check(got[1] == 3 && got[3] == 0, "a part that would not come off is not said to be back on");
+        check(vehstate::windowsGone(0x30, car, 0x01) == 0, "whole again after a repair");
+        check(vehstate::windowsGone(0x33, handed, 0x03) == 0x03, "handed to us without two of them: they stay gone");
+        uint8_t x[vehstate::kParts], y[vehstate::kParts];
+        std::memcpy(x, a, sizeof x), std::memcpy(y, b, sizeof y);
+        vehstate::addWorse(x, b), vehstate::addWorse(y, a);
+        check(!vehstate::isWorse(x, y) && !vehstate::isWorse(y, x) && x[4] == 200 && x[5] == 90 && x[1] == 1 && x[2] == 2 && x[3] == 4,
+              "told to each other, both cars are damaged the same");
+        const uint8_t open[vehstate::kParts] = {63, 0, 0, 0, 250, 246}, whole[vehstate::kParts] = {0, 0, 0, 0, 250, 250};
+        check(!vehstate::isWorse(open, whole), "open doors and a point of health are no damage");
+    }
+    const float edge[3] = {120, 0, 0};
+    std::vector<P> beside1{{{5, 0, 0}}}, there{{{130, 20, 0}}};
+    check(!leftBehind(edge, a, beside1), "at the edge of two players side by side: nobody's to hand over");
+    check(leftBehind(edge, a, there), "far from us and near another player: theirs now");
+    check(!leftBehind(a, there[0].pos, there), "and it never comes straight back");
     check(kindNow(kParked, true, 0, 0) == kDriven, "a driver got in: driven");
     check(kindNow(kParked, false, 5.0f, 0) == kDriven, "it moves, whoever drives: driven");
     check(kindNow(kDriven, false, 0, 3000) == kDriven && kindNow(kDriven, false, 0, 11000) == kParked, "left standing: parked after 10 s");

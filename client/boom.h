@@ -169,6 +169,15 @@ void step(Ped me, uint64_t now) {
     }
 }
 
+// SIX M: an explosion of this game's own within `m` metres in the last three seconds. Another game's is only shown
+// here (explosion_damage 0): the game it was in says what it did to the cars around it (carstate.h).
+bool oursNear(const Vector3& at, float m, uint64_t now) {
+    const float p[3] = {at.x, at.y, at.z};
+    for (const Seen& s : g_seen)
+        if (!s.theirs && now - s.t < 3000 && dist2(s.p, p) < m * m) return true;
+    return false;
+}
+
 // Someone else's explosion (EVENT_EXPLOSION from the server): shown here at once.
 void play(uint16_t from, const std::vector<uint8_t>& d, uint64_t now) {
     if (!g_cfg.explosionSync || g_broken || d.size() < 17) return;

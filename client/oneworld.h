@@ -37,6 +37,37 @@ template <typename Players> float makeShare(const float mine[3], const Players& 
     return 1.0f / sum;
 }
 
+// A copy that cannot follow its car: something stands in its way here and not there. It was pushed on with up to 12 m/s
+// until it was 15 m off, which lifted it off the ground and threw whatever stood there. After kStuckMs this far behind
+// it is no longer pushed: it waits, and is put at its car's place as soon as that place is free here.
+constexpr float kStuckM = 2.5f;
+constexpr uint64_t kStuckMs = 350;
+struct Stuck {
+    uint64_t since = 0;
+    bool step(float behind, float speed, uint64_t now) {
+        if (behind <= kStuckM + 0.12f * speed) {  // a fast car trails its pose by more
+            since = 0;
+            return false;
+        }
+        if (!since) since = now;
+        return now - since >= kStuckMs;
+    }
+};
+
+// Did we leave this place to another player: far from us, and near them. The two distances keep one that is nobody's
+// (at the edge of both, taken away by each game as it gets it) from going back and forth between two games.
+constexpr float kLeftM = 100.0f, kStaysM = 75.0f;
+template <typename Players> bool leftBehind(const float at[3], const float mine[3], const Players& players) {
+    auto within = [&](const float p[3], float m) {
+        const float dx = at[0] - p[0], dy = at[1] - p[1], dz = at[2] - p[2];
+        return dx * dx + dy * dy + dz * dz <= m * m;
+    };
+    if (within(mine, kLeftM)) return false;
+    for (const auto& p : players)
+        if (within(p.pos, kStaysM)) return true;
+    return false;
+}
+
 // A shared car's kind now (1 driven: sent 10 times a second, 2 parked: once a second). It was decided once, when the
 // car was first seen: most traffic has no driver yet then, and moved on the others' screens once a second.
 constexpr uint8_t kDriven = 1, kParked = 2;

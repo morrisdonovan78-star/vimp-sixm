@@ -141,6 +141,8 @@ pub const NET_DELTA: u8 = 1 << 2;
 pub const NET_TOKEN: u8 = 1 << 3;
 /// Atomic reliable player introduction and initial pose.
 pub const NET_PLAYER_BASELINE: u8 = 1 << 4;
+/// SIX M: quantized snapshots with their angles in radians (`QF_RADIANS`), as the game has them.
+pub const NET_RADIANS: u8 = 1 << 5;
 
 /// Encodes a `KIND_HELLO_NET` body: `u8 flags`, plus optional `u32 token` when `token != 0`.
 pub fn hello_net(flags: u8, token: u32) -> Vec<u8> {
@@ -180,6 +182,36 @@ pub const KIND_TRAFFIC_RELEASE: u8 = 46;
 /// `KIND_HELLO_TRAFFIC` flags.
 pub const TRAFFIC_HANDOVER: u8 = 1 << 0;
 pub const TRAFFIC_PARKED: u8 = 1 << 1;
+/// SIX M: hits on another game's car go to its owner (KIND_CAR_HIT).
+pub const TRAFFIC_HITS: u8 = 1 << 2;
+
+/// Client to server: a car another game owns was damaged here. u16 its entity, then 7 bytes: its six bytes of parts as
+/// in NODE_VEHSTATE after the hit, and u8 flags (bit 0 it blew up, bit 1 it is on fire).
+pub const KIND_CAR_HIT: u8 = 61;
+/// Server to the car's owner: u16 the car, u16 the player whose game says so, then the same 7 bytes. The owner's car
+/// takes the worse of both.
+pub const KIND_CAR_HURT: u8 = 62;
+
+pub fn car_hit(net: u16, state: [u8; 7]) -> Vec<u8> {
+    let mut v = net.to_le_bytes().to_vec();
+    v.extend_from_slice(&state);
+    v
+}
+
+pub fn read_car_hit(b: &[u8]) -> Option<(u16, [u8; 7])> {
+    Some((u16::from_le_bytes(b.get(0..2)?.try_into().ok()?), b.get(2..9)?.try_into().ok()?))
+}
+
+pub fn car_hurt(net: u16, by: u16, state: [u8; 7]) -> Vec<u8> {
+    let mut v = net.to_le_bytes().to_vec();
+    v.extend_from_slice(&by.to_le_bytes());
+    v.extend_from_slice(&state);
+    v
+}
+
+pub fn read_car_hurt(b: &[u8]) -> Option<(u16, u16, [u8; 7])> {
+    Some((u16::from_le_bytes(b.get(0..2)?.try_into().ok()?), u16::from_le_bytes(b.get(2..4)?.try_into().ok()?), b.get(4..11)?.try_into().ok()?))
+}
 
 /// Server -> client `KIND_HELLO_TRAFFIC` body: `u8 max_traffic`, `u8 max_parked`, `u8 flags`.
 pub fn hello_traffic(max_traffic: u8, max_parked: u8, flags: u8) -> Vec<u8> {

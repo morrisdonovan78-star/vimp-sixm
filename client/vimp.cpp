@@ -490,11 +490,16 @@ bool fullNearOther();
 float radius();
 void step(Ped me, uint64_t now);
 }
+namespace carstate {
+bool onBlob(uint8_t kind, const std::vector<uint8_t>& b, uint64_t now);
+void reset();
+}
 namespace trafficsync {
 bool active();
 bool yieldsAt(float x, float y, float z);
 float makePart();
 bool sharedCopy(uint16_t net);
+bool ownCarAt(const float at[3], float m);
 bool makeRoom(uint16_t owner, const float at[3]);
 void takenByUs(Vehicle v);
 bool drivenActive();
@@ -1517,6 +1522,8 @@ struct Remote {
     int carAirN = 0;                      // frames its height followed its pose (for the log)
     bool carPlaced = false;
     ride::Angles ride;      // its angles while we sit in it (ride.h)
+    oneworld::Stuck stuck;  // something is in its way here (oneworld.h)
+    uint32_t stuckN = 0;
     bool carStill = false;  // at rest at its pose: left to its own physics (driveVehicle; hysteresis)
     // Animation sync (animsync.h).
     anim::MotionNode motion;           // its NODE_MOTION (an older client sends none), as it came: getting in acts on it
@@ -2924,13 +2931,16 @@ void onItem(const Item& it, uint64_t now) {
                     g_netCaps = agreed;
                     if ((agreed & NET_TOKEN) && tok != 0) g_sessionToken.store(tok, std::memory_order_relaxed);
                     if (agreed != 0)
-                        logf("net: Phase 0 caps negotiated (batch=%d quant=%d delta=%d token=%d player_baseline=%d)",
-                             !!(agreed & NET_BATCH), !!(agreed & NET_QUANT), !!(agreed & NET_DELTA), !!(agreed & NET_TOKEN), !!(agreed & NET_PLAYER_BASELINE));
+                        logf("net: Phase 0 caps negotiated (batch=%d quant=%d delta=%d token=%d player_baseline=%d radians=%d)",
+                             !!(agreed & NET_BATCH), !!(agreed & NET_QUANT), !!(agreed & NET_DELTA), !!(agreed & NET_TOKEN), !!(agreed & NET_PLAYER_BASELINE),
+                             !!(agreed & NET_RADIANS));
                 }
             }
             else if (objsync::onBlob(it.blobKind, body)) {
             }
             else if (trafficsync::onBlob(it.blobKind, body)) {
+            }
+            else if (carstate::onBlob(it.blobKind, body, now)) {
             }
             else if (crimesync::onBlob(it.blobKind, body)) {
             }
@@ -3334,7 +3344,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             g_relSend.fastRetransmit = true;
             g_netWant = NET_PLAYER_BASELINE;
             if (g_cfg.netBatch) g_netWant |= NET_BATCH;
-            if (g_cfg.netQuant) g_netWant |= NET_QUANT;
+            if (g_cfg.netQuant) g_netWant |= NET_QUANT | NET_RADIANS;
             if (g_cfg.netSessionToken) g_netWant |= NET_TOKEN;
             if (g_netWant != 0) sendBlob(41, {g_netWant});
             sendBlob(55, streamRevision());      // KIND_HELLO_STREAM: the streamed files the launcher got (none: empty)
@@ -4541,7 +4551,7 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
         if (shared) {
             if (!trafficsync::makeRoom(rm.owner, p.pos)) {
                 setState(id, rm, "waiting: our own car is on its spot", now);
-                rm.nextSpawnTry = now + 500;
+                rm.nextSpawnTry = now + 100;
                 return false;
             }
         } else if (rm.spawnFails == 0) clearForCopy(id, p.pos);
@@ -4652,6 +4662,24 @@ bool guardedGroundZ(float x, float y, float z, float& gz) {
     }
 }
 
+// Is the place a stuck copy should be at free here: no other car, and not us standing there.
+bool carPlaceFree(uint16_t id, const Remote& rm, const float at[3]) {
+    constexpr float kClear = 2.6f;
+    if (trafficsync::ownCarAt(at, kClear)) return false;
+    auto on = [&](Entity e) {
+        const Vector3 c = ENTITY::GET_ENTITY_COORDS(e, FALSE);
+        const float p[3] = {c.x, c.y, c.z};
+        return oneworld::samePlace(p, at, kClear);
+    };
+    const Ped me = PLAYER::PLAYER_PED_ID();
+    if (!PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE) && on(me)) return false;
+    for (auto& [l, mv] : g_myVehicles)
+        if (ENTITY::DOES_ENTITY_EXIST(mv.veh) && on(mv.veh)) return false;
+    for (auto& [oid, o] : g_remotes)
+        if (oid != id && o.kind == ENTITY_VEHICLE && o.spawned && ENTITY::DOES_ENTITY_EXIST(o.ped) && on(o.ped)) return false;
+    return true;
+}
+
 void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (!ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         logf("vehicle %u: the game removed our copy; creating it again", id);
@@ -4714,6 +4742,12 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     float poseSpeed = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]);
 
     bool snap = !rm.carPlaced || errH > g_cfg.carSnap || std::fabs(dz) > 3.0f;
+    // SIX M: something here is in its way: not pushed through it, but put past it when there is room.
+    const bool stuck = !snap && !isBoat && rm.stuck.step(errH, poseSpeed, now);
+    if (stuck && carPlaceFree(id, rm, p.pos)) snap = true;
+    if (snap) rm.stuck.since = 0;
+    if (stuck && (++rm.stuckN & (rm.stuckN - 1)) == 0)
+        logf("car %u: something is in its way here (%.1f m behind): %s", id, errH, snap ? "put at its place" : "it waits, not pushed");
     if (snap) {
         // car_snap_lift (standing) and car_snap_lift_moving: keep above local ground without lifting low cars
         // to 0.78 m or hovering standing cars 0.30 m above elevated props.
@@ -4843,7 +4877,7 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
             }
         }
     }
-    if (!still) vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(vx, vy, vz));  // SET_ENTITY_VELOCITY
+    if (!still && (!stuck || snap)) vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(vx, vy, vz));  // SET_ENTITY_VELOCITY
     // Its owner's spin shapes its angles between poses and past the newest (above); its angular velocity is never
     // written (in 0.2.9-beta.4 two players could not get out of their cars while it was written on the other's copy
     // near them, and ViceHook has SET_ENTITY_ANGULAR_VELOCITY as inferred, not checked).
@@ -9030,6 +9064,7 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared);
 #include "pedactivity.h"
 #include "speechlog.h"
 #include "trafficsync.h"
+#include "carstate.h"
 uint16_t sharedVehicleNet(Vehicle v, bool& shared) {
     shared = false;
     if (!v.valid()) return 0;
@@ -9086,6 +9121,7 @@ void netDisconnect(uint64_t now) {
     g_sessionToken.store(0, std::memory_order_relaxed);
     g_quantDec.reset();
     vsync::reset();
+    carstate::reset();
     objsync::reset();
     pedactivity::reset();
     trafficsync::reset();
@@ -9446,7 +9482,9 @@ void tick() {
     lastStart = t0;
     g_step = "";
     crashwatch::beat(t0);  // the hang watch (crashwatch.h)
+    crashwatch::passBegins();
     tickBody();
+    crashwatch::passEnds();
     uint64_t took = nowMs() - t0;
     if (took > 500) logf("pause: our pass took %llu ms (%s)", (unsigned long long)took, *g_step ? g_step : "-");
 }
@@ -9530,6 +9568,7 @@ void tickBody() {
         g_sessionToken.store(0, std::memory_order_relaxed);
         g_quantDec.reset();
         vsync::reset();
+        carstate::reset();
         objsync::reset();
         pedactivity::reset();
         trafficsync::reset();
@@ -9807,6 +9846,7 @@ void tickBody() {
     pedactivity::step(me, now);
     speechlog::step(me, now);
     trafficsync::step(me, now);
+    carstate::step(me, now);
     crimesync::step(me, now);
     polishsync::step(me, now);
     // S34: F4 test scoreboard summary (logs a compact live snapshot of all sync subsystems when pressed).

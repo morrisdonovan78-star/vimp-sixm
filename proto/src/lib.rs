@@ -117,6 +117,11 @@ pub const Q_VEL: u8 = 1 << 3;
 pub const Q_FLAGS: u8 = 1 << 4;
 pub const Q_ROT: u8 = 1 << 5;
 pub const Q_SPIN: u8 = 1 << 6;
+/// SIX M: a flag of a whole `SNAPSHOT_QUANT`: its angles are radians, the heading a full turn over 65536 (0.0055
+/// degrees a step), pitch and roll in ten thousandths. Without it they are as before: packed as if in degrees. The
+/// poses hold radians, so a heading came in steps of 0.31 degrees and one below zero 106 degrees off (it was wrapped
+/// by 360), and a pitch or roll under 2.9 degrees not at all, over that in steps of 0.6.
+pub const QF_RADIANS: u8 = 4;
 /// Anyone to server, no HELLO needed: what are you? (u64 asker's time). Answered with INFO_REPLY.
 pub const INFO: u8 = 6;
 pub const INFO_REPLY: u8 = 13;
@@ -933,6 +938,25 @@ impl Msg {
         ack: Option<(u32, u32)>,
         max_bytes: usize,
     ) -> Vec<Vec<u8>> {
+        Self::encode_snapshot_quant_as(tick, moved, ack, max_bytes, false)
+    }
+
+    /// As `encode_snapshot_quant`; `radians`: for a peer with `NET_RADIANS` (see `QF_RADIANS`).
+    pub fn encode_snapshot_quant_as(
+        tick: u32,
+        moved: &[Moved],
+        ack: Option<(u32, u32)>,
+        max_bytes: usize,
+        radians: bool,
+    ) -> Vec<Vec<u8>> {
+        fn r_ang(rad: f32) -> u16 {
+            let turn = std::f32::consts::TAU;
+            let d = if rad.is_finite() { rad.rem_euclid(turn) } else { 0.0 };
+            ((d / turn) * 65536.0).round() as u32 as u16
+        }
+        fn r_rot(rad: f32) -> i16 {
+            if rad.is_finite() { (rad.clamp(-3.2767, 3.2767) * 10000.0).round() as i16 } else { 0 }
+        }
         fn put_i24(w: &mut Vec<u8>, v: i32) {
             let c = v.clamp(-8_388_607, 8_388_607);
             let b = c.to_le_bytes();
@@ -956,7 +980,8 @@ impl Msg {
                 0
             }
         }
-        fn encode_entry(m: &Moved) -> Vec<u8> {
+        let units = if radians { QF_RADIANS } else { 0 };
+        let encode_entry = |m: &Moved| -> Vec<u8> {
             let p = &m.pose;
             let mut mask = 0u8;
             let mut body = Vec::with_capacity(28);
@@ -964,15 +989,17 @@ impl Msg {
             for v in p.pos {
                 put_i24(&mut body, (v * 1000.0).round() as i32);
             }
-            body.extend_from_slice(&q_ang(p.heading).to_le_bytes());
+            body.extend_from_slice(&if radians { r_ang(p.heading) } else { q_ang(p.heading) }.to_le_bytes());
             for v in p.vel {
                 body.extend_from_slice(&q_vel(v).to_le_bytes());
             }
             body.push(p.flags);
-            if p.rot[0].abs() >= 0.05 || p.rot[1].abs() >= 0.05 {
+            let least = if radians { 0.001 } else { 0.05 };
+            if p.rot[0].abs() >= least || p.rot[1].abs() >= least {
                 mask |= Q_ROT;
-                body.extend_from_slice(&q_rot(p.rot[0]).to_le_bytes());
-                body.extend_from_slice(&q_rot(p.rot[1]).to_le_bytes());
+                for v in [p.rot[0], p.rot[1]] {
+                    body.extend_from_slice(&if radians { r_rot(v) } else { q_rot(v) }.to_le_bytes());
+                }
             }
             if let Some(s) = &p.spin {
                 mask |= Q_SPIN;
@@ -986,7 +1013,7 @@ impl Msg {
             out.push(mask);
             out.extend_from_slice(&body);
             out
-        }
+        };
 
         let max_bytes = max_bytes.max(128);
         let mut out = Vec::new();
@@ -995,7 +1022,7 @@ impl Msg {
             let mut d = vec![MAGIC[0], MAGIC[1], SNAPSHOT_QUANT];
             d.extend_from_slice(&tick.to_le_bytes());
             d.push(0); // count
-            let mut flags = 0u8;
+            let mut flags = units;
             if ack_rem.is_some() {
                 flags |= 1;
             }
@@ -1014,7 +1041,7 @@ impl Msg {
             d.extend_from_slice(&tick.to_le_bytes());
             let count_at = d.len();
             d.push(0); // count placeholder
-            let mut flags = 0u8;
+            let mut flags = units;
             if a.is_some() {
                 flags |= 1;
             }
@@ -1081,7 +1108,8 @@ impl Msg {
                 p.pos[2] += (r.u16()? as i16) as f32 / 1000.0;
             }
             if (mask & Q_HEADING) != 0 {
-                p.heading = (r.u16()? as f32) * (360.0 / 65536.0);
+                let turn = if (flags & QF_RADIANS) != 0 { std::f32::consts::TAU } else { 360.0 };
+                p.heading = (r.u16()? as f32) * (turn / 65536.0);
             }
             if (mask & Q_VEL) != 0 {
                 p.vel = [
@@ -1094,7 +1122,8 @@ impl Msg {
                 p.flags = r.u8()?;
             }
             if (mask & Q_ROT) != 0 {
-                p.rot = [(r.u16()? as i16) as f32 / 100.0, (r.u16()? as i16) as f32 / 100.0];
+                let unit = if (flags & QF_RADIANS) != 0 { 10000.0 } else { 100.0 };
+                p.rot = [(r.u16()? as i16) as f32 / unit, (r.u16()? as i16) as f32 / unit];
             }
             if (mask & Q_SPIN) != 0 {
                 p.spin = Some(r.spin()?);
@@ -2872,6 +2901,26 @@ mod tests {
         assert_eq!(wrapped.len(), raw.len() + 5);
         assert_eq!(Msg::unwrap_token(&wrapped), Some((0xDEAD_BEEF, raw)));
         assert_eq!(Msg::unwrap_token(b"VM\x04"), None);
+    }
+
+    /// A peer with NET_RADIANS gets every angle as it is, to a hundredth of a degree; one without gets what it got before.
+    #[test]
+    fn a_quantized_snapshot_in_radians_keeps_every_angle() {
+        let tau = std::f32::consts::TAU;
+        for k in 0..400 {
+            let h = -4.0 + k as f32 * 0.021;
+            let tilt = -0.6 + k as f32 * 0.003;
+            let m = Moved { net: 7, t: 5, pose: Pose { heading: h, rot: [tilt, -tilt], ..Pose::default() } };
+            let d = Msg::encode_snapshot_quant_as(1, &[m], Some((9, 0b10)), SNAPSHOT_MAX_BYTES, true);
+            let (tick, ack, got) = Msg::decode_snapshot_quant(&d[0], |_, _| None).unwrap();
+            assert_eq!((tick, ack), (1, Some((9, 0b10))));
+            let p = got[0].pose;
+            let off = (p.heading - h + tau / 2.0).rem_euclid(tau) - tau / 2.0;
+            assert!(off.abs() < 0.0002, "heading {h} came as {}", p.heading);
+            assert!((p.rot[0] - tilt).abs() < 0.0011 && (p.rot[1] + tilt).abs() < 0.0011, "tilt {tilt} came as {:?}", p.rot);
+            let old = Msg::encode_snapshot_quant(1, &[m], None, SNAPSHOT_MAX_BYTES);
+            assert_eq!(old[0][8] & QF_RADIANS, 0, "an older client is sent what it knows");
+        }
     }
 
     #[test]
