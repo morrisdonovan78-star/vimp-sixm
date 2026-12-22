@@ -9,6 +9,9 @@
 // breaks but is at rest (no fragment cache entry): it reported benches and signs, and whole street lights and fences,
 // as broken, and other games broke them. HELLO_OBJECTS now says so (OBJECTS_TRUE_BROKEN); the server ignores the
 // reports of an older game.
+// SIX M: the flag and the model are read from the object itself. Asking by reference took a slot in the game's reference
+// pool (1850, pending.h) for every object within 80 m and kept it while the object lived; near many objects that filled
+// the pool and the game stopped (+0xD3BBEF). A reference is made only for an object that has to be broken here.
 // A broken object of another game's is broken here with _DAMAGE_OBJECT_FRAGMENT_BY_INDEX, and if that did not break
 // it, with BREAK_ALL_OBJECT_FRAGMENT_BONES; again whenever the object is made anew (it streamed out and in).
 #pragma once
@@ -18,7 +21,6 @@ namespace objsync {
 constexpr uint8_t KIND_HELLO_OBJECTS = 42, KIND_OBJ_STATE = 43;
 constexpr uint8_t OBJ_BROKEN = 1, OBJ_LOOTED = 2, OBJ_FRAG = 4;
 constexpr uint8_t OBJECTS_TRUE_BROKEN = 1;  // HELLO_OBJECTS flags: our reports come from HAS_OBJECT_BEEN_BROKEN
-constexpr uint64_t kHasBeenBroken = 0xB633BC1D754048F3ull;      // HAS_OBJECT_BEEN_BROKEN(Object, BOOL)
 constexpr uint64_t kDamageObjFrag = 0x406466F555530CC3ull;      // _DAMAGE_OBJECT_FRAGMENT_BY_INDEX(Object, int)
 constexpr uint64_t kBreakAllBones = 0xBE5AA4907B9D41DCull;      // BREAK_ALL_OBJECT_FRAGMENT_BONES(Object)
 constexpr int kApplyTries = 2;  // a made object: by index, then all its bones
@@ -97,11 +99,22 @@ inline bool onBlob(uint8_t kind, const std::vector<uint8_t>& b) {
     return true;
 }
 
-inline bool readBroken(Entity e, bool& out) {
-    __try {
-        out = vh::invoke<BOOL>(kHasBeenBroken, e, FALSE) != 0;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+// What HAS_OBJECT_BEEN_BROKEN(obj, FALSE) reads, from the object's own address.
+inline bool readBroken(uintptr_t obj, bool& out) {
+    uint32_t flags = 0;
+    if (!readU32(obj + pending::kObjectFlags, flags)) return false;
+    out = (flags & pending::kObjectBroken) != 0;
+    return true;
+}
+
+// What GET_ENTITY_MODEL gives, from the object's own address (modelKeyOf without the reference); 0: not readable.
+inline uint32_t modelAt(uintptr_t obj) {
+    uint64_t dyn = 0, key = 0;
+    uint32_t idx = 0;
+    if (!readU64(obj + 0x20, dyn) || !dyn || !readU32(dyn + 0x5C, idx)) return 0;
+    uint64_t mi = modelInfoOf(idx);
+    if (!mi || !readU64(mi + 0x60, key)) return 0;
+    return static_cast<uint32_t>(key);
 }
 
 // try 1: the fragment the sender broke (by index); try 2: every bone, for an object the first did not break.
@@ -137,18 +150,12 @@ inline void step(Ped me, uint64_t now) {
         if (!population::entityPos(p, x, y, z)) continue;
         float d2 = (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z);
         if (d2 > r2) continue;
-        Entity ref;
-        if (!clearworld::refOf(p, ref) || !ENTITY::DOES_ENTITY_EXIST(ref)) continue;
-        uint32_t model = static_cast<uint32_t>(modelOf(ref));
+        bool isBroken = false;
+        if (!readBroken(p, isBroken)) continue;  // gone since the pool was listed
+        if (!isBroken && nearby.empty()) continue;
+        uint32_t model = modelAt(p);
         if (!model) continue;
         uint64_t k = objKey(model, x, y, z);
-        bool isBroken = false;
-        if (!readBroken(ref, isBroken)) {
-            ++g.errors;
-            g.broken = true;
-            logf("objects: off: HAS_OBJECT_BEEN_BROKEN failed (guarded)");
-            return;
-        }
         // Another game's broken object: broken here too, on each object the game makes for it.
         for (Rec* rec : nearby) {
             if (rec->model != model) continue;
@@ -166,6 +173,8 @@ inline void step(Ped me, uint64_t now) {
                 continue;
             }
             if (rec->tries >= kApplyTries) continue;
+            Entity ref;
+            if (!newcars::refsFree(pending::kCopySpare, "breaking an object") || !clearworld::refOf(p, ref)) continue;
             ++rec->tries;
             if (!applyDamage(ref, rec->fragIdx, rec->tries)) {
                 ++g.errors;

@@ -106,8 +106,29 @@ bool init() {
     return true;
 }
 
-// May a new car be asked for now? false while the table holds kMaxPending or more.
+// Are `spare` slots free in the reference pool? A full pool stops the game (pending.h). Works with pending_guard=0 too.
+bool refsFree(uint32_t spare, const char* what) {
+    static uint64_t said = 0;
+    static uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
+    uint64_t pool = 0;
+    uint8_t h[0x14];
+    if (!base || !readU64(base + pending::kRefPoolRva, pool) || pool < 0x10000 || !readBytes(static_cast<uintptr_t>(pool), h, sizeof h))
+        return true;
+    if (pending::poolSpare(h, spare)) return true;
+    uint64_t now = nowMs();
+    if (now - said >= 10000) {
+        said = now;
+        uint32_t cap = 0, used = 0;
+        std::memcpy(&cap, h + 0x0C, 4);
+        std::memcpy(&used, h + 0x10, 4);
+        logf("ref pool: %u of %u in use, nearly full: %s waits", used, cap, what);
+    }
+    return false;
+}
+
+// May a new car be asked for now? false while the table holds kMaxPending or more, or the reference pool is nearly full.
 bool room(const char* what) {
+    if (!refsFree(pending::kCopySpare, what)) return false;
     if (!init()) return true;
     pending::Table t;
     if (!table(t) || t.room()) {

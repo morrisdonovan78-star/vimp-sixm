@@ -439,6 +439,7 @@ void scan(Ped me, uint64_t now) {
             if (nearOther(n.pos)) ++g.unsharedSeen;
             continue;
         }
+        if (!newcars::refsFree(pending::kShareSpare, "sharing more people")) break;
         Entity ref;
         if (!clearworld::refOf(p, ref)) continue;
         bool mission = false, player = false;

@@ -72,9 +72,31 @@ void poolUseReadsTheHeader() {
     check(pending::poolUse(h) < 0, "pool: empty header");
 }
 
+void thePoolKeepsSlotsForTheGame() {
+    uint8_t h[0x14] = {};
+    auto used = [&h](uint32_t v) {
+        uint32_t cap = 1850;
+        std::memcpy(h + 0x0C, &cap, 4);
+        std::memcpy(h + 0x10, &v, 4);
+    };
+    used(1100);
+    check(pending::poolSpare(h, pending::kShareSpare), "spare: a usual world shares everything");
+    used(1700);
+    check(pending::poolSpare(h, pending::kShareSpare), "spare: exactly kShareSpare free still shares");
+    used(1701);
+    check(!pending::poolSpare(h, pending::kShareSpare) && pending::poolSpare(h, pending::kCopySpare), "spare: sharing stops before copies do");
+    used(1826);  // Dec 22: half a minute before a player's game stopped
+    check(!pending::poolSpare(h, pending::kShareSpare) && !pending::poolSpare(h, pending::kCopySpare), "spare: nothing more at 1826");
+    used(1850);
+    check(!pending::poolSpare(h, 1), "spare: full");
+    std::memset(h, 0, sizeof h);
+    check(pending::poolSpare(h, pending::kCopySpare), "spare: not a pool, nothing is held back");
+}
+
 }  // namespace
 
 int main() {
+    thePoolKeepsSlotsForTheGame();
     theVehicleTableIsReadAndBounded();
     poolUseReadsTheHeader();
     printf(fails ? "pending_test: %d FAILED\n" : "pending_test: all ok\n", fails);

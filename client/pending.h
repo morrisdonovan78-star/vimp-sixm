@@ -26,6 +26,14 @@ constexpr uint32_t kMaxPending = 60;
 constexpr uint64_t kSettleMs = 3000;
 // The share of the reference pool above which it is worth saying.
 constexpr float kRefPoolMaxUse = 0.25f;
+// The pool's size on this build is 1850, and the game stops itself (int 3 at +0xD3BBEF) on the first reference it
+// cannot make. So we leave slots for the game: nothing more is shared with fewer than kShareSpare free, and no copy
+// is made with fewer than kCopySpare free. Both wait and go on by themselves when slots come back.
+constexpr uint32_t kShareSpare = 150;
+constexpr uint32_t kCopySpare = 80;
+// An object's flags (u32 at +0xB0): bit 1 is what HAS_OBJECT_BEEN_BROKEN(obj, FALSE) answers (its worker, +0x4C1EB80).
+constexpr uint32_t kObjectFlags = 0xB0;
+constexpr uint32_t kObjectBroken = 2;
 
 struct Table {
     uint32_t capacity = 0;
@@ -63,6 +71,15 @@ inline float poolUse(const uint8_t (&header)[0x14]) {
     std::memcpy(&used, header + 0x10, 4);
     if (!cap || used > cap) return -1.f;
     return static_cast<float>(used) / static_cast<float>(cap);
+}
+
+// Are at least `spare` slots free? From the pool's header bytes; not a pool: true (nothing to go by).
+inline bool poolSpare(const uint8_t (&header)[0x14], uint32_t spare) {
+    if (poolUse(header) < 0) return true;
+    uint32_t cap, used;
+    std::memcpy(&cap, header + 0x0C, 4);
+    std::memcpy(&used, header + 0x10, 4);
+    return cap - used >= spare;
 }
 
 }  // namespace pending

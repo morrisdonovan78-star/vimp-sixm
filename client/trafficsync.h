@@ -378,6 +378,7 @@ inline void step(Ped me, uint64_t now) {
         for (const Near& n : cand) {
             const uintptr_t ptr = n.ptr;
             const float x = n.x, y = n.y, z = n.z;
+            if (!newcars::refsFree(pending::kShareSpare, "sharing more cars")) break;
             Entity ref;
             if (!clearworld::refOf(ptr, ref) || !ENTITY::DOES_ENTITY_EXIST(ref)) continue;
             bool isMission = false;

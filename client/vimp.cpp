@@ -510,6 +510,7 @@ namespace clearworld { bool command(const std::string& line); }
 namespace actionprobe { bool command(const std::string& line); }
 namespace newcars {  // pendingguard.h
 bool room(const char* what);
+bool refsFree(uint32_t spare, const char* what);
 void made(Vehicle v);
 void beforeDelete(Vehicle v);
 }
@@ -5107,6 +5108,11 @@ bool trySpawn(uint16_t id, Remote& rm, uint64_t now) {
                 if (g_job.state) return false;  // creation itself is still serialized
                 break;
             }
+        }
+        // A shared person's copy waits while the reference pool is nearly full; a player's copy never does.
+        if (rm.kind == ENTITY_PED && !newcars::refsFree(pending::kCopySpare, "a person's copy")) {
+            rm.nextSpawnTry = now + 500;
+            return false;
         }
         setState(id, rm, "creating", now);
         askSpawn(id, rm, false, model, p.pos, p.heading, now);
