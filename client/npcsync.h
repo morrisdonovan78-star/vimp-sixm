@@ -69,6 +69,8 @@ struct Mine {
     float at[3] = {};            // where the last scan saw it
     int onTheirs = 0;            // scans in a row it stood on another player's person (oneworld.h)
     uint64_t releasedAt = 0;     // given up (KIND_NPC_RELEASE), its next owner not said yet: nothing more is sent of it
+    bool taken = false;          // handed to us by another game: ours to take away again (oneworld.h, unseen)
+    uint64_t unseenSince = 0;
     bool keepClothes = false;    // handed to us with its maker's clothes known: those stay the ones everybody is told
 };
 
@@ -105,6 +107,7 @@ struct State {
     std::unordered_set<uint16_t> yieldSaid;
     float myPos[3] = {};  // where we were at the last scan
     int handoversSaid = 0;
+    int leftoversGone = 0;
     int yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0, unsharedRemoved = 0, unsharedSeen = 0;
     std::unordered_set<uintptr_t> scripted;  // a script's people near us, not shared (counted for the log)
 } g;
@@ -270,6 +273,7 @@ bool onOwner(uint16_t net, uint16_t owner) {
         // Read from our copy, clothes the copy did not have on yet became everybody's (23-12-2026: person 20559, 25
         // items from its maker, then 22 others from the next owner).
         m.keepClothes = osync::knowsClothes(net);
+        m.taken = true;
         ENTITY::SET_ENTITY_INVINCIBLE(m.ref, FALSE);
         g.byPtr[ptr] = local;
         g_remotes.erase(it);  // prevent trySpawn from creating a duplicate copy
@@ -439,6 +443,17 @@ inline bool onTheirs(const std::vector<Spot>& all, const float at[3], bool claim
     return false;
 }
 
+// One handed to us that nobody can see any more (oneworld.h, unseen), and that no script has taken since.
+bool unseenFor(Mine& m, const float here[3], uint64_t now) {
+    if (!oneworld::unseen(here, g.myPos, g.players, ENTITY::IS_ENTITY_ON_SCREEN(m.ref) != 0)) {
+        m.unseenSince = 0;
+        return false;
+    }
+    if (!m.unseenSince) m.unseenSince = now;
+    bool mission = false, player = false;
+    return now - m.unseenSince >= oneworld::kUnseenMs && guardedMission(m.ref, mission, player) && !mission && !player;
+}
+
 // Four times a second: which people we share.
 void scan(Ped me, uint64_t now) {
     if (population::g.posAt == -1) population::findPos(me);
@@ -450,6 +465,7 @@ void scan(Ped me, uint64_t now) {
     g.myPos[2] = at.z;
     float r2 = g_cfg.npcRadius * g_cfg.npcRadius, out2 = (g_cfg.npcRadius + 20) * (g_cfg.npcRadius + 20);
     const std::vector<Spot> theirPeople = spots();
+    int pool = 0, plenty = population::nearCount(3, at, 150.f, pool);
     // Ours that are gone, another entity now, or left behind.
     for (auto it = g.mine.begin(); it != g.mine.end();) {
         Mine& m = it->second;
@@ -486,6 +502,10 @@ void scan(Ped me, uint64_t now) {
         else if (!same || !inReach || inCar || unanswered) drop(it++, toOther && !unanswered);
         else if (m.onTheirs >= 3 && clearworld::guardedDelete(m.ref, false)) {  // it goes with this frame
             ++g.yieldedOut;
+            drop(it++);
+        } else if (m.taken && plenty > oneworld::kPlentyPeople && unseenFor(m, here, now) && clearworld::guardedDelete(m.ref, false)) {
+            --plenty;
+            ++g.leftoversGone;
             drop(it++);
         } else ++it;
     }
@@ -812,6 +832,8 @@ void step(Ped me, uint64_t now) {
              g.mine.size(), g.claimed, g.dropped, g.deaths, (unsigned long long)((now - g.saidAt) / 1000), g.outfitsSent, g.refsSent,
              g.outfitsFailed, g.reactSent, g.reactApplied, g.handoversIn, g.handoversOut, g.dedupAdopted, g.inVehSeated,
              g.weaponsSent, g.shotsSent, copies, waiting, osync::g_refsApplied, osync::g_refsFailed);
+        if (g.leftoversGone) logf("npcs: %d people other games left to us went, out of everyone's sight", g.leftoversGone);
+        g.leftoversGone = 0;
         if (g.yieldedOut || g.yieldedDeleted || g.yieldFailed)
             logf("npcs: where a lower id makes the people: %d of ours dropped, %d of the game's own removed, %d not removed "
                  "(%zu sharing players near)", g.yieldedOut, g.yieldedDeleted, g.yieldFailed, g.others.size());

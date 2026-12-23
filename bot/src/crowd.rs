@@ -111,8 +111,8 @@ pub fn run(w: Crowd) -> i32 {
                 continue;
             }
             o.next = now + if w.moving { 66 } else { 500 };
-            // Rings: people 8, 12, 16 m out, cars 24, 31, 38... m out, spaced so none touch.
-            let (per, r0, step, speed) = if o.car { (18, 24.0f32, 7.0f32, 7.0f32) } else { (14, 8.0, 4.0, 1.4) };
+            // Rings: people 24, 36, 48... m out, cars 24, 31, 38... m out, spaced so none touch.
+            let (per, r0, step, speed) = if o.car { (18, 24.0f32, 7.0f32, 7.0f32) } else { (7, 24.0, 12.0, 1.4) };
             let (ring, k) = (o.of / per, o.of % per);
             let r = r0 + step * ring as f32;
             let turn = std::f32::consts::TAU * k as f32 / per as f32 + if w.moving { speed * now as f32 / 1000.0 / r } else { 0.0 };

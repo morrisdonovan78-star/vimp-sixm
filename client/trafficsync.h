@@ -30,6 +30,8 @@ struct SharedVeh {
     uint64_t movedAt = 0;
     float prev[3] = {};      // at its last pose: its speed comes from the way since
     uint64_t prevT = 0;
+    bool taken = false;      // handed to us by another game: ours to take away again (oneworld.h, unseen)
+    uint64_t unseenSince = 0;
 };
 
 // A shared car of another player: where it stands now (step, makeRoom).
@@ -55,6 +57,7 @@ struct State {
     std::vector<npcowner::Sharer> players;  // every other player, sharing or not (npcowner::nearAny)
     std::unordered_set<uint16_t> yieldSaid;
     float myPos[3] = {};
+    uint32_t leftoversGone = 0;
     uint32_t yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0, unsharedRemoved = 0, unsharedSeen = 0;
     uint32_t yieldedBySize = 0;               // of those that made way: told by their size, not by their centres
     uint32_t nowDriven = 0, nowParked = 0;    // cars whose kind changed (oneworld::kindNow)
@@ -337,6 +340,7 @@ inline bool onOwner(uint16_t net, uint16_t owner) {
         sv.kind = rk->second;
         sv.metaSent = true;
         sv.claimedAt = nowMs();
+        sv.taken = true;
         ENTITY::SET_ENTITY_INVINCIBLE(sv.ref, FALSE);
         ENTITY::SET_ENTITY_COLLISION(sv.ref, TRUE, TRUE, FALSE);
         g.byPtr[ptr] = local;
@@ -426,6 +430,8 @@ inline void step(Ped me, uint64_t now) {
             logf("traffic: %zu other players in the world; the game's own cars near one that we could not share: %u seen "
                  "(scans), %u removed (else they would stand on our screen only)", g.players.size(), g.unsharedSeen, g.unsharedRemoved);
         g.unsharedRemoved = g.unsharedSeen = 0;
+        if (g.leftoversGone) logf("traffic: %u cars other games left to us went, out of everyone's sight", g.leftoversGone);
+        g.leftoversGone = 0;
         if (g.yieldedOut || g.yieldedDeleted || g.yieldFailed || g.nowDriven || g.nowParked || !g.scripted.empty())
             logf("traffic: one car a spot: %u of ours we shared and %u of the game's own made way for another player's, %u kept (a "
                  "player or a script's person in it) (%zu sharing players near); %u now driven, %u now parked; %zu of a script's not shared",
@@ -446,6 +452,7 @@ inline void step(Ped me, uint64_t now) {
         g.myPos[2] = at.z;
         const std::vector<Spot> theirCars = spots();
         const float out2 = (g_cfg.trafficRadius + 25.f) * (g_cfg.trafficRadius + 25.f);
+        int pool = 0, plenty = population::nearCount(2, at, 150.f, pool);
         for (auto it = g.mine.begin(); it != g.mine.end();) {
             auto& sv = it->second;
             float x = 0, y = 0, z = 0;
@@ -478,6 +485,26 @@ inline void step(Ped me, uint64_t now) {
                 if (!sv.movedAt) moved = 0;
                 if (!sv.movedAt || moved > oneworld::kMovedM) sv.movedAt = now;
                 std::memcpy(sv.at, pos, sizeof sv.at);
+                // One handed to us that nobody can see any more goes while there are plenty (oneworld.h, unseen).
+                if (sv.taken && plenty > oneworld::kPlentyCars) {
+                    bool script = false;
+                    if (!oneworld::unseen(pos, g.myPos, g.players, ENTITY::IS_ENTITY_ON_SCREEN(sv.ref) != 0)) sv.unseenSince = 0;
+                    else if (!sv.unseenSince) sv.unseenSince = now;
+                    else if (now - sv.unseenSince >= oneworld::kUnseenMs &&
+                             clearworld::guardedBool(0xB24B442EEC7E6F09ull, sv.ref, script) && !script && removeCar(sv.ref)) {
+                        if (sv.net) {
+                            Item gi;
+                            gi.kind = ITEM_GONE;
+                            gi.net = sv.net;
+                            g_relSend.push(gi);
+                        }
+                        --plenty;
+                        ++g.leftoversGone;
+                        g.byPtr.erase(sv.ptr);
+                        it = g.mine.erase(it);
+                        continue;
+                    }
+                }
                 // Another player's car on the same spot, shared too, and theirs stays: ours goes.
                 if (moved < 1.5f && theirs(theirCars, sv.ref, sv.model, pos, true)) {
                     if (removeCar(sv.ref)) {

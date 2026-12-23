@@ -192,6 +192,16 @@ int main() {
     const float edge[3] = {120, 0, 0};
     std::vector<P> beside1{{{5, 0, 0}}}, there{{{130, 20, 0}}};
     check(!leftBehind(edge, a, beside1), "at the edge of two players side by side: nobody's to hand over");
+    {
+        struct P { float pos[3]; };
+        const float us[3] = {0, 0, 0}, near[3] = {15, 0, 0}, off[3] = {60, 0, 0};
+        const std::vector<P> alone, friendNear{{{0, 5, 0}}}, friendFar{{{300, 0, 0}}};
+        check(!unseen(off, us, alone, true), "one handed to us stays while it is on our screen");
+        check(!unseen(near, us, alone, false), "and behind our back while it is near");
+        check(unseen(off, us, alone, false), "out of everyone's sight it may go");
+        check(!unseen(off, us, friendNear, false), "but not while a friend may be looking at it");
+        check(unseen(off, us, friendFar, false), "a friend far away does not keep it");
+    }
     check(leftBehind(edge, a, there), "far from us and near another player: theirs now");
     check(!leftBehind(a, there[0].pos, there), "and it never comes straight back");
     check(kindNow(kParked, true, 0, 0) == kDriven, "a driver got in: driven");

@@ -68,6 +68,24 @@ template <typename Players> bool leftBehind(const float at[3], const float mine[
     return false;
 }
 
+// One another game handed to us stays in our world for good unless it goes as the game's own do: the game never took
+// one away itself, and they piled up round us (23-12-2026: 30 people round the player became 106 in four minutes, 40 ms
+// a frame became 49; 158 in the first real session). It may go when nobody can see it: not on our screen and not near
+// us, and far from every other player, whose screen we do not know. The caller asks only while there are plenty.
+constexpr float kUnseenM = 20.0f, kUnseenOthersM = 100.0f;
+constexpr uint64_t kUnseenMs = 3000;  // unseen this long, so a turn of the camera does not take it
+constexpr int kPlentyPeople = 40, kPlentyCars = 70;  // within 150 m of us; up to here nothing goes
+template <typename Players> bool unseen(const float at[3], const float mine[3], const Players& players, bool onScreen) {
+    auto within = [&](const float p[3], float m) {
+        const float dx = at[0] - p[0], dy = at[1] - p[1], dz = at[2] - p[2];
+        return dx * dx + dy * dy + dz * dz <= m * m;
+    };
+    if (onScreen || within(mine, kUnseenM)) return false;
+    for (const auto& p : players)
+        if (within(p.pos, kUnseenOthersM)) return false;
+    return true;
+}
+
 // A shared car's kind now (1 driven: sent 10 times a second, 2 parked: once a second). It was decided once, when the
 // car was first seen: most traffic has no driver yet then, and moved on the others' screens once a second.
 constexpr uint8_t kDriven = 1, kParked = 2;

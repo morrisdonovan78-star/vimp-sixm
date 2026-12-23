@@ -66,8 +66,7 @@ bool poseOf(uintptr_t e, V& p, Q& q) {
     }
     base += population::g.posAt;
     float f[16 + 3];
-    for (int k = 0; k < 19; ++k)
-        if (!readF32(base - 0x40 + 4 * k, f[k])) return false;
+    if (!readBytes(base - 0x40, f, sizeof f)) return false;
     const float m[3][3] = {{f[0], f[1], f[2]}, {f[4], f[5], f[6]}, {f[8], f[9], f[10]}};
     float w[3];
     for (int k = 0; k < 3; ++k) {

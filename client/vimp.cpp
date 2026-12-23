@@ -5061,7 +5061,15 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     cs.wheels += wheels ? 1 : 0;
     cs.still += still ? 1 : 0;
     if (!rm.carSince) rm.carSince = now;
-    if (now - rm.carSince >= 1000 && cs.n) {
+    // Of the street's cars only in tests: three lines a second for each of up to 100 of them were most of the log
+    // (30 of 44 MB in 37 minutes), each written out at once on the game's own thread.
+    if (now - rm.carSince >= 1000 && cs.n && !g_cfg.carProbe && trafficsync::sharedCopy(id)) {
+        rm.carBlendsSeen = rm.blend.blends;
+        rm.blend.largest = 0.0f;
+        rm.carAirN = 0;
+        cs = {};
+        rm.carSince = now;
+    } else if (now - rm.carSince >= 1000 && cs.n) {
         {
             Vector3 r = vh::invoke<Vector3>(0x3CD34B701F635079ull, rm.ped, 2);  // GET_ENTITY_ROTATION
             logf("car %u: rot sent p/r/y %.3f/%.3f/%.3f vs shown %.3f/%.3f/%.3f (heading %.3f)", id, p.rot[0],
@@ -5248,6 +5256,19 @@ std::vector<PoolModel> poolModels(int type, int maxSlots, int& used, int& valid)
 }
 
 // The entities in a pool (2 vehicles, 3 peds), as the game's own pointers (population.h counts the ones near us).
+// The walk itself, guarded once for the whole pool: a guard for every number read was the most of what a scan cost
+// (up to 8192 slots, several scans a second). A bad read ends the walk; what was found so far counts.
+int walkPool(uint64_t flagsPtr, uint32_t mask, uint64_t entries, uint32_t item, uint32_t type, int maxSlots, uint32_t used, uintptr_t* out) {
+    int n = 0;
+    __try {
+        for (int i = 0; i < maxSlots && n < static_cast<int>(used); ++i) {
+            if ((reinterpret_cast<const uint32_t*>(flagsPtr)[i] & mask) != mask) continue;
+            const uintptr_t e = entries + static_cast<uintptr_t>(i) * item;
+            if (*reinterpret_cast<const uint8_t*>(e + 0x30) == type) out[n++] = e;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return n;
+}
 std::vector<uintptr_t> poolEntries(int type, int maxSlots) {
     std::vector<uintptr_t> out;
     uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
@@ -5257,14 +5278,9 @@ std::vector<uintptr_t> poolEntries(int type, int maxSlots) {
     if (!readU64(pool, entries) || !readU32(pool + 8, item) || !readU32(pool + 0x10, usedCount) || !readU64(pool + 0x28, flagsPtr) ||
         !readU32(pool + 0x30, mask) || !entries || !item || !flagsPtr)
         return out;
-    for (int i = 0; i < maxSlots && out.size() < usedCount; ++i) {
-        uint32_t fl = 0, et = 0;
-        if (!readU32(flagsPtr + 4ull * i, fl)) break;
-        if (!mask || (fl & mask) != mask) continue;
-        uintptr_t e = entries + static_cast<uintptr_t>(i) * item;
-        if (!readU32(e + 0x30, et) || (et & 0xFF) != static_cast<uint32_t>(type)) continue;
-        out.push_back(e);
-    }
+    if (!mask) return out;
+    out.resize(std::min<size_t>(usedCount, static_cast<size_t>(maxSlots)));
+    out.resize(static_cast<size_t>(walkPool(flagsPtr, mask, entries, item, static_cast<uint32_t>(type), maxSlots, static_cast<uint32_t>(out.size()), out.data())));
     return out;
 }
 
