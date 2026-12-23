@@ -1,5 +1,0 @@
-{"v":1,"seq":1,"t_wall_ms":625909156,"clock":"local","level":"info","cat":"trace","type":"trace.start","msg":"trace channel open","data":{"channel":1}}
-{"v":1,"seq":2,"t_wall_ms":625909156,"t_srv_ms":424242,"clock":"synced","level":"info","cat":"sync","type":"test.emit","msg":"hello {\"json\":\"ok\"}","data":{"n":1}}
-{"v":1,"seq":3,"t_wall_ms":625909156,"t_srv_ms":424242,"clock":"synced","level":"info","cat":"weapon","type":"log","msg":"weapon: line with \"quotes\" and: colons"}
-{"v":1,"seq":4,"t_wall_ms":625909156,"t_srv_ms":424242,"clock":"synced","level":"warn","cat":"trace","type":"trace.dropped","msg":"events suppressed by rate limit","data":{"bucket":"bucket","dropped":11,"t_wall_ms":61000}}
-{"v":1,"seq":5,"t_wall_ms":625909156,"t_srv_ms":424242,"clock":"synced","level":"debug","cat":"dev","type":"sample.pose","msg":"pose sample @srv 424242","data":{"x":1.0}}
