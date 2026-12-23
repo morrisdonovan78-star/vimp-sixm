@@ -38,7 +38,7 @@ same. "Active" counts the Off rows as 0 %: what a player gets today on a server 
 | F14 | Walking hurt (low health) | Partial | The copy limps under 30 % health | 60 |
 | F15 | Teleports (scripts, respawn, `/tp`) | Untested | The copy is placed there without drawing the way, with its AI and animation brought up to date in the same frame (`FORCE_PED_AI_AND_ANIMATION_UPDATE`, #315) | 85 |
 | F16 | Going in and out of an interior | Missing | | 0 |
-| F17 | Walking on something that moves (a train roof, a boat deck, a pickup's bed) | Missing | | 0 |
+| F17 | Walking on something that moves (a train roof, a boat deck, a pickup's bed) | Done | Node 26; tested with a stand-in on moving cars, not on a train | 80 |
 
 ## Look, gear and small actions
 
@@ -53,7 +53,7 @@ same. "Active" counts the Off rows as 0 %: what a player gets today on a server 
 | L7 | Flashlight on, fishing rod, binoculars | Untested | | 90 |
 | L8 | Pointing | Untested | | 90 |
 | L9 | Emotes and scenarios (sitting on a bench, leaning, smoking) | Partial | Scenarios started by a resource are seen; those the game offers now go with their type (#326), not yet checked in the game | 60 |
-| L10 | Phone in the hand, calls, camera | Missing | | 0 |
+| L10 | Phone in the hand, calls, camera | Partial | The phone in the hand; no calls or camera | 60 |
 | L11 | Talking on voice chat | Untested | Voice works; the copy of a player who talks gets the game's talking face (`moodtalking`) | 80 |
 | L12 | Head and eyes looking at a point | Done | The copy's head follows its player's camera | 90 |
 | L13 | Carrying a body or a person | Untested | | 90 |
@@ -147,8 +147,8 @@ same. "Active" counts the Off rows as 0 %: what a player gets today on a server 
 | X3 | A car hits a player on foot | Partial | Damage works; the point of contact is off | 50 |
 | X4 | A car hits a shared NPC | Partial | Damage works; the ragdoll in part | 60 |
 | X5 | A player pushes another | Partial | | 40 |
-| X6 | A player standing on another player's car | Missing | | 0 |
-| X7 | A car pushes a loose object (a cone, a dumpster) | Partial | Only whether it is broken travels | 40 |
+| X6 | A player standing on another player's car | Done | As F17 | 80 |
+| X7 | A car pushes a loose object (a cone, a dumpster) | Done | Blob 63 | 80 |
 | X8 | An explosion throws cars and people | Partial | Explosion damage is off by default | 40 |
 
 ## People made by a player's game (NPCs)
@@ -188,11 +188,11 @@ same. "Active" counts the Off rows as 0 %: what a player gets today on a server 
 | ID | Situation | State | Notes | % |
 |---|---|---|---|---|
 | W1 | Explosions (any cause) | Done | | 100 |
-| W2 | Spreading fire (molotov, petrol, a burning car) | Missing | | 0 |
+| W2 | Spreading fire (molotov, petrol, a burning car) | Partial | Ground fires and burning players (node 27, ACTIVITY); petrol trails not tested | 70 |
 | W3 | Particle effects from scripts (smoke, sparks, flares) | Missing | | 0 |
 | W4 | Breakable objects (street lights, hydrants, fences, glass) | Untested | Only what the game says is broken; broken again when it streams back in | 75 |
 | W5 | Water from a broken hydrant, gas leaks | Untested | | 75 |
-| W6 | Loose objects knocked over (dumpsters, cones, boxes) | Missing | Only whether they are broken | 0 |
+| W6 | Loose objects knocked over (dumpsters, cones, boxes) | Done | Blob 63; the last resting place is kept for who comes later | 80 |
 | W7 | Doors (houses, shops, gates, garages) open, shut or locked | Missing | Not built: per rage.tools, the game's door registry faulted when scanned and the door natives were not run | 0 |
 | W8 | Pickups (money, health, ammo, weapons on the map) | Partial | Only dropped weapons | 40 |
 | W9 | Time of day and weather | Done | Set by the server | 100 |
@@ -218,7 +218,7 @@ same. "Active" counts the Off rows as 0 %: what a player gets today on a server 
 | I2 | Giving an item or money | Missing | Scripts can | 0 |
 | I3 | Getting into the same car | Done | | 100 |
 | I4 | Carrying or dragging another player | Partial | Carrying works for bodies | 40 |
-| I5 | Spectating a player | Partial | Through scripts | 40 |
+| I5 | Spectating a player | Done | Through scripts (the phone's Players app) | 80 |
 | I6 | Proximity voice, in the car, by radio | Done | | 100 |
 | I7 | Chat bubbles, names, map blips | Done | | 100 |
 
