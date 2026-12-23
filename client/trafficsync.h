@@ -148,6 +148,11 @@ inline void forget(uint16_t net) { g.remoteKind.erase(net); }
 float makePart() { return oneworld::makeShare(g.myPos, g.others); }
 // A copy of a car another game shares as traffic or parked (not a player's own car).
 bool sharedCopy(uint16_t net) { return g.remoteKind.count(net) != 0; }
+// The same, standing with nobody at its wheel.
+bool parkedCopy(uint16_t net) {
+    auto k = g.remoteKind.find(net);
+    return k != g.remoteKind.end() && k->second == TRAFFIC_PARKED;
+}
 
 // One of our game's shared cars is within `m` of this place.
 bool ownCarAt(const float at[3], float m) {

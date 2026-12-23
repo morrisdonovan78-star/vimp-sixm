@@ -11,6 +11,7 @@
 //! a player, for the `synctest` resource (synctest.rs).
 
 mod activities;
+mod crowd;
 mod jumptest;
 
 mod rider;
@@ -419,6 +420,30 @@ fn rider_args() -> Option<rider::Rider> {
     })
 }
 
+/// `--crowd <player>` and its options (crowd.rs); None without it.
+fn crowd_args() -> Option<crowd::Crowd> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    args.iter().position(|a| a == "--crowd")?;
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let num = |k: &str, d: f32| get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+    let models = |k: &str| -> Vec<u64> {
+        let v: Vec<u64> = get(k).unwrap_or_default().split(',').filter_map(|m| u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).ok()).collect();
+        if v.is_empty() { vec![if k == "--car-models" { 0xAB8A_9425_D879_B1C4 } else { DEFAULT_MODEL }] } else { v }
+    };
+    Some(crowd::Crowd {
+        server: get("--server").unwrap_or(format!("127.0.0.1:{DEFAULT_PORT}")).to_socket_addrs().ok().and_then(|mut i| i.next()).unwrap_or_else(|| usage()),
+        target: get("--crowd").unwrap_or_else(|| usage()),
+        cars: num("--cars", 0.0) as usize,
+        people: num("--people", 0.0) as usize,
+        moving: args.iter().any(|a| a == "--move"),
+        churn: num("--churn", 0.0),
+        seconds: num("--seconds", 40.0) as u64,
+        name: get("--name").unwrap_or("botcrowd".into()),
+        car_models: models("--car-models"),
+        ped_models: models("--ped-models"),
+    })
+}
+
 fn twin_args() -> Option<twin::Twin> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     args.iter().position(|a| a == "--twin")?;
@@ -493,6 +518,9 @@ fn main() {
     }
     if let Some(r) = rider_args() {
         std::process::exit(rider::run(r));
+    }
+    if let Some(c) = crowd_args() {
+        std::process::exit(crowd::run(c));
     }
     if let Some(t) = twin_args() {
         std::process::exit(twin::run(t));

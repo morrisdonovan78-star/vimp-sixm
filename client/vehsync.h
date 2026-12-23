@@ -483,6 +483,12 @@ uint64_t g_hornSaidAt = 0;
 Vehicle g_doorLockHere;
 int g_doorLockWas = 1;
 
+bool engineRuns(Vehicle v) {
+    __try {
+        return vh::invoke<BOOL>(0xD33613CFE552CF8Aull, v) != FALSE;  // GET_IS_VEHICLE_ENGINE_RUNNING
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // S6/S7/S8 guarded native helpers (hashes verified against ViceHook sdk/inc/natives.h).
 bool readPolish(Vehicle v, Ped me, vehstate::State& st) {
     if (g_polishBroken) return false;
@@ -504,8 +510,7 @@ bool readPolish(Vehicle v, Ped me, vehstate::State& st) {
         st.flags2 |= vehstate::kBodyKnown;
         if (vh::invoke<BOOL>(0x2BD8340A7E0612F6ull, v)) st.flags |= vehstate::kSiren;        // IS_VEHICLE_SIREN_ON
         if (vh::invoke<BOOL>(0xC32047AEEAF9E21Bull, v)) st.flags2 |= vehstate::kSirenAudio;  // IS_VEHICLE_SIREN_AUDIO_ON
-        if (vh::invoke<float>(0xBC4DDF7E6F240053ull, v) > 0.05f && PED::IS_PED_IN_VEHICLE(me, v, FALSE, FALSE, FALSE))
-            st.flags2 |= vehstate::kEngineOn;
+        if (engineRuns(v)) st.flags2 |= vehstate::kEngineOn;
         int lockSt = v == g_doorLockHere ? g_doorLockWas : vh::invoke<int>(0xB0DB962C379802EBull, v);  // GET_VEHICLE_DOOR_LOCK_STATUS
         if (lockSt >= 2) st.flags2 |= vehstate::kDoorsLocked;
         if (PED::IS_PED_IN_VEHICLE(me, v, FALSE, FALSE, FALSE)) {
@@ -635,7 +640,8 @@ void applyPolish(Copy& c, uint16_t net, const vehstate::State& st, uint64_t now)
             c.indicators = wantInd;
             c.indicatorsAt = now;
         }
-        bool wantEngine = (st.flags2 & vehstate::kEngineOn) != 0;
+        // Traffic with its driver in it runs whatever its state says (an owner before v33 says it only of the car it sits in).
+        bool wantEngine = (st.flags2 & vehstate::kEngineOn) != 0 || pedInSeat(c.v, -1).valid();
         if (wantEngine != c.engineOn) {
             vh::invoke<void>(0x3465D18749B305EBull, c.v, wantEngine ? TRUE : FALSE, TRUE, FALSE);  // SET_VEHICLE_ENGINE_ON
             c.engineOn = wantEngine;
@@ -929,6 +935,7 @@ void copies(Ped me, uint64_t now) {
             c = Copy{};
             c.v = rm.ped;
             c.since = now;
+            c.engineOn = engineRuns(c.v);  // as it is, not as assumed: a running one is then turned off when it should be
         }
     }
     // A copy that became ours (handed over) stops burning out with us at its wheel.

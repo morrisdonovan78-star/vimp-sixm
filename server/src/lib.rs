@@ -2829,6 +2829,7 @@ impl Core {
                                     let pos = e.pose.map(|p| p.1.pos);
                                     if let Some(to) = pos.and_then(|p| self.nearest_traffic_capable(p, &[id], net)) {
                                         self.traffic.handovers += 1;
+                                        self.let_go(net, id);
                                         self.hand_over(net, to, blob::OWNER_NEAREST);
                                     } else {
                                         self.remove_entity(net);
@@ -3556,6 +3557,16 @@ impl Core {
         }
     }
 
+    /// SIX M: player `id` let go of `net`: when the next owner does not take it either, it is not given back to
+    /// `id`, whose game no longer has it (23-12-2026: 1,500 times in 23 minutes, each made and removed once more).
+    fn let_go(&mut self, net: u16, id: u16) {
+        if let Some(e) = self.entities.get_mut(&net) {
+            if !e.skipped.contains(&id) {
+                e.skipped.push(id);
+            }
+        }
+    }
+
     fn on_npc_release(&mut self, id: u16, net: u16) {
         let Some(e) = self.entities.get(&net) else { return };
         if e.kind != ENTITY_PED || e.owner != id {
@@ -3563,6 +3574,7 @@ impl Core {
         }
         let pos = e.pose.map(|p| p.1.pos);
         if let Some(to) = pos.and_then(|p| self.nearest_npc_capable(p, &[id], net)) {
+            self.let_go(net, id);
             self.hand_over_npc(net, to, blob::OWNER_NEAREST);
         } else {
             self.remove_entity(net);

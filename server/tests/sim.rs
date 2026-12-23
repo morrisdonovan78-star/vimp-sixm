@@ -4221,6 +4221,46 @@ fn traffic_and_crime_sync_end_to_end() {
     assert!(w.cl[b].blobs.iter().any(|(k, _)| *k == blob::KIND_CRIME_EVENT));
 }
 
+/// SIX M: Ana's game lets go of its car and Bea's never takes it: it goes, and is not given back to Ana, whose game no
+/// longer has it (23-12-2026: 1,500 cars in 23 minutes went back that way).
+#[test]
+fn traffic_let_go_is_not_given_back() {
+    use vimp_proto::blob;
+    let mut w = World::new(Conditions::PERFECT, 46);
+    w.core.cfg.traffic_sync = true;
+    w.core.cfg.parked_sync = true;
+    w.core.cfg.traffic_handover = true;
+    let a = w.add("Ana");
+    let b = w.add("Bea");
+    let stand = |w: &mut World| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(20.0));
+    };
+    w.run(400, stand);
+    for i in [a, b] {
+        w.cl[i].send_blob(blob::KIND_HELLO_VEHICLES, &[]);
+        w.cl[i].send_blob(blob::KIND_HELLO_TRAFFIC, &[]);
+    }
+    w.run(400, stand);
+    w.cl[a].claim(0x3001, ENTITY_VEHICLE);
+    w.run(400, stand);
+    let car = *w.cl[a].mine.get(&0x3001).expect("car claimed");
+    w.cl[a].set_node(car, vimp_proto::NODE_TRAFFIC, vimp_proto::traffic_meta(1, 0));
+    w.run(400, |w| {
+        stand(w);
+        w.cl[a].send_move(car, at(10.0), w.now + w.skew[a]);
+    });
+    let (ana, bea) = (w.cl[a].id.unwrap(), w.cl[b].id.unwrap());
+    w.cl[a].send_blob(blob::KIND_TRAFFIC_RELEASE, &car.to_le_bytes());
+    w.run(400, stand);
+    assert_eq!(w.core.vehicle_owner(car).map(|o| o.0), Some(bea));
+    for _ in 0..40 {
+        w.run(200, stand);
+        assert_ne!(w.core.vehicle_owner(car).map(|o| o.0), Some(ana), "given back to who let it go");
+    }
+    assert_eq!(w.core.vehicle_owner(car), None, "nobody takes it: it goes");
+}
+
 /// SIX M: Ana drives off and her game's car stays for Bea, the same entity; Bea's word on it counts from then on. With
 /// nobody near, it goes (it is not kept in the road).
 #[test]

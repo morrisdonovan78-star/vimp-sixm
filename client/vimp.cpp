@@ -354,6 +354,7 @@ struct Settings {
     float explosionDamage = 0.0f;            // explosion_damage: how much another game's explosion harms here (0: none)
     bool vehWreck = true;                    // veh_wreck=0: a car that blew up stays whole in the others' games, as before
     bool worldSync = true;                   // world_sync=0: the server's clock and weather are not taken (worldsync.h)
+    bool passengerPad = true;                // passenger_pad=0: holding the d-pad's left does not get us in as a passenger
     int passengerSeats = 1;                  // passenger_seats=model (1): no more people than the model's seats; max (0): as beta.3
     bool passengerStay = true;               // passenger_stay=0: the game may move a passenger to an empty driver's seat, as beta.3
     int passengerFlag = 184;                 // passenger_flag: the ped flag set while riding by G (0: none)
@@ -449,6 +450,7 @@ void onDevtools(const std::vector<uint8_t>& body);
 }
 bool nuiDevtoolsOff() { return serverui::says(scripts::serverConvar("vimp_nui_devtools")) == 0; }
 bool gameInFront();
+bool g_devHold = false;  // devcmd.h (tests): copies are not moved
 namespace drops {  // drops.h
 void hello();
 void reset();
@@ -512,6 +514,7 @@ bool active();
 bool yieldsAt(float x, float y, float z);
 float makePart();
 bool sharedCopy(uint16_t net);
+bool parkedCopy(uint16_t net);
 bool ownCarAt(const float at[3], float m);
 bool makeRoom(uint16_t owner, const float at[3], float heading, uint64_t model);
 void takenByUs(Vehicle v);
@@ -1127,6 +1130,7 @@ void loadSettings() {
         g_cfg.mapLiftVehicle = v != "0";
         g_cfg.mapLiftCar = px > 1 ? std::clamp(px, 0, 700) : 250;
     }
+    g_cfg.passengerPad = iniString("passenger_pad", "1") != "0";
     g_cfg.passengerSeats = iniString("passenger_seats", "model") == "max" ? 0 : 1;
     g_cfg.passengerStay = iniString("passenger_stay", "1") != "0";
     g_cfg.passengerFlag = std::max(0, std::min(1000, std::atoi(iniString("passenger_flag", "184").c_str())));
@@ -4721,7 +4725,10 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     setState(id, rm, "made", after);
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
     ENTITY::SET_ENTITY_INVINCIBLE(v, TRUE);
-    vh::invoke<void>(0x3465D18749B305EBull, v, TRUE, TRUE, FALSE);  // SET_VEHICLE_ENGINE_ON
+    // A parked car stands with its engine off. Every copy was made with its engine running, and a parked one's was never
+    // turned off again (vehsync.h: its record said off already): a street of parked cars idled on the other's screen,
+    // still after their owner left (23-12-2026).
+    if (!trafficsync::parkedCopy(id)) vh::invoke<void>(0x3465D18749B305EBull, v, TRUE, TRUE, FALSE);  // SET_VEHICLE_ENGINE_ON
     logf("vehicle %u (owner %u): 0x%016llX created in %llu ms", id, rm.owner, (unsigned long long)model,
          (unsigned long long)(after - now));
     return true;
@@ -9293,6 +9300,7 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared);
 #include "speechlog.h"
 #include "trafficsync.h"
 #include "carstate.h"
+#include "devcmd.h"
 uint16_t sharedVehicleNet(Vehicle v, bool& shared) {
     shared = false;
     if (!v.valid()) return 0;
@@ -9316,6 +9324,7 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared) {
 #include "crimesync.h"
 #include "polishsync.h"
 #include "passenger.h"
+#include "police.h"
 #include "paxtest.h"
 #include "carry.h"
 #include "gearsync.h"
@@ -10115,8 +10124,20 @@ void tickBody() {
                 continue;
             }
             if (rm.kind == ENTITY_VEHICLE) ++carsMade;
+            if (g_devHold && (rm.kind == ENTITY_VEHICLE || rm.kind == ENTITY_PED)) continue;
             drive(id, rm, nowMs());
         }
+        // The police, and the cars they sit in, before the rest of the street (police.h).
+        std::unordered_set<uint16_t> first;
+        for (auto& [d, id] : pending) {
+            const Remote& rm = g_remotes[id];
+            if (rm.kind != ENTITY_PED || !police::is(rm.model)) continue;
+            first.insert(id);
+            if (rm.vehNet) first.insert(rm.vehNet);
+        }
+        if (!first.empty())
+            for (auto& [d, id] : pending)
+                if (first.count(id)) d *= police::kNearer2;
         std::sort(pending.begin(), pending.end());
         int asked = 0;  // two a frame: one made and one asked for
         for (auto& [d, id] : pending) {
@@ -10141,6 +10162,7 @@ void tickBody() {
     objsync::step(me, now);
     looseobj::step(me, now);
     passtime::lap("looseobj::step");
+    devcmd::step(me, now);
     doors::step(me, now);
     passtime::lap("doors::step");
     passtime::lap("objsync::step");

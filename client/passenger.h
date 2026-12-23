@@ -561,20 +561,60 @@ bool enterNearest(Ped me, uint64_t now, const EnterOpts& o) {
     return false;
 }
 
+// SIX M: the d-pad's left held 0.4 s does what passenger_key does. A helper program beside the game sent it as a key
+// press until now: only from an Xbox kind of controller, and only when it held no page open. ViceHook reads every
+// controller the game sees, PlayStation ones too. passenger_pad=0: off. True once per hold.
+constexpr uint64_t kPadHoldMs = 400;
+// The game is the window in front; a test game (car_probe=1) runs behind the others.
+inline bool inFront() { return gameInFront() || g_cfg.carProbe; }
+
+bool padHeld(Ped me, uint64_t now) {
+    using PadFn = BOOL (*)(VhPad*);
+    static const PadFn pads = reinterpret_cast<PadFn>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "getPadState"));
+    static uint64_t since = 0;
+    static bool done = false, said = false;
+    if (!said) {
+        said = true;
+        logf("passenger: d-pad left held: %s", !g_cfg.passengerPad ? "off (passenger_pad=0)" : pads ? "gets us in" : "not read (this ViceHook has no getPadState)");
+    }
+    VhPad p{};
+    if (!g_cfg.passengerPad || !pads || !pads(&p) || !(p.buttons & 0x0004)) {  // XINPUT_GAMEPAD_DPAD_LEFT
+        since = 0;
+        done = false;
+        return false;
+    }
+    if (!since) since = now;
+    if (done || now - since < kPadHoldMs) return false;
+    done = true;
+    const char* why = !inFront()          ? "another window is in front"
+                      : nui::focused()    ? "a page is open"
+                      : ui::g_typing      ? "typing"
+                      : ui::g_menuOpen    ? "the settings menu is open"
+                      : ENTITY::IS_ENTITY_DEAD(me) ? "dead"
+                      : PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE) ? "already in a car"
+                                                                           : nullptr;
+    logf("passenger: d-pad left held%s%s", why ? ", not for a seat: " : "", why ? why : "");
+    return !why;
+}
+
 void step(Ped me, uint64_t now) {
     if (!me.valid()) return;
     if (g_exclusiveCar.valid() && now - g_exclusiveAt > kExclusiveStaleMs) clearExclusive();  // nothing refreshed it
     seatDriver(now);
     pendingStep(me, now);
     stay(me, now);
-    if (!g_cfg.passengerKey) return;
-    bool may = gameInFront() && !ui::g_typing && !ui::g_menuOpen && !ENTITY::IS_ENTITY_DEAD(me) &&
+    const bool held = padHeld(me, now);
+    if (!g_cfg.passengerKey && !g_cfg.passengerPad) return;
+    bool may = inFront() && !ui::g_typing && !ui::g_menuOpen && !ENTITY::IS_ENTITY_DEAD(me) &&
                !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE);
-    bool down = (GetAsyncKeyState(g_cfg.passengerKey) & 0x8000) != 0;
-    bool pressed = may && down && !g.keyDown && now - g.pressedAt > 300;
+    bool down = g_cfg.passengerKey && (GetAsyncKeyState(g_cfg.passengerKey) & 0x8000) != 0;
+    bool pressed = may && ((down && !g.keyDown) || held) && now - g.pressedAt > 300;
     g.keyDown = down;
     if (!pressed) return;
     if (g.car.valid() && !g.sat) {
+        // Pressed again because nothing seemed to happen yet, it called the getting in off (23-12-2026: 0.9 s after
+        // the first). Only a press well after the first means "no, leave it".
+        if (now - g.pressedAt < 3000) return;
         g.pressedAt = now;
         cancelEnter(me, "passenger key");
         return;
