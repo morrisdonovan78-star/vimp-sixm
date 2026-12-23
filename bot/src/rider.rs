@@ -34,6 +34,8 @@ pub struct Rider {
     /// Is on fire from the 4th to the `burn`th second.
     pub burn: u64,
     /// Knocks a loose object over after 6 s: its model, its place on the map, how far (x, y); it flies 1.5 s.
+    /// Joins every race it is asked to and goes straight for the finish, m/s (0: does not).
+    pub racer: f32,
     pub loose: Option<(u32, [f32; 3], [f32; 2])>,
     pub seconds: u64,
 }
@@ -59,6 +61,26 @@ pub fn stand_text(d: &[u8]) -> String {
     format!("stands on vehicle {} at {:.2},{:.2},{:.2} of it", u16::from_le_bytes([d[0], d[1]]), i(6), i(8), i(10))
 }
 
+/// The number under a key of a msgpack map somewhere in `b` (enough for our own scripts' events).
+fn number(b: &[u8], key: &str) -> Option<f64> {
+    let k: Vec<u8> = std::iter::once(0xA0 | key.len() as u8).chain(key.bytes()).collect();
+    let v = &b[b.windows(k.len()).position(|w| w == k)? + k.len()..];
+    let n = |len: usize| v.get(1..1 + len).map(|s| s.iter().fold(0u64, |a, &x| a << 8 | x as u64));
+    Some(match *v.first()? {
+        x @ 0..=0x7F => x as f64,
+        x @ 0xE0..=0xFF => (x as i8) as f64,
+        0xCA => f32::from_bits(n(4)? as u32) as f64,
+        0xCB => f64::from_bits(n(8)?),
+        0xCC => n(1)? as f64,
+        0xCD => n(2)? as f64,
+        0xCE => n(4)? as f64,
+        0xD0 => n(1)? as i8 as f64,
+        0xD1 => n(2)? as i16 as f64,
+        0xD2 => n(4)? as i32 as f64,
+        _ => return None,
+    })
+}
+
 pub fn run(r: Rider) -> i32 {
     let sock = UdpSocket::bind("0.0.0.0:0").expect("socket");
     sock.set_nonblocking(true).expect("nonblocking");
@@ -74,6 +96,7 @@ pub fn run(r: Rider) -> i32 {
     let mut heard = std::collections::HashMap::new();
     let (mut knocked, mut knock_at) = (false, 0u64);
     let mut activity = Vec::new();
+    let (mut finish, mut go, mut raced) = (None::<[f32; 2]>, None::<u64>, 0u64);
     let (mut burning, mut fire_at) = (0usize, None::<[f32; 3]>);
     while ms() < r.seconds * 1000 {
         let now = ms();
@@ -94,9 +117,35 @@ pub fn run(r: Rider) -> i32 {
             say(format!("welcome, id {me}"));
             cl.set_node(me, NODE_APPEARANCE, appearance(r.ped_model, 0));
             cl.hello_vehicles();
+            if r.racer > 0.0 {
+                cl.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+            }
             cl.send_blob(blob::KIND_HELLO_OBJECTS, &[blob::OBJECTS_TRUE_BROKEN | blob::OBJECTS_MOVED]);
         }
         for (kind, body) in std::mem::take(&mut cl.blobs) {
+            if let Some((name, args)) = (kind == blob::KIND_EVENT).then(|| blob::read_event(&body)).flatten() {
+                match &name[..] {
+                    "race:lobby" if finish.is_none() && !heard.contains_key(&(1, [0; 3])) => {
+                        heard.insert((1, [0; 3]), 1);
+                        let id = number(&args, "id").unwrap_or(0.0) as u8;
+                        say(format!("asked to race {} m: joins race {id}", number(&args, "far").unwrap_or(0.0)));
+                        cl.send_blob(blob::KIND_EVENT, &blob::event("race:join", &[0x91, id]));
+                    }
+                    "race:count" => {
+                        finish = number(&args, "x").zip(number(&args, "y")).map(|(x, y)| [x as f32, y as f32]);
+                        say(format!("countdown, the finish is {finish:?}"));
+                    }
+                    "race:go" => {
+                        go = Some(now);
+                        say("GO".into());
+                    }
+                    "race:over" | "race:closed" => {
+                        say(format!("{name}: {}", String::from_utf8_lossy(&args).chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect::<String>()));
+                        go = None;
+                    }
+                    _ => {}
+                }
+            }
             if kind != blob::KIND_OBJ_MOVED {
                 continue;
             }
@@ -172,6 +221,26 @@ pub fn run(r: Rider) -> i32 {
                 let f = |k: usize| d.get(k..k + 4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0.0);
                 say(format!("{} has {n} fire(s) burning, the first at {:.1},{:.1},{:.1}", r.target, f(1), f(5), f(9)));
             }
+        }
+        if let (Some(f), Some(_)) = (finish, go) {
+            let (dx, dy) = (f[0] - last.pos[0], f[1] - last.pos[1]);
+            let d = dx.hypot(dy);
+            let dt = (now - raced.max(go.unwrap())) as f32 / 1000.0;
+            raced = now;
+            if d > 1.0 {
+                last.pos[0] += dx / d * r.racer * dt;
+                last.pos[1] += dy / d * r.racer * dt;
+                last.vel = [dx / d * r.racer, dy / d * r.racer, 0.0];
+                last.heading = (-dx).atan2(dy);
+            } else {
+                last.vel = [0.0; 3];
+            }
+            cl.send_move(me, last, now);
+            continue;
+        }
+        if finish.is_some() {
+            cl.send_move(me, last, now);
+            continue;
         }
         if car.is_none() {
             // near them first: only then does the server tell us of what is there

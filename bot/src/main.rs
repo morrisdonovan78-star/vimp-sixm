@@ -403,6 +403,7 @@ fn rider_args() -> Option<rider::Rider> {
         ped_model: DEFAULT_MODEL,
         off: if off.len() == 3 { [off[0], off[1], off[2]] } else { [0.0, -1.7, 1.9] },
         walk: args.iter().any(|a| a == "--walk"),
+        racer: get("--racer").and_then(|v| v.parse().ok()).unwrap_or(0.0),
         loose: get("--loose").and_then(|v| {
             let (m, rest) = v.split_once(',')?;
             let f: Vec<f32> = rest.split(',').filter_map(|x| x.parse().ok()).collect();
