@@ -1,8 +1,21 @@
+diff --git a/sdk/inc/main.h b/sdk/inc/main.h
+index e594ad2..7343595 100644
+--- a/sdk/inc/main.h
++++ b/sdk/inc/main.h
+@@ -48,6 +48,8 @@ VH_API void keyboardHandlerUnregister(KeyboardHandler handler);
+ // pads read through XInput, and under larp every pad it reads through SDL 3.
+ #define VH_BLOCK_KEYBOARD 1
+ #define VH_BLOCK_PAD_NAV 2
++// The whole pad: every button, both sticks, both triggers.
++#define VH_BLOCK_PAD_ALL 4
+ VH_API void blockGameInput(uint32_t what);
+ // Every pad ViceHook reads, merged: XInput pads (Xbox pads, and anything
+ // DS4Windows or Steam shows as one) and, under a layer that reads controllers
 diff --git a/src/input.cpp b/src/input.cpp
-index 8fef934..ec4f07a 100644
+index 8fef934..d1e153c 100644
 --- a/src/input.cpp
 +++ b/src/input.cpp
-@@ -42,11 +42,22 @@ bool blocked(uint32_t what) {
+@@ -42,11 +42,36 @@ bool blocked(uint32_t what) {
      return (g_block.load(std::memory_order_relaxed) & what) && GetTickCount64() - g_blockAt.load() < 500;
  }
  
@@ -10,10 +23,11 @@ index 8fef934..ec4f07a 100644
 +// after it the ones that went down under it, until they are let go. The A that pressed a page's Close is still held
 +// when the page is gone, and the game would jump on it.
 +std::atomic<uint32_t> g_padHid[XUSER_MAX_COUNT];
-+WORD hide(std::atomic<uint32_t>& hid, uint32_t down, uint32_t asked) {
-+    if (blocked(VH_BLOCK_PAD_NAV)) hid.fetch_or(down);
++// WHAT: the blocks that hide these.
++uint32_t hide(std::atomic<uint32_t>& hid, uint32_t down, uint32_t asked, uint32_t what) {
++    if (blocked(what)) hid.fetch_or(down);
 +    hid.fetch_and(~(asked & ~down));
-+    return static_cast<WORD>(hid.load() & down);
++    return hid.load() & down;
 +}
 +
  SHORT WINAPI hkKey(int vk) { return blocked(VH_BLOCK_KEYBOARD) ? 0 : g_key(vk); }
@@ -22,11 +36,24 @@ index 8fef934..ec4f07a 100644
      DWORD r = g_pad(slot, state);
 -    if (r == ERROR_SUCCESS && state && blocked(VH_BLOCK_PAD_NAV)) state->Gamepad.wButtons &= ~kPadNav;
 +    if (r == ERROR_SUCCESS && state && slot < XUSER_MAX_COUNT)
-+        state->Gamepad.wButtons &= ~hide(g_padHid[slot], state->Gamepad.wButtons & kPadNav, kPadNav);
++    {
++        XINPUT_GAMEPAD& g = state->Gamepad;
++        // The triggers count as two more buttons.
++        constexpr uint32_t kLeft = 1u << 16, kRight = 1u << 17, kAll = 0x3FFFF, kNav = kPadNav;
++        const uint32_t down = g.wButtons | (g.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ? kLeft : 0) |
++                              (g.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ? kRight : 0);
++        const uint32_t hid = hide(g_padHid[slot], down & kNav, kNav, VH_BLOCK_PAD_NAV | VH_BLOCK_PAD_ALL) |
++                             hide(g_padHid[slot], down & ~kNav, kAll & ~kNav, VH_BLOCK_PAD_ALL);
++        const bool all = blocked(VH_BLOCK_PAD_ALL);
++        g.wButtons &= static_cast<WORD>(~hid);
++        if (all || (hid & kLeft)) g.bLeftTrigger = 0;
++        if (all || (hid & kRight)) g.bRightTrigger = 0;
++        if (all) g.sThumbLX = g.sThumbLY = g.sThumbRX = g.sThumbRY = 0;
++    }
      return r;
  }
  
-@@ -107,6 +118,7 @@ constexpr ULONGLONG kSdlReuseMs = 5000;    // not read for this long: the slot c
+@@ -107,12 +132,15 @@ constexpr ULONGLONG kSdlReuseMs = 5000;    // not read for this long: the slot c
  struct SdlSeen {
      std::atomic<void*> pad;
      std::atomic<uint32_t> buttons;  // bit b: SDL button b down
@@ -34,7 +61,15 @@ index 8fef934..ec4f07a 100644
      std::atomic<int16_t> axes[kSdlAxes];
      std::atomic<ULONGLONG> at;  // GetTickCount64 of the layer's last read
  };
-@@ -123,6 +135,7 @@ SdlSeen* sdlSlot(void* pad, ULONGLONG now) {
+ SdlSeen g_sdlSeen[kSdlMax];  // static storage: all zero at start
+ bool g_sdlLive[kSdlMax];     // script thread only: for the log
+ 
++BYTE trigger(int16_t v) { return static_cast<BYTE>(v <= 0 ? 0 : v >> 7); }        // 0..32767 to 0..255
++
+ SdlSeen* sdlSlot(void* pad, ULONGLONG now) {
+     if (!pad) return nullptr;
+     for (auto& s : g_sdlSeen)
+@@ -123,6 +151,7 @@ SdlSeen* sdlSlot(void* pad, ULONGLONG now) {
          if (old && (at >= now || now - at < kSdlReuseMs)) continue;
          if (!s.pad.compare_exchange_strong(old, pad)) continue;
          s.buttons.store(0, std::memory_order_relaxed);
@@ -42,18 +77,53 @@ index 8fef934..ec4f07a 100644
          for (auto& a : s.axes) a.store(0, std::memory_order_relaxed);
          return &s;
      }
-@@ -139,6 +152,10 @@ bool __cdecl hkSdlButton(void* pad, int b) {
+@@ -131,6 +160,8 @@ SdlSeen* sdlSlot(void* pad, ULONGLONG now) {
+ 
+ bool sdlNav(int b) { return b == kSdlSouth || b == kSdlEast || (b >= kSdlUp && b <= kSdlRight); }
+ 
++uint32_t blocksFor(int b) { return sdlNav(b) ? VH_BLOCK_PAD_NAV | VH_BLOCK_PAD_ALL : VH_BLOCK_PAD_ALL; }
++
+ bool __cdecl hkSdlButton(void* pad, int b) {
+     bool down = g_sdlButton(pad, b);
+     if (b >= 0 && b < 32) {
+@@ -139,9 +170,12 @@ bool __cdecl hkSdlButton(void* pad, int b) {
              if (down) s->buttons.fetch_or(1u << b, std::memory_order_relaxed);
              else s->buttons.fetch_and(~(1u << b), std::memory_order_relaxed);
              s->at.store(now, std::memory_order_relaxed);
-+            if (sdlNav(b)) {
-+                const bool hidden = hide(s->hid, down ? 1u << b : 0, 1u << b) != 0;  // also when up: that ends the hiding
-+                return down && !hidden;
++            // Also when it is up: that ends the hiding.
++            const bool hidden = hide(s->hid, down ? 1u << b : 0, 1u << b, blocksFor(b)) != 0;
++            return down && !hidden;
+         }
+     }
+-    return down && sdlNav(b) && blocked(VH_BLOCK_PAD_NAV) ? false : down;
++    return down && !blocked(blocksFor(b));
+ }
+ 
+ int16_t __cdecl hkSdlAxis(void* pad, int a) {
+@@ -151,9 +185,13 @@ int16_t __cdecl hkSdlAxis(void* pad, int a) {
+         if (SdlSeen* s = sdlSlot(pad, now)) {
+             s->axes[a].store(v, std::memory_order_relaxed);
+             s->at.store(now, std::memory_order_relaxed);
++            if (a >= kSdlLeftTrigger) {  // a trigger is let go before it counts again, like a button (bits 26 and 27)
++                const uint32_t bit = 1u << (22 + a);
++                if (hide(s->hid, trigger(v) > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ? bit : 0, bit, VH_BLOCK_PAD_ALL)) return 0;
 +            }
          }
      }
-     return down && sdlNav(b) && blocked(VH_BLOCK_PAD_NAV) ? false : down;
-@@ -275,6 +292,9 @@ uint8_t padTriggersRaw() {
+-    return v;
++    return blocked(VH_BLOCK_PAD_ALL) ? 0 : v;
+ }
+ 
+ // Looks for SDL3.dll and hooks it; no SDL function is called.
+@@ -179,7 +217,6 @@ void sdlFind(ULONGLONG now) {
+ }
+ 
+ SHORT flipY(int16_t v) { return static_cast<SHORT>(v == -32768 ? 32767 : -v); }  // SDL: down positive; XInput: up
+-BYTE trigger(int16_t v) { return static_cast<BYTE>(v <= 0 ? 0 : v >> 7); }        // 0..32767 to 0..255
+ 
+ // ---------------------------------------------------------------------------
+ // Every pad, merged: buttons ORed, triggers and each stick from the pad that
+@@ -275,6 +312,9 @@ uint8_t padTriggersRaw() {
  }
  
  void inputEndFrame() {

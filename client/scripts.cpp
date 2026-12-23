@@ -92,6 +92,8 @@ struct Vm {
     // SetGameKeyboardBlocked(true): the game reads no keyboard (nor the pad's d-pad, A and B) while this is set,
     // from the next frame until false or the resource stops. Keys bound by scripts still work.
     bool blockKeys = false;
+    // SetGamePadBlocked(true): nor any button, stick or trigger of a controller (GetGamepadButtons still tells them).
+    bool blockPad = false;
     // SetGameMouseBlocked(true): the game reads no mouse (the camera does not turn, clicks do not reach it) while
     // this is set, from the next frame until false or the resource stops (mouseblock.h).
     bool blockMouse = false;
@@ -2238,6 +2240,11 @@ int h_pad_buttons(lua_State* L) {
     return 1;
 }
 
+int l_block_pad(lua_State* L) {
+    vmOf(L)->blockPad = lua_toboolean(L, 1) != 0;
+    return 0;
+}
+
 int h_block_mouse(lua_State* L) {
     vmOf(L)->blockMouse = lua_toboolean(L, 1) != 0;
     return 0;
@@ -2454,6 +2461,7 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
         {"DrawVimpText", l_draw_text}, {"MeasureVimpText", l_measure_text}, {"DrawVimpRect", l_draw_rect},
         {"GetVimpWallet", l_wallet}, {"AddVimpWallet", l_add_wallet},
         {"SetVimpScenes", l_set_scenes}, {"GetVimpScenes", l_scenes},
+        {"SetGamePadBlocked", l_block_pad},
     };
     for (const auto& f : drawFns) {
         lua_pushlightuserdata(L, raw);
@@ -2943,6 +2951,11 @@ void tick() {
     // In-game mode: a page with the keyboard keeps it from the game, as the page window in front did (the game reads
     // its keys with GetAsyncKeyState, which the message hook cannot hold back).
     if (nui::keyboardTaken()) blockGameInput(VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV);
+    for (auto& v : g_vms)
+        if (v->blockPad) {
+            blockGameInput(4);  // VH_BLOCK_PAD_ALL (ViceHook with SIX M's patches; an older one ignores it)
+            break;
+        }
     // SetGameKeyboardBlocked: ViceHook's block lapses each frame, so it is asked for every frame while one is set.
     for (auto& v : g_vms)
         if (v->blockKeys) {
