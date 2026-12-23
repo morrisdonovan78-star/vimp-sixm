@@ -45,6 +45,9 @@ bool g_active = false, g_broken = false;
 uint64_t g_scanAt = 0;
 uint32_t g_scan = 0, g_said = 0, g_told = 0, g_put = 0;
 
+bool isDoor(uint32_t model);         // doors.h
+bool doorMoved(const Moved& m);
+
 void reset() {
     g_objs.clear();
     g_theirs.clear();
@@ -94,7 +97,7 @@ void hello(const std::vector<uint8_t>& b) {
 }
 bool onBlob(const std::vector<uint8_t>& b, uint64_t now) {
     Moved m;
-    if (!loosemath::read(b, m)) return true;
+    if (!loosemath::read(b, m) || doorMoved(m)) return true;
     Theirs* t = nullptr;
     for (auto& e : g_theirs)
         if (e.to.model == m.model && loosemath::dist(e.to.home, m.home) < loosemath::kSameHomeM) t = &e;
@@ -174,7 +177,7 @@ void step(Ped me, uint64_t now) {
             }
             if (it == g_objs.end()) {
                 const uint32_t model = objsync::modelAt(p);
-                if (!model) continue;
+                if (!model || isDoor(model)) continue;
                 Obj o;
                 o.model = model;
                 o.home = o.last = v;
@@ -201,6 +204,10 @@ void step(Ped me, uint64_t now) {
                 else ++o.still;
                 o.last = o.place = v;
                 o.placeRot = q;
+                continue;
+            }
+            if (isDoor(o.model)) {
+                o.ignore = true;
                 continue;
             }
             if (stirs) o.movedAt = now;

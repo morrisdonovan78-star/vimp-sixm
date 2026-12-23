@@ -9277,6 +9277,7 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared);
 #include "npcsync.h"
 #include "objsync.h"
 #include "looseobj.h"
+#include "doors.h"
 #include "storycash.h"
 #include "sceneshare.h"
 #include "pedactivity.h"
@@ -9346,6 +9347,7 @@ void netDisconnect(uint64_t now) {
     carstate::reset();
     objsync::reset();
     looseobj::reset();
+    doors::reset();
     pedactivity::reset();
     trafficsync::reset();
     crimesync::reset();
@@ -9841,6 +9843,7 @@ void tickBody() {
         carstate::reset();
         objsync::reset();
         looseobj::reset();
+        doors::reset();
         pedactivity::reset();
         trafficsync::reset();
         crimesync::reset();
@@ -10129,6 +10132,8 @@ void tickBody() {
     objsync::step(me, now);
     looseobj::step(me, now);
     passtime::lap("looseobj::step");
+    doors::step(me, now);
+    passtime::lap("doors::step");
     passtime::lap("objsync::step");
     pedactivity::step(me, now);
     phonehand::step(now);

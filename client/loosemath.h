@@ -11,6 +11,7 @@ namespace loosemath {
 
 constexpr uint8_t KIND_OBJ_MOVED = 63;
 constexpr uint8_t REST = 1;           // it lies still there
+constexpr uint8_t DOOR = 2;           // a door (doors.h): it stays at home, and the turn's x is how far it stands open, -1..1
 constexpr size_t kSize = 37;          // u32 model, f32 home[3], f32 pos[3], i16 quat[4], u8 flags
 constexpr float kSameHomeM = 0.5f;
 
@@ -106,8 +107,9 @@ inline bool read(const std::vector<uint8_t>& d, Moved& m) {
         std::memcpy(&v, d.data() + 28 + 2 * i, 2);
         q[i] = v / 32767.0f;
     }
-    m.rot = mix(Q{q[0], q[1], q[2], q[3]}, Q{q[0], q[1], q[2], q[3]}, 0);
     m.flags = d[36];
+    if (m.flags & DOOR) m.rot = Q{q[0], 0, 0, 0};  // a ratio, not a turn
+    else m.rot = mix(Q{q[0], q[1], q[2], q[3]}, Q{q[0], q[1], q[2], q[3]}, 0);
     const float* f = &m.home.x;
     for (int i = 0; i < 3; ++i)
         if (!std::isfinite(f[i]) || !std::isfinite((&m.pos.x)[i])) return false;

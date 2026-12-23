@@ -134,6 +134,17 @@ void summary(uint64_t now) {
     g_clockSets = g_weatherChanges = g_yields = 0;
 }
 
+// The server's time of day as it runs, one game second at a time (33 ms at 2000 ms a minute): the sun moves evenly and
+// stands the same in every game.
+int g_second = -1;
+void everyFrame(uint64_t now) {
+    if (!g_paused || g_yielded || g_w.noClock || !g_w.msPerMinute) return;
+    const int t = static_cast<int>(minuteNow(now) * 60) % 86400;
+    if (t == g_second) return;
+    g_second = t;
+    if (!applyClock(t / 3600, t / 60 % 60, t % 60, true, true, 0)) off("SET_CLOCK_TIME");
+}
+
 // Every frame: a weather coming in moves on each frame; the rest once a second.
 void step(uint64_t now) {
     if (!g_cfg.worldSync || !g_w.have || g_broken || g_myId < 0) return;
@@ -149,6 +160,7 @@ void step(uint64_t now) {
             g_blend.ms = 0;
         }
     }
+    everyFrame(now);
     if (g_appliedAt && now - g_appliedAt < 1000) return;
     g_appliedAt = now;
     if (scripts::worldTouchedAgoMs() < kYieldMs) {
@@ -156,6 +168,7 @@ void step(uint64_t now) {
             g_yielded = true;
             ++g_yields;
             g_blend = Blend{};
+            unpause();  // its clock runs as the game's
             logf("world: a resource sets the time or weather: it wins here (the server's clock waits)");
         }
         return;
@@ -176,11 +189,15 @@ void step(uint64_t now) {
         if (!clockNow(gh, gm)) return off("GET_CLOCK_HOURS");
         int diff = std::abs((gh * 60 + gm) - (h * 60 + m));
         if (diff > 720) diff = 1440 - diff;
-        bool frozen = g_w.msPerMinute == 0;
-        bool setClock = g_force || frozen || diff >= 2;
+        // SIX M: the game's own clock is stopped and shows the server's second by second (everyFrame). It does not run
+        // evenly by itself: measured 2.0 s a minute at noon, 2.9 at dawn and dusk, 0.8 at midnight, so correcting it once
+        // it was 2 minutes off jumped the light up to 15 times a minute at dusk.
+        bool frozen = true;
+        bool setClock = g_force || diff >= 2 || g_w.msPerMinute == 0;
         if (!applyClock(h, m, s, setClock, frozen, g_w.msPerMinute)) return off("a clock native");
-        if (setClock && !frozen) ++g_clockSets;
-        if (setClock && !frozen && (g_force || diff >= 5)) logf("world: clock set to %02d:%02d (it was %02d:%02d)", h, m, gh, gm);
+        g_second = -1;
+        if (diff >= 2) ++g_clockSets;
+        if (setClock && g_w.msPerMinute && (g_force || diff >= 5)) logf("world: clock set to %02d:%02d (it was %02d:%02d)", h, m, gh, gm);
         g_paused = frozen;
     }
     g_force = false;
