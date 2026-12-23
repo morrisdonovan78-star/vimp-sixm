@@ -61,7 +61,7 @@ inline void reset() {
 
 inline void hello() {
     reset();
-    sendBlob(KIND_HELLO_OBJECTS, {OBJECTS_TRUE_BROKEN});
+    sendBlob(KIND_HELLO_OBJECTS, {OBJECTS_TRUE_BROKEN | 2});  // 2: looseobj.h OBJECTS_MOVED
 }
 
 inline bool onBlob(uint8_t kind, const std::vector<uint8_t>& b) {

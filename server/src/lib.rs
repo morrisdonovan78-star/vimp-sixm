@@ -469,6 +469,8 @@ struct Player {
     /// S4: its HELLO_OBJECTS said `OBJECTS_TRUE_BROKEN`: its OBJ_STATE is believed. An older game's is not (it
     /// reported objects that do not break as broken, and other games broke them).
     objects_true: bool,
+    /// W6: understands KIND_OBJ_MOVED.
+    objects_moved: bool,
     /// S13-S16: announced `KIND_HELLO_TRAFFIC`.
     traffic: bool,
     /// S17-S21: announced `KIND_HELLO_CRIME`.
@@ -2381,6 +2383,7 @@ impl Core {
                 prio: entities::PriorityScheduler::default(),
                 objects: false,
                 objects_true: false,
+                objects_moved: false,
                 traffic: false,
                 crime: false,
             },
@@ -2715,10 +2718,28 @@ impl Core {
                             let who = format!("{} (id {id})", p.name);
                             self.log.push(format!("objects: {who} runs an older game, which reports objects that are not broken: it is shown broken objects, its own reports are ignored"));
                         }
-                        self.blob_to(id, blob::KIND_HELLO_OBJECTS, &[]);
+                        p.objects_moved = body.first().is_some_and(|f| f & blob::OBJECTS_MOVED != 0);
+                        let moved = if p.objects_moved { self.world_objects.all_moved(self.now) } else { Vec::new() };
+                        self.blob_to(id, blob::KIND_HELLO_OBJECTS, &[blob::OBJECTS_MOVED]);
+                        for wire in moved {
+                            self.blob_to(id, blob::KIND_OBJ_MOVED, &wire);
+                        }
                         let all: Vec<_> = self.world_objects.all().copied().collect();
                         for rec in all {
                             self.blob_to(id, blob::KIND_OBJ_STATE, &blob::obj_state(rec.model, rec.pos, rec.state, rec.frag_idx, rec.flags));
+                        }
+                    }
+                    blob::KIND_OBJ_MOVED if p.objects_moved => {
+                        let at = self.player_pos(id);
+                        if self.world_objects.moved(id, at, &body, self.now) {
+                            let far = |q: Option<[f32; 3]>| at.zip(q).is_none_or(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) > 400.0);
+                            let rest = body[36] & blob::MOVED_REST != 0;  // where it lies goes to everyone: they may come here later
+                            let to: Vec<u16> = self.players.iter().filter(|(&i, pl)| i != id && pl.objects_moved).map(|(&i, _)| i).collect();
+                            for i in to {
+                                if rest || !far(self.player_pos(i)) {
+                                    self.blob_to(i, blob::KIND_OBJ_MOVED, &body);
+                                }
+                            }
                         }
                     }
                     blob::KIND_OBJ_STATE if p.objects && !p.objects_true => {

@@ -403,6 +403,11 @@ fn rider_args() -> Option<rider::Rider> {
         ped_model: DEFAULT_MODEL,
         off: if off.len() == 3 { [off[0], off[1], off[2]] } else { [0.0, -1.7, 1.9] },
         walk: args.iter().any(|a| a == "--walk"),
+        loose: get("--loose").and_then(|v| {
+            let (m, rest) = v.split_once(',')?;
+            let f: Vec<f32> = rest.split(',').filter_map(|x| x.parse().ok()).collect();
+            Some((u32::from_str_radix(m.trim_start_matches("0x"), 16).ok()?, [*f.first()?, *f.get(1)?, *f.get(2)?], [*f.get(3)?, *f.get(4)?]))
+        }),
         burn: get("--burn").and_then(|v| v.parse().ok()).unwrap_or(0),
         molotov: args.iter().any(|a| a == "--molotov"),
         fires: get("--fires").and_then(|v| v.parse().ok()).unwrap_or(0),

@@ -8,6 +8,7 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use vimp_proto::blob;
 use vimp_proto::client::Client;
 use vimp_proto::{appearance, read_appearance, Pose, ENTITY_VEHICLE, NODE_APPEARANCE, NODE_IDENTITY};
 
@@ -32,6 +33,8 @@ pub struct Rider {
     pub molotov: bool,
     /// Is on fire from the 4th to the `burn`th second.
     pub burn: u64,
+    /// Knocks a loose object over after 6 s: its model, its place on the map, how far (x, y); it flies 1.5 s.
+    pub loose: Option<(u32, [f32; 3], [f32; 2])>,
     pub seconds: u64,
 }
 
@@ -68,6 +71,8 @@ pub fn run(r: Rider) -> i32 {
     let (mut said, mut car, mut next_node) = (false, None::<u16>, 0u64);
     let mut last = Pose::default();
     let mut thrown = None::<(u64, [f32; 3])>;
+    let mut heard = std::collections::HashMap::new();
+    let (mut knocked, mut knock_at) = (false, 0u64);
     let mut activity = Vec::new();
     let (mut burning, mut fire_at) = (0usize, None::<[f32; 3]>);
     while ms() < r.seconds * 1000 {
@@ -89,6 +94,32 @@ pub fn run(r: Rider) -> i32 {
             say(format!("welcome, id {me}"));
             cl.set_node(me, NODE_APPEARANCE, appearance(r.ped_model, 0));
             cl.hello_vehicles();
+            cl.send_blob(blob::KIND_HELLO_OBJECTS, &[blob::OBJECTS_TRUE_BROKEN | blob::OBJECTS_MOVED]);
+        }
+        for (kind, body) in std::mem::take(&mut cl.blobs) {
+            if kind != blob::KIND_OBJ_MOVED {
+                continue;
+            }
+            let Some((model, home, pos, flags)) = blob::read_obj_moved(&body) else { continue };
+            let n = heard.entry((model, home.map(|v| (v * 4.0) as i32))).or_insert(0u32);
+            *n += 1;
+            if *n == 1 || flags & blob::MOVED_REST != 0 {
+                say(format!("object 0x{model:08X} of {:.1},{:.1},{:.1} {} {:.2},{:.2},{:.2} (told {n} times)", home[0], home[1], home[2],
+                    if flags & blob::MOVED_REST != 0 { "lies at" } else { "moves:" }, pos[0], pos[1], pos[2]));
+            }
+        }
+        if let Some((model, home, by)) = r.loose {
+            if now >= 6000 && now >= knock_at && !knocked {
+                knock_at = now + 100;
+                let f = ((now - 6000) as f32 / 1500.0).min(1.0);
+                knocked = f >= 1.0;
+                let pos = [home[0] + by[0] * f, home[1] + by[1] * f, home[2] + 4.0 * f * (1.0 - f)];
+                let (s, c) = (f * std::f32::consts::FRAC_PI_4 * 5.0).sin_cos();  // ends on its side
+                cl.send_blob(blob::KIND_OBJ_MOVED, &blob::obj_moved(model, home, pos, [s, 0.0, 0.0, c], knocked as u8));
+                if knocked {
+                    say(format!("knocked it to {:.2},{:.2},{:.2}", pos[0], pos[1], pos[2]));
+                }
+            }
         }
         let at = |cl: &Client, n: u16| cl.remotes.get(&n).and_then(|q| q.timeline.last_t().and_then(|t| q.timeline.at(t.wrapping_sub(LATE)).or_else(|| q.timeline.at(t))));
         let Some(pid) = cl.remotes.iter().find(|(_, q)| q.nodes.get(&NODE_IDENTITY).is_some_and(|(_, d)| d == r.target.as_bytes())).map(|(&n, _)| n) else { continue };

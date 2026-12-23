@@ -392,6 +392,36 @@ pub const OBJ_FRAG: u8 = 1 << 2;
 /// for every object that does not break, and reported those as broken: the server ignores its OBJ_STATE.
 pub const OBJECTS_TRUE_BROKEN: u8 = 1 << 0;
 
+/// `HELLO_OBJECTS` flags, both ways: `KIND_OBJ_MOVED` is understood.
+pub const OBJECTS_MOVED: u8 = 1 << 1;
+/// W6: a loose object somebody knocks about: `u32 model`, `f32 home[3]` (its place on the map), `f32 pos[3]`,
+/// `i16 quat[4]`, `u8 flags` (`MOVED_REST`: it lies still there).
+pub const KIND_OBJ_MOVED: u8 = 63;
+pub const MOVED_REST: u8 = 1 << 0;
+
+pub fn obj_moved(model: u32, home: [f32; 3], pos: [f32; 3], quat: [f32; 4], flags: u8) -> Vec<u8> {
+    let mut v = Vec::with_capacity(37);
+    v.extend_from_slice(&model.to_le_bytes());
+    for c in home.iter().chain(pos.iter()) {
+        v.extend_from_slice(&c.to_le_bytes());
+    }
+    for c in quat {
+        v.extend_from_slice(&((c.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+    }
+    v.push(flags);
+    v
+}
+/// `(model, home, pos, flags)`; `None`: too short, or not places on a map.
+pub fn read_obj_moved(b: &[u8]) -> Option<(u32, [f32; 3], [f32; 3], u8)> {
+    if b.len() != 37 {
+        return None;
+    }
+    let f = |k: usize| f32::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3]]);
+    let model = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let (home, pos) = ([f(4), f(8), f(12)], [f(16), f(20), f(24)]);
+    (model != 0 && home.iter().chain(pos.iter()).all(|v| v.is_finite() && v.abs() < 1e5)).then_some((model, home, pos, b[36]))
+}
+
 /// Encodes `KIND_OBJ_STATE`: `u32 model`, `f32 x, y, z`, `u8 state`, `u8 frag_idx`, `u16 flags`.
 pub fn obj_state(model: u32, pos: [f32; 3], state: u8, frag_idx: u8, flags: u16) -> Vec<u8> {
     let mut v = Vec::with_capacity(20);

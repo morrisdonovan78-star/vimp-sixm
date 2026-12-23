@@ -37,8 +37,30 @@ fn quant_key(model: u32, pos: [f32; 3]) -> Key {
     )
 }
 
+/// A loose object somebody knocked about (KIND_OBJ_MOVED), as last told.
+#[derive(Debug, Clone)]
+struct Moved {
+    home: [f32; 3],
+    by: u16,
+    at: u64,
+    wire: Vec<u8>,
+}
+/// Moves a second from one player (12 objects, 10 times a second), and how many are kept (the oldest go).
+pub const MOVED_RATE: f64 = 130.0;
+pub const MOVED_BURST: f64 = 260.0;
+pub const MAX_MOVED: usize = 2048;
+/// The one who moves an object moves it alone until it has not for this long.
+pub const MOVED_HOLD_MS: u64 = 600;
+/// How far one may lie from its place on the map, and how long it is kept lying there.
+pub const MOVED_FAR_M: f32 = 300.0;
+pub const MOVED_KEPT_MS: u64 = 30 * 60_000;
+
 #[derive(Debug, Default)]
 pub struct WorldObjects {
+    moved: HashMap<u32, Vec<Moved>>,
+    moved_limits: HashMap<u16, Bucket>,
+    pub moved_ok: u64,
+    pub moved_refused: u64,
     items: BTreeMap<Key, ObjRecord>,
     order: VecDeque<Key>,
     limits: HashMap<u16, Bucket>,
@@ -107,6 +129,55 @@ impl WorldObjects {
         Some(rec)
     }
 
+    /// Player `from` says where a loose object is: true when the others are to hear it.
+    pub fn moved(&mut self, from: u16, player_pos: Option<[f32; 3]>, body: &[u8], now: u64) -> bool {
+        let ok = self.take_moved(from, player_pos, body, now);
+        if ok {
+            self.moved_ok += 1;
+        } else {
+            self.moved_refused += 1;
+        }
+        ok
+    }
+
+    fn take_moved(&mut self, from: u16, player_pos: Option<[f32; 3]>, body: &[u8], now: u64) -> bool {
+        let Some((model, home, pos, _)) = vimp_proto::blob::read_obj_moved(body) else { return false };
+        let d = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        if player_pos.is_none_or(|p| d(p, pos) > OBJECT_REACH_M) || d(home, pos) > MOVED_FAR_M {
+            return false;
+        }
+        if !self.moved_limits.entry(from).or_insert_with(|| Bucket::new(MOVED_BURST)).take(now, MOVED_RATE, MOVED_BURST) {
+            return false;
+        }
+        let of = self.moved.entry(model).or_default();
+        if let Some(m) = of.iter_mut().find(|m| d(m.home, home) < 0.5) {
+            if m.by != from && now.saturating_sub(m.at) < MOVED_HOLD_MS {
+                return false;
+            }
+            (m.by, m.at, m.wire) = (from, now, body.to_vec());
+            return true;
+        }
+        of.push(Moved { home, by: from, at: now, wire: body.to_vec() });
+        if self.moved.values().map(Vec::len).sum::<usize>() > MAX_MOVED {
+            if let Some((&k, i)) = self.moved.iter().filter_map(|(k, l)| l.iter().enumerate().min_by_key(|(_, m)| m.at).map(|(i, m)| (k, i, m.at))).min_by_key(|x| x.2).map(|(k, i, _)| (k, i)) {
+                self.moved.get_mut(&k).unwrap().remove(i);
+            }
+        }
+        true
+    }
+
+    /// Where every knocked over object lies, for one who joins.
+    pub fn all_moved(&mut self, now: u64) -> Vec<Vec<u8>> {
+        for l in self.moved.values_mut() {
+            l.retain(|m| now.saturating_sub(m.at) < MOVED_KEPT_MS);
+        }
+        self.moved.values().flatten().map(|m| {
+            let mut w = m.wire.clone();
+            w[36] |= vimp_proto::blob::MOVED_REST;
+            w
+        }).collect()
+    }
+
     pub fn all(&self) -> impl Iterator<Item = &ObjRecord> {
         self.items.values()
     }
@@ -121,6 +192,7 @@ impl WorldObjects {
 
     pub fn forget(&mut self, player: u16) {
         self.limits.remove(&player);
+        self.moved_limits.remove(&player);
     }
 }
 
@@ -128,6 +200,28 @@ impl WorldObjects {
 mod tests {
     use super::*;
     use vimp_proto::blob::{OBJ_BROKEN, OBJ_LOOTED};
+
+    #[test]
+    fn one_moves_a_loose_object_at_a_time_and_it_is_kept() {
+        use vimp_proto::blob::{obj_moved, read_obj_moved, MOVED_REST};
+        let q = [0.0, 0.0, 0.0, 1.0];
+        let at = |x: f32| obj_moved(7, [10.0, 0.0, 0.0], [x, 0.0, 0.0], q, 0);
+        assert_eq!(read_obj_moved(&at(11.0)), Some((7, [10.0, 0.0, 0.0], [11.0, 0.0, 0.0], 0)));
+        let mut w = WorldObjects::default();
+        let near = Some([12.0, 0.0, 0.0]);
+        assert!(w.moved(1, near, &at(11.0), 1000));
+        assert!(!w.moved(2, near, &at(9.0), 1200), "another one's while it still moves");
+        assert!(w.moved(1, near, &at(12.0), 1300));
+        assert!(w.moved(2, near, &at(9.0), 2000), "later anybody's");
+        assert!(!w.moved(2, Some([400.0, 0.0, 0.0]), &at(9.0), 2100), "from far away");
+        assert!(!w.moved(2, None, &at(9.0), 2100) && !w.moved(2, near, &at(9.0)[..30], 2100));
+        assert!(!w.moved(2, Some([900.0, 0.0, 0.0]), &at(900.0), 2100), "too far from its place");
+        let all = w.all_moved(3000);
+        assert_eq!((all.len(), all[0][36]), (1, MOVED_REST));
+        assert!(w.all_moved(3000 + MOVED_KEPT_MS).is_empty());
+        let many = (0..3000).filter(|i| w.moved(1, near, &obj_moved(8, [10.0, *i as f32 * 0.04, 0.0], [10.0, 0.0, 0.0], q, 0), 9000)).count();
+        assert!(many < 300, "{many} at once");
+    }
 
     #[test]
     fn dedup_reach_and_merge() {

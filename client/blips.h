@@ -170,6 +170,7 @@ bool on() {
     g_on = want ? 1 : 0;
     if (want) {
         logf("blips: on (the server runs playerblips): every other player's copy has a blip on the minimap and the map");
+        blipnames::ready();  // now, while joining: it holds the game up for some 50 ms
     } else {
         logf("blips: off (%s)", g_srvUi.part[serverui::kBlips] ? "the server does not run playerblips" : "BLIP_ADD_FOR_ENTITY is not in this game");
         for (auto& [id, rm] : g_remotes)

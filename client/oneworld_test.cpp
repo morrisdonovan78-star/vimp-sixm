@@ -2,6 +2,7 @@
 #include "footprint.h"
 #include "standmath.h"
 #include "firemath.h"
+#include "loosemath.h"
 #include "oneworld.h"
 #include "vehstate.h"
 #include <cstring>
@@ -240,6 +241,39 @@ int main() {
         const float turned[3] = {0, 0, 3.0f};
         ride::step(r, turned, 0, dt);
         check(std::fabs(r.a[2] - 3.0f) < 1e-3f, "riding: a car put somewhere else is followed at once");
+    }
+    {  // W6: loose objects
+        using namespace loosemath;
+        Moved m;
+        m.model = 0x1234;
+        m.home = {-3341.25f, -30.5f, 4.0f};
+        m.pos = {-3335.0f, -22.0f, 4.4f};
+        bool same = true;
+        for (float x = -1.5f; x < 1.55f; x += 0.3f)
+            for (float y = -3.0f; y < 3.1f; y += 0.6f)
+                for (float z = -3.0f; z < 3.1f; z += 0.6f) {
+                    const Q q = fromEuler({x, y, z});
+                    same = same && angle(q, fromEuler(toEuler(q))) < 0.01f;
+                    // the matrix of the same turn
+                    const Q c{-q.x, -q.y, -q.z, q.w};
+                    float r[3][3];
+                    for (int a = 0; a < 3; ++a) {
+                        const Q v = mul(mul(q, {a == 0 ? 1.0f : 0, a == 1 ? 1.0f : 0, a == 2 ? 1.0f : 0, 0}), c);
+                        r[a][0] = v.x, r[a][1] = v.y, r[a][2] = v.z;
+                    }
+                    Q back;
+                    same = same && fromRows(r, back) && angle(q, back) < 0.01f;
+                }
+        check(same, "loose: a turn is the same as angles, as numbers sent and as the game's matrix");
+        m.rot = fromEuler({1.5f, 0.2f, -2.0f});
+        m.flags = REST;
+        Moved n;
+        check(read(write(m), n) && n.model == m.model && dist(n.home, m.home) < 1e-4f && dist(n.pos, m.pos) < 1e-4f && angle(n.rot, m.rot) < 0.01f && n.flags == REST, "loose: sent and read");
+        auto d = write(m);
+        d.resize(30);
+        check(!read(d, n), "loose: a short one is refused");
+        const Q half = mix(fromEuler({0, 0, 0}), fromEuler({1.5f, 0, 0}), 0.5f);
+        check(std::fabs(angle(half, fromEuler({0.75f, 0, 0}))) < 0.01f, "loose: half way between two turns");
     }
     std::printf(g_failed ? "oneworld_test: %d FAILED\n" : "oneworld_test: all ok\n", g_failed);
     return g_failed ? 1 : 0;

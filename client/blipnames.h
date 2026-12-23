@@ -67,7 +67,7 @@ bool ready() {
     if ((init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) ||
         MH_CreateHook(a, reinterpret_cast<void*>(&onGetText), reinterpret_cast<void**>(&g_getText)) != MH_OK ||
         MH_CreateHook(b, reinterpret_cast<void*>(&onLookup), reinterpret_cast<void**>(&g_lookup)) != MH_OK ||
-        MH_EnableHook(a) != MH_OK || MH_EnableHook(b) != MH_OK) {
+        MH_QueueEnableHook(a) != MH_OK || MH_QueueEnableHook(b) != MH_OK || MH_ApplyQueued() != MH_OK) {
         MH_DisableHook(a), MH_DisableHook(b);
         logf("blips: no names on the map: the game's text functions could not be hooked");
         return false;

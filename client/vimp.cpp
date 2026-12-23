@@ -69,6 +69,7 @@
 #include "footprint.h"
 #include "standmath.h"
 #include "firemath.h"
+#include "loosemath.h"
 #include "oneworld.h"
 #include "headcheck.h"
 #include "ride.h"
@@ -2233,6 +2234,10 @@ uint16_t g_nextLocal = 1;
 // two: old entity -> our local number, and when we started waiting (after RECLAIM_MS a CLAIM, as before).
 uint32_t renderTime(const Remote& rm, uint64_t now);
 bool poseAt(const Remote& rm, uint32_t t, Pose& out);
+namespace looseobj {  // looseobj.h
+void hello(const std::vector<uint8_t>& b);
+bool onBlob(const std::vector<uint8_t>& b, uint64_t now);
+}  // namespace looseobj
 namespace firesync {  // firesync.h
 void onNode(uint16_t from, const std::vector<uint8_t>& d);
 void hello();
@@ -2987,7 +2992,10 @@ void onItem(const Item& it, uint64_t now) {
                              !!(agreed & NET_RADIANS));
                 }
             }
+            else if (it.blobKind == loosemath::KIND_OBJ_MOVED && looseobj::onBlob(body, now)) {
+            }
             else if (objsync::onBlob(it.blobKind, body)) {
+                if (it.blobKind == 42 /* KIND_HELLO_OBJECTS */) looseobj::hello(body);
             }
             else if (trafficsync::onBlob(it.blobKind, body)) {
             }
@@ -9266,6 +9274,7 @@ void gameHudRestore() {
 uint16_t sharedVehicleNet(Vehicle v, bool& shared);
 #include "npcsync.h"
 #include "objsync.h"
+#include "looseobj.h"
 #include "pedactivity.h"
 #include "speechlog.h"
 #include "trafficsync.h"
@@ -9332,6 +9341,7 @@ void netDisconnect(uint64_t now) {
     vsync::reset();
     carstate::reset();
     objsync::reset();
+    looseobj::reset();
     pedactivity::reset();
     trafficsync::reset();
     crimesync::reset();
@@ -9824,6 +9834,7 @@ void tickBody() {
         vsync::reset();
         carstate::reset();
         objsync::reset();
+        looseobj::reset();
         pedactivity::reset();
         trafficsync::reset();
         crimesync::reset();
@@ -10110,6 +10121,8 @@ void tickBody() {
     wsync::step(now);
     passtime::lap("wsync::step");
     objsync::step(me, now);
+    looseobj::step(me, now);
+    passtime::lap("looseobj::step");
     passtime::lap("objsync::step");
     pedactivity::step(me, now);
     phonehand::step(now);
