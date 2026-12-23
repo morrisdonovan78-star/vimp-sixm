@@ -36,7 +36,7 @@ const GameFn kStateBool = {
     "vehicle variable read"};
 constexpr uint32_t kLightsVar = 0xC6A2C4F2, kHighBeamVar = 0xE3A0BAC9;
 
-constexpr uint64_t kGetPaintSlot = 0x5F92584040AFFA8Full;
+constexpr uint64_t kGetPaintSlot = 0x5F92584040AFFA8Bull;  // _GET_CURRENT_MOD_ITEM_IN_SLOT_ON_VEHICLE (it ended in F here: no paint was ever shared)
 constexpr uint64_t kFitModItem = 0xF8D9720AB9633C40ull;
 constexpr uint64_t kRemoveModItem = 0xBAF45734DD937C4Eull;
 constexpr uint32_t kPaint1 = 0xFDB508CBu, kPaint2 = 0x96853611u;
@@ -250,6 +250,38 @@ bool applyPaint(Vehicle v, uint32_t pri, uint32_t sec) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// car_probe=1 (tests): what the game says of a car's look: its preset, paint, siren parts and the list of its fitted parts
+// (_GET_MOD_ITEMS_ON_VEHICLE; how it fills its array is not known, so the first cells are shown as they come).
+bool askModItems(Vehicle v, uint64_t* cells) {
+    __try {
+        vh::invoke<uint64_t>(0xA94B764BC661FD57ull, v, cells);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void probeLook(uint16_t net, Vehicle v, uint64_t model) {
+    static uint64_t cells[8192];
+    static int said = 0;
+    static bool broken = false;
+    if (++said > 150) return;
+    uint32_t preset = 0, pri = 0, sec = 0;
+    const bool haveP = readPreset(v, preset), haveC = readPaint(v, pri, sec);
+    std::string s;
+    char b[48];
+    for (uint32_t part : kSirenParts) snprintf(b, sizeof b, " %llX", (unsigned long long)paintSlot(v, part)), s += b;
+    s += " | parts:";
+    if (!broken) {
+        std::memset(cells, 0, sizeof cells);
+        cells[0] = 256;  // the size a script array starts with
+        broken = !askModItems(v, cells);
+        int n = 0;
+        for (int i = 0; i < 1024 && n < 40; ++i)
+            if (cells[i]) snprintf(b, sizeof b, " %d:%llX", i, (unsigned long long)cells[i]), s += b, ++n;
+        if (broken) s += " failed (guarded)";
+    }
+    logf("car probe: %u model %016llX preset %s%08X paint %s%08X %08X siren slots:%s", net, (unsigned long long)model, haveP ? "" : "?", preset,
+         haveC ? "" : "?", pri, sec, s.c_str());
 }
 
 void applySiren(Vehicle v) {

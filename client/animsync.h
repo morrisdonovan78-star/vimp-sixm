@@ -1200,7 +1200,7 @@ uint32_t meleeMove(Ped p) {
 // In the 17-12 test only 2 of 14 moves played this way (perhaps a move must fit what the ped does at that moment;
 // not checked): the lines below gather which ones do. A copy that does not play it goes on as before.
 constexpr uint64_t kSetPedMeleeAction = 0xC8E38BF83B750BDFull, kIsPedPerformingMeleeAction = 0x0667F0282335E6E2ull;
-constexpr uint64_t kMoveCheckMs = 150;
+constexpr uint64_t kMoveCheckMs = 150, kMoveWantMs = 600;
 struct MoveStats { int tried = 0, refused = 0, played = 0, notPlayed = 0, lines = 0; bool broken = false; } g_moveStats;
 
 bool guardedSetMove(Ped p, uint32_t move, bool& took) {
@@ -1232,6 +1232,8 @@ void meleeMoveRemote(uint16_t id, Remote& rm, uint32_t move, uint64_t now) {
         logf("melee: _SET_PED_MELEE_ACTION failed (guarded): the others' moves are not played for this session");
         return;
     }
+    if (!took && now < rm.moveWantUntil) return;  // its copy is only just starting to fight: again next frame
+    rm.moveWant = 0;
     ++g_moveStats.tried;
     if (!took) {
         ++g_moveStats.refused;
@@ -1245,6 +1247,7 @@ void meleeMoveRemote(uint16_t id, Remote& rm, uint32_t move, uint64_t now) {
 
 // Every frame for each remote: whether the move given a moment ago plays.
 void meleeMoveCheck(uint16_t id, Remote& rm, uint64_t now) {
+    if (rm.moveWant && rm.meleeOn) meleeMoveRemote(id, rm, rm.moveWant, now);
     if (!rm.moveCheck || now < rm.moveCheckAt) return;
     uint32_t move = rm.moveCheck;
     rm.moveCheck = 0;
@@ -1327,6 +1330,7 @@ void meleeEvent(uint16_t id, Remote& rm, const std::vector<uint8_t>& d, uint64_t
     if (!anim::readMelee(d, m)) return;
     if (rm.meleeOn && m.phase && m.target == rm.melee.target) {  // the same fight, said again (every 4 s) or a move
         rm.meleeAt = now;
+        if (m.action) rm.moveWant = m.action, rm.moveWantUntil = now + kMoveWantMs;
         meleeMoveRemote(id, rm, m.action, now);
         return;
     }
@@ -1338,6 +1342,11 @@ void meleeEvent(uint16_t id, Remote& rm, const std::vector<uint8_t>& d, uint64_t
     rm.melee = m;
     rm.meleeOn = m.phase != 0;
     rm.meleeAt = now;
+    if (rm.meleeOn && m.target && m.target != g_myId) npcsync::fightTaken(m.target, id, now);
+    // Its first move comes with the fight's start, before its copy has the fighting task: refused then every time
+    // (23-12-2026: 5 of 5). Asked for again until it takes.
+    rm.moveWant = rm.meleeOn ? m.action : 0;
+    rm.moveWantUntil = now + kMoveWantMs;
     if (rm.meleeOn) meleeMoveRemote(id, rm, m.action, now);
     if (was && !rm.meleeOn && rm.meleeTasked) {
         if (pedOrdersOk(rm.ped)) {

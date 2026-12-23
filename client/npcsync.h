@@ -68,6 +68,8 @@ struct Mine {
     uint64_t lastShotAt = 0;     // S18/S19: rate-limit EVENT_SHOOT per NPC
     float at[3] = {};            // where the last scan saw it
     int onTheirs = 0;            // scans in a row it stood on another player's person (oneworld.h)
+    uint64_t releasedAt = 0;     // given up (KIND_NPC_RELEASE), its next owner not said yet: nothing more is sent of it
+    bool keepClothes = false;    // handed to us with its maker's clothes known: those stay the ones everybody is told
 };
 
 // Another player's shared person on foot that stands: where (scan).
@@ -167,6 +169,19 @@ void gone(uint16_t net) {
     g_relSend.push(it);
 }
 
+// SIX M: given up to another player, and still here: it becomes our copy of that player's person when the server says
+// whose it is (onOwner). It was forgotten at once: the original walked on in our game and a second one was made beside
+// it, dressed as our game liked (23-12-2026).
+constexpr uint64_t kReleaseMs = 3000;
+bool release(Mine& m, uint64_t now) {
+    if (!m.net || m.releasedAt || !g.handover) return false;
+    m.releasedAt = now;
+    std::vector<uint8_t> b(2);
+    std::memcpy(b.data(), &m.net, 2);
+    sendBlob(KIND_NPC_RELEASE, b);
+    return true;
+}
+
 void drop(std::map<uint16_t, Mine>::iterator it, bool releaseHandover = false) {
     if (it->second.net && g.shielded.erase(it->second.net) && ENTITY::DOES_ENTITY_EXIST(it->second.ref))
         ENTITY::SET_ENTITY_INVINCIBLE(it->second.ref, FALSE);
@@ -252,6 +267,9 @@ bool onOwner(uint16_t net, uint16_t owner) {
         m.model = it->second.model;
         m.modelSent = true;
         m.claimedAt = nowMs();
+        // Read from our copy, clothes the copy did not have on yet became everybody's (23-12-2026: person 20559, 25
+        // items from its maker, then 22 others from the next owner).
+        m.keepClothes = osync::knowsClothes(net);
         ENTITY::SET_ENTITY_INVINCIBLE(m.ref, FALSE);
         g.byPtr[ptr] = local;
         g_remotes.erase(it);  // prevent trySpawn from creating a duplicate copy
@@ -435,6 +453,16 @@ void scan(Ped me, uint64_t now) {
     // Ours that are gone, another entity now, or left behind.
     for (auto it = g.mine.begin(); it != g.mine.end();) {
         Mine& m = it->second;
+        if (m.releasedAt) {  // the server's answer is on its way (none in kReleaseMs: nobody near took it)
+            if (now - m.releasedAt < kReleaseMs) {
+                ++it;
+                continue;
+            }
+            g.byPtr.erase(m.ptr);
+            it = g.mine.erase(it);
+            ++g.dropped;
+            continue;
+        }
         float x = 0, y = 0, z = 0;
         bool same = resolveEntity(&m.ref) == m.ptr && ENTITY::DOES_ENTITY_EXIST(m.ref);
         // SIX M: nothing is removed. One of ours stays shared while it is in our range or another player can see it;
@@ -454,7 +482,8 @@ void scan(Ped me, uint64_t now) {
         // Two on one spot (the same bench or stall in both games): the other player's stays (oneworld.h).
         const float here[3] = {x, y, z};
         m.onTheirs = same && inReach && !inCar && onTheirs(theirPeople, here, true) ? m.onTheirs + 1 : 0;
-        if (!same || !inReach || inCar || unanswered) drop(it++, toOther && !unanswered);
+        if (same && !inReach && !inCar && !unanswered && release(m, now)) ++it;  // it stays here as their person's copy
+        else if (!same || !inReach || inCar || unanswered) drop(it++, toOther && !unanswered);
         else if (m.onTheirs >= 3 && clearworld::guardedDelete(m.ref, false)) {  // it goes with this frame
             ++g.yieldedOut;
             drop(it++);
@@ -558,6 +587,27 @@ Entity refOf(uint16_t net) {
         if (m.net == net && ENTITY::DOES_ENTITY_EXIST(m.ref)) return m.ref;
     return Entity{};
 }
+// SIX M: another player fights one of our people: that player's game runs the person from here on, as GTA Online gives
+// a person to who touches them. Run by our game, the blows landed on a copy in theirs and ours stood somewhere else.
+// The server gives it to the nearest other player: only asked for when that is the fighter.
+void fightTaken(uint16_t net, uint16_t by, uint64_t now) {
+    auto f = g_remotes.find(by);
+    if (!g.handover || f == g_remotes.end() || f->second.kind != ENTITY_PLAYER || f->second.samples.empty()) return;
+    for (auto& [local, m] : g.mine) {
+        if (m.net != net || m.releasedAt || m.deadSent || !ENTITY::DOES_ENTITY_EXIST(m.ref)) continue;
+        const Vector3 c = ENTITY::GET_ENTITY_COORDS(m.ref, FALSE);
+        auto d2 = [&](const Remote& r) {
+            const float* p = r.samples.back().second.pos;
+            return (p[0] - c.x) * (p[0] - c.x) + (p[1] - c.y) * (p[1] - c.y) + (p[2] - c.z) * (p[2] - c.z);
+        };
+        const float theirs = d2(f->second);
+        for (auto& [id, rm] : g_remotes)
+            if (id != by && id != kMirrorId && rm.kind == ENTITY_PLAYER && !rm.samples.empty() && d2(rm) < theirs) return;
+        if (theirs < 8.f * 8.f && release(m, now)) logf("npcs: person %u is fought by player %u: theirs to run now", net, by);
+        return;
+    }
+}
+
 // melee_npc: another player's copy fights a person here with the game's fighting AI (one of ours, or a copy of a
 // third player's), so its blows show; they would hurt the person a second time (the real ones come as NPC_HURT, and
 // its owner's health after), so it is invincible while the fight lasts.
@@ -604,7 +654,7 @@ void step(Ped me, uint64_t now) {
     // npc_rate a second: the server's (vimp_npc_rate, vimp_sync_hz), else vimp.ini's.
     double every = g_rates.everyMs(syncrates::kNpc, std::max(1, g_cfg.npcRate));
     for (auto& [local, m] : g.mine) {
-        if (!m.net || now < m.nextMove) continue;
+        if (!m.net || m.releasedAt || now < m.nextMove) continue;
         if (!ENTITY::DOES_ENTITY_EXIST(m.ref)) continue;  // the next scan drops it
         syncrates::due(m.nextMove, now, every);
         m.lastMove = now;
@@ -716,7 +766,7 @@ void step(Ped me, uint64_t now) {
     // Clothes: one person read at most every 100 ms; each again 15 s later, or 3 s after a failed read (3 at most).
     if (g_cfg.npcOutfit && osync::on() && now - g.outfitReadAt >= 100) {
         for (auto& [local, m] : g.mine) {
-            if (!m.net || now < m.outfitAt || m.outfitFails >= 3 || !ENTITY::DOES_ENTITY_EXIST(m.ref)) continue;
+            if (!m.net || m.releasedAt || m.keepClothes || now < m.outfitAt || m.outfitFails >= 3 || !ENTITY::DOES_ENTITY_EXIST(m.ref)) continue;
             g.outfitReadAt = now;
             outfit::List l;
             outfit::Refs refs;

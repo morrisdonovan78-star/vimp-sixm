@@ -271,6 +271,7 @@ struct Settings {
     bool vehParts = true;                    // veh_parts=0: doors, tyres, windows and health are left alone
     bool vehLights = true;                   // veh_lights=0: headlights and high beams are not read or put on
     bool vehBurnout = true;                  // veh_burnout=0: a copy does not burn out
+    bool carProbe = false;                   // car_probe=1 (tests): each car we share is logged once with all of its look
     bool vehPaint = true;                    // veh_paint=0: custom paint item hashes are not synced (Kerosene)
     // The weapon in a copy's hand (weaponsync.h).
     // What a player carries and does with their hands (gear.h, gearsync.h); off until tested in game.
@@ -469,6 +470,7 @@ bool shares(uintptr_t p);
 uint16_t netOf(Entity e);      // one of ours: its net id (0: not ours)
 Entity refOf(uint16_t net);    // the one of ours with that net id (invalid: not ours)
 void shield(uint16_t net, uint64_t until);
+void fightTaken(uint16_t net, uint16_t by, uint64_t now);
 Entity personOf(uint16_t net);
 }  // namespace npcsync
 namespace passenger {
@@ -1160,6 +1162,7 @@ void loadSettings() {
     g_cfg.vehBurnout = iniString("veh_burnout", "1") != "0";
     g_cfg.vehLights = iniString("veh_lights", "1") != "0";
     g_cfg.vehPaint = iniString("veh_paint", "1") != "0";
+    g_cfg.carProbe = iniString("car_probe", "0") == "1";
     g_cfg.bodyWeapons = iniString("body_weapons", "1") != "0";
     g_cfg.lookSync = iniString("look_sync", "1") != "0";
     g_cfg.pointKey = keyByName(iniString("point_key", "B"));
@@ -1597,6 +1600,8 @@ struct Remote {
     bool meleeFacedSaid = false;       // melee_at_us=0: "faces us" logged for this fight
     bool meleeOn = false;
     uint64_t meleeAt = 0, meleeTasked = 0;
+    uint32_t moveWant = 0;        // a melee move its copy has not taken yet, asked for until moveWantUntil
+    uint64_t moveWantUntil = 0;
     uint64_t meleeHoldUntil = 0;       // melee_guarded: no fighting AI on this copy until then (it grabbed us)
     uint64_t meleeLeashUntil = 0;      // SIX M: walked off its player's spot while fighting: follows its pose until then
     uint32_t moveCheck = 0;            // a move just given to the copy (melee action hash): whether it plays, at moveCheckAt
@@ -4823,6 +4828,11 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     Vector3 cur = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     float dx = p.pos[0] - cur.x, dy = p.pos[1] - cur.y, dz = p.pos[2] - cur.z;
     float err = std::sqrt(dx * dx + dy * dy + dz * dz), errH = std::sqrt(dx * dx + dy * dy);
+    // SIX M: its own velocity is read here, before its angles are written: straight after SET_ENTITY_ROTATION it reads
+    // 0 (23-12-2026: 139 of 139 times in a car ridden in, whose angles are written every frame). Read there, its fall
+    // was set back to 0 every frame, and it hung over the road with its passenger.
+    Vector3 ownVel{};
+    const bool haveOwnVel = guardedSpeedVec(rm.ped, ownVel);
     if (rm.localClock || g_cfg.observe) {
         // A real remote's driver: the player whose vehicle node names this car, seat -1.
         int driver = -1;
@@ -4972,8 +4982,8 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         if (c > 12.f) { cx *= 12.f / c; cy *= 12.f / c; }
         vx += cx;
         vy += cy;
-        Vector3 curVel{};
-        bool haveVel = guardedSpeedVec(rm.ped, curVel);
+        const Vector3& curVel = ownVel;
+        const bool haveVel = haveOwnVel;
         float dtReal = rm.carPrevT && now > rm.carPrevT ? std::clamp(static_cast<float>(now - rm.carPrevT) / 1000.f, 0.004f, 0.1f) : 0.033f;
         float ownZ = haveVel ? curVel.z : (rm.carPrevT && now > rm.carPrevT ? (cur.z - rm.carPrevZ) / dtReal : 0.f);
         if (grounded) {
@@ -5000,8 +5010,7 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     // backed up, and was put at its place every 4.5 m, three times in a row (synctest 23-12, car lane: 1.7 m off on
     // average, 7.9 at most). Woken and pushed off with its wheels turning until it goes: 0.2 m, 0.44 at most, never put.
     if (!still && poseSpeed > 0.3f) {
-        Vector3 ownV{};
-        const float own = guardedSpeedVec(rm.ped, ownV) ? std::hypot(ownV.x, ownV.y) : 0.0f;
+        const float own = haveOwnVel ? std::hypot(ownVel.x, ownVel.y) : 0.0f;
         if (own < 0.3f * poseSpeed) {
             const BOOL asleep = vh::invoke<BOOL>(0x5F09479E79B97520ull, rm.ped);  // IS_ENTITY_STATIC
             vh::invoke<void>(0x0F1DF8CF8EFCEE52ull, rm.ped);                      // ACTIVATE_PHYSICS

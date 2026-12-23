@@ -141,6 +141,7 @@ void ours(uint64_t now) {
         --reads;
         o.fullAt = now;
         vehstate::State st = k.st;
+        if (g_cfg.carProbe && !k.sentAt) vsync::probeLook(sv.net, sv.ref, sv.model);
         if (!readAll(sv.ref, st)) return false;
         if (!k.any || !k.sentAt || vehstate::differs(st, k.st)) {
             const bool worse = vehstate::isWorse(st.parts, k.st.parts) || ((st.flags3 & ~k.st.flags3) & vehstate::kOnFire) ||
