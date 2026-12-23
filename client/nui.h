@@ -43,6 +43,7 @@ void focus(const std::string& res, bool keyboard, bool cursor);
 // voice PTT while keyboard focus is held).
 void keepInput(const std::string& res, bool keep);
 bool focused();
+std::string focusedBy();  // the resource whose page holds it ("": none)
 bool keepingInput();
 // True when the foreground window belongs to the NUI helper process (`vimp.exe nui`).
 bool helperFocused();

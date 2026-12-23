@@ -1,0 +1,140 @@
+//! `--ride <player> --car-model 0x.. [--name rider] [--off 0,-1.7,1.9] [--walk] [--seconds 60]`: a player who stands on a
+//! vehicle (NODE_STAND), for tests with one game: does the game keep its copy in the truck's bed while it drives?
+//!
+//! It joins, waits for the player, takes the vehicle of that model nearest to them and stands on it at `--off` (metres
+//! in the vehicle's axes), as a real game would: its own pose is where the vehicle was `LATE` ms ago (it draws other
+//! players' vehicles that late) and the node says the place on it. With `--walk` it walks up and down 1 m either way.
+
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use vimp_proto::client::Client;
+use vimp_proto::{appearance, read_appearance, Pose, ENTITY_VEHICLE, NODE_APPEARANCE, NODE_IDENTITY};
+
+pub const NODE_STAND: u8 = 26;
+const NODE_ACTIVITY: u8 = 14;
+const LATE: u32 = 100;
+
+pub struct Rider {
+    pub server: SocketAddr,
+    pub target: String,
+    pub name: String,
+    pub car_model: u64,
+    pub ped_model: u64,
+    pub off: [f32; 3],
+    pub walk: bool,
+    /// Looks at the phone the first `phone` seconds.
+    pub phone: u64,
+    pub seconds: u64,
+}
+
+pub fn stand_node(net: u16, t: u32, off: [f32; 3], heading: f32) -> Vec<u8> {
+    let mut d = net.to_le_bytes().to_vec();
+    if net == 0 {
+        return d;
+    }
+    d.extend_from_slice(&t.to_le_bytes());
+    for v in off {
+        d.extend_from_slice(&((v * 256.0).round() as i16).to_le_bytes());
+    }
+    d.extend_from_slice(&((heading.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU * 65536.0) as u32 as u16).to_le_bytes());
+    d
+}
+/// What a NODE_STAND says, for people.
+pub fn stand_text(d: &[u8]) -> String {
+    if d.len() < 14 {
+        return "stands on no vehicle".into();
+    }
+    let i = |k: usize| i16::from_le_bytes([d[k], d[k + 1]]) as f32 / 256.0;
+    format!("stands on vehicle {} at {:.2},{:.2},{:.2} of it", u16::from_le_bytes([d[0], d[1]]), i(6), i(8), i(10))
+}
+
+pub fn run(r: Rider) -> i32 {
+    let sock = UdpSocket::bind("0.0.0.0:0").expect("socket");
+    sock.set_nonblocking(true).expect("nonblocking");
+    let start = Instant::now();
+    let ms = || start.elapsed().as_millis() as u64;
+    let say = |m: String| println!("ride: {:.1} s {m}", start.elapsed().as_secs_f32());
+    let mut cl = Client::new(&r.name);
+    cl.key = Some(r.name.bytes().map(|b| format!("{b:02x}")).chain(std::iter::repeat_n("0".into(), 64)).collect::<String>()[..64].into());
+    let mut buf = [0u8; 1500];
+    let (mut said, mut car, mut next_node) = (false, None::<u16>, 0u64);
+    let mut last = Pose::default();
+    let mut activity = Vec::new();
+    while ms() < r.seconds * 1000 {
+        let now = ms();
+        while let Ok((n, _)) = sock.recv_from(&mut buf) {
+            cl.on_datagram(&buf[..n], now);
+        }
+        for d in cl.tick(now) {
+            let _ = sock.send_to(&d, r.server);
+        }
+        if let Some(why) = &cl.refused {
+            say(format!("FAIL refused: {why}"));
+            return 1;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        let Some(me) = cl.id else { continue };
+        if !said {
+            said = true;
+            say(format!("welcome, id {me}"));
+            cl.set_node(me, NODE_APPEARANCE, appearance(r.ped_model, 0));
+            cl.hello_vehicles();
+        }
+        let at = |cl: &Client, n: u16| cl.remotes.get(&n).and_then(|q| q.timeline.last_t().and_then(|t| q.timeline.at(t.wrapping_sub(LATE)).or_else(|| q.timeline.at(t))));
+        let Some(pid) = cl.remotes.iter().find(|(_, q)| q.nodes.get(&NODE_IDENTITY).is_some_and(|(_, d)| d == r.target.as_bytes())).map(|(&n, _)| n) else { continue };
+        let Some(them) = at(&cl, pid) else { continue };
+        cl.set_node(me, NODE_ACTIVITY, vec![if now < r.phone * 1000 { 2 } else { 0 }, 0, 0, 0, 0, 0, 0, 0]);
+        if let Some((_, d)) = cl.remotes.get(&pid).and_then(|q| q.nodes.get(&NODE_ACTIVITY)) {
+            if *d != activity {
+                activity = d.clone();
+                say(format!("{} {}", r.target, match d.first() { Some(2) => "looks at the phone", Some(1) => "is in a scenario", _ => "does nothing special" }));
+            }
+        }
+        if car.is_none() {
+            // near them first: only then does the server tell us of what is there
+            last = them;
+            last.pos[0] -= 3.0;
+            cl.send_move(me, last, now);
+            let mut all: Vec<(f32, u16)> = cl.remotes.iter()
+                .filter(|(_, q)| q.kind == ENTITY_VEHICLE && q.nodes.get(&NODE_APPEARANCE).and_then(|(_, d)| read_appearance(d)).is_some_and(|a| a.0 == r.car_model))
+                .filter_map(|(&n, _)| at(&cl, n).map(|p| ((p.pos[0] - them.pos[0]).hypot(p.pos[1] - them.pos[1]), n))).collect();
+            all.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some(&(m, n)) = all.first() {
+                car = Some(n);
+                say(format!("stands on vehicle {n}, {m:.1} m from {}", r.target));
+            }
+            continue;
+        }
+        let net = car.unwrap();
+        let Some(v) = at(&cl, net) else {
+            say(format!("vehicle {net} is gone"));
+            car = None;
+            continue;
+        };
+        let mut off = r.off;
+        let mut face = 0.0f32;
+        if r.walk {
+            let k = (now as f32 / 1000.0) % 4.0; // 1 m either way at 1 m/s
+            let (y, back) = if k < 2.0 { (k - 1.0, false) } else { (3.0 - k, true) };
+            off[1] += y;
+            face = if back { std::f32::consts::PI } else { 0.0 };
+        }
+        let (s, c) = v.heading.sin_cos();
+        let pos = [v.pos[0] + off[0] * c - off[1] * s, v.pos[1] + off[0] * s + off[1] * c, v.pos[2] + off[2]];
+        last = Pose { pos, heading: v.heading + face, vel: v.vel, flags: if r.walk { 1 } else { 0 }, rot: [0.0; 2], spin: None };
+        cl.send_move(me, last, now);
+        if now >= next_node {
+            next_node = now + if r.walk { 100 } else { 100_000 };
+            if let Some(t) = cl.server_now(now) {
+                cl.set_node(me, NODE_STAND, stand_node(net, t, off, face));
+            }
+        }
+    }
+    let _ = last;
+    for d in [cl.bye()] {
+        let _ = sock.send_to(&d, r.server);
+    }
+    say("done".into());
+    0
+}

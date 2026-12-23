@@ -3,8 +3,7 @@
 // coordinate blips from the negotiated position stream. A coordinate blip is removed as soon as the nearby copy
 // exists, so the two paths never draw duplicate markers.
 //
-// Neither kind of blip carries a name: this game names a blip only after one of its own players, and a copy is a
-// ped, not a player of the game. The name tag over a nearby copy (ui.h) says who it is.
+// Both kinds carry the player's name on the map (blipnames.h).
 //
 // Taken from vimp (gecko-vimp), https://github.com/Geckomacabre/vimp, commit c4a47fe,
 // crates/vimp-asi/src/game.rs (`blip_entity`, `remove_blip`: BLIP_ADD_FOR_ENTITY with the style and arguments the
@@ -13,6 +12,8 @@
 //
 // Included by vimp.cpp inside its namespace, after combatsync.h. Log lines start "blips:".
 #pragma once
+
+namespace ui { extern std::map<uint16_t, std::string> g_roster; }  // ui.h, included later: every player in the server
 
 namespace pblips {
 
@@ -28,6 +29,7 @@ uint32_t g_added = 0, g_failed = 0;
 struct CoordBlip {
     int handle = 0;
     Vector3 pos{};
+    std::string name;  // on the marker now
 };
 std::map<uint16_t, CoordBlip> g_coordBlips;
 bool g_coordUnavailableLogged = false;
@@ -87,6 +89,12 @@ bool liveRemote(uint16_t id) {
         && !it->second.stale && ENTITY::DOES_ENTITY_EXIST(it->second.ped);
 }
 
+// A far player's name, from the server's list of everyone.
+std::string farName(uint16_t id) {
+    auto it = ui::g_roster.find(id);
+    return it == ui::g_roster.end() ? std::string() : it->second;
+}
+
 void globalStep(uint64_t now) {
     if (!g_srvGlobalBlips) {
         clearGlobal();
@@ -112,7 +120,9 @@ void globalStep(uint64_t now) {
         if (it == g_coordBlips.end()) {
             int handle = 0;
             if (guardedAddCoords(pos, handle) && handle) {
-                g_coordBlips.emplace(p.id, CoordBlip{handle, pos});
+                const std::string name = farName(p.id);
+                g_coordBlips.emplace(p.id, CoordBlip{handle, pos, name});
+                blipnames::put(handle, name);
                 if (++g_coordAdded <= 8 || (g_coordAdded & (g_coordAdded - 1)) == 0)
                     logf("blips: far player %u: coordinate blip %d (%u so far)", p.id, handle, g_coordAdded);
             } else {
@@ -127,6 +137,10 @@ void globalStep(uint64_t now) {
             guardedRemove(it->second.handle);
             g_coordBlips.erase(it);
             continue;
+        }
+        if (const std::string name = farName(p.id); !name.empty() && name != it->second.name) {  // the list came later
+            it->second.name = name;
+            blipnames::put(it->second.handle, name);
         }
         if (pos.x == it->second.pos.x && pos.y == it->second.pos.y && pos.z == it->second.pos.z) continue;
         bool moved = false;
@@ -193,6 +207,7 @@ void step(uint64_t now) {
         if (guardedAdd(rm.ped, b) && b) {
             rm.blip = b;
             rm.blipPed = rm.ped;
+            blipnames::put(b, rm.name);
             if (++g_added <= 8 || (g_added & (g_added - 1)) == 0)
                 logf("blips: player %u (%s): blip %d on its copy (%u so far)", id, rm.name.c_str(), b, g_added);
         } else if (++g_failed <= 8 || (g_failed & (g_failed - 1)) == 0) {

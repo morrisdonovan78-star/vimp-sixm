@@ -56,6 +56,22 @@ int main() {
         CHECK(!a.step(k, 0, touching(), 1000));  // a vehicle without an id
         CHECK(a.asks == 0 && a.lastAsk.empty());
     }
+    {  // SIX M: about to hit it: asked for before the touch.
+        CHECK(aboutToHit(0, 12, 0, 20));    // 7.5 m between them at 20 m/s
+        CHECK(!aboutToHit(0, 30, 0, 20));   // over a second away
+        CHECK(aboutToHit(0, 24, 0, 40));
+        CHECK(!aboutToHit(4, 12, 0, 20));   // we pass beside it
+        CHECK(!aboutToHit(0, -6, 0, 20));   // behind us
+        CHECK(!aboutToHit(0, 5, 0, 1));     // parking next to it
+        Asker a;
+        In in = touching(24.f);
+        in.touching = false;
+        CHECK(!a.step(k, 7, in, 1000));
+        in.soon = true;
+        CHECK(a.step(k, 7, in, 1000));
+        in.driven = true;
+        CHECK(!a.step(k, 8, in, 1000));     // never someone's car they drive
+    }
     {  // Old entries go.
         Asker a;
         a.step(k, 7, touching(), 1000);

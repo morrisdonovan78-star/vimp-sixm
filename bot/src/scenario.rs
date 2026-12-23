@@ -45,6 +45,22 @@ pub fn drive_pose_at(c: [f32; 3], path: &str, t: f32, speed: f32) -> Pose {
     if path == "park" {
         return Pose { pos: c, heading: 0.0, vel: [0.0; 3], flags: F_VEHICLE, rot: [0.0; 2], spin: None };
     }
+    if path == "north" {
+        // 25 m north, 2 s still, back in reverse, 2 s still: something to stand on that keeps its heading. Speeds up and
+        // slows down over 2 s, as a car does.
+        let (run, ramp) = (25.0f32, 2.0f32);
+        let dur = run / speed + ramp;
+        let half = |t: f32| -> (f32, f32) {
+            if t >= dur { return (run, 0.0); }
+            let a = speed / ramp;
+            if t < ramp { (a * t * t / 2.0, a * t) }
+            else if t < dur - ramp { (speed * ramp / 2.0 + speed * (t - ramp), speed) }
+            else { let l = dur - t; (run - a * l * l / 2.0, a * l) }
+        };
+        let k = t % (2.0 * (dur + 2.0));
+        let (y, v) = if k < dur + 2.0 { half(k) } else { let (y, v) = half(k - dur - 2.0); (run - y, -v) };
+        return Pose { pos: [c[0], c[1] + y, c[2]], heading: 0.0, vel: [0.0, v, 0.0], flags: F_VEHICLE, rot: [0.0; 2], spin: None };
+    }
     let (pos, vel) = if path == "circle" {
         let r = 10.0f32;
         let w = speed / r;
@@ -191,11 +207,20 @@ pub fn run(s: Scenario) -> i32 {
     // 4. Drive.
     let t0 = ms();
     let mut last_rot = usize::MAX;
+    let mut stood = Vec::new();
+    let mut stood_at = 0;
     say(format!("driving {} s along a {}", s.drive_s, s.path));
     while !until(s.drive_s, t0, ms()) {
         let now = ms();
         let t = (now - t0) as f32 / 1000.0;
         let p = drive_pose_at(c, &s.path, t, s.speed);
+        if let Some((_, d)) = cl.remotes.get(&pid).and_then(|r| r.nodes.get(&crate::rider::NODE_STAND)) {
+            if *d != stood && now >= stood_at {
+                stood = d.clone();
+                stood_at = now + 500;
+                say(format!("{} {}", s.target, crate::rider::stand_text(d)));
+            }
+        }
         let k = ((t / 4.0) as usize) % ROTS.len();
         if k != last_rot {
             last_rot = k;
@@ -209,6 +234,18 @@ pub fn run(s: Scenario) -> i32 {
     let owner = cl.owners.get(&car).map(|o| o.0).unwrap_or(me);  // told only when it changes: ours until then
     say(format!("drove; car {car}'s owner #{owner}, its wheel held by {:?} as the server says", cl.seats.get(&(car, -1))));
 
+    if s.path == "north" {
+        // Nothing left behind: the next run starts on an empty road.
+        cl.release(1);
+        let t0 = ms();
+        while !until(1, t0, ms()) {
+            net.pump(&mut cl, ms());
+            std::thread::sleep(step);
+        }
+        let _ = net.sock.send_to(&cl.bye(), s.server);
+        say(format!("car {car} taken away, bye"));
+        return 0;
+    }
     // 5. Out: the wheel let go; the car stays where it stopped.
     let stop = drive_pose_at(c, &s.path, s.drive_s as f32, s.speed);
     let now = ms();

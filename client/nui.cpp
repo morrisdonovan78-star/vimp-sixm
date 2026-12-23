@@ -300,6 +300,7 @@ void keepInput(const std::string& res, bool keep) {
 }
 
 bool focused() { return !g_focusRes.empty(); }
+std::string focusedBy() { return g_focusRes; }
 
 bool keepingInput() { return !g_focusRes.empty() && keepInputOf(g_focusRes); }
 

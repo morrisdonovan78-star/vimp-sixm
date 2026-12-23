@@ -12,6 +12,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include "../third_party/minhook/include/MinHook.h"
 
 #include <cctype>
 #include <cmath>
@@ -33,6 +34,7 @@
 #include "trace.h"
 #include "wire.h"
 #include "globalblips.h"
+#include "mapview.h"
 #include "follow.h"
 #include "interp.h"
 #include "blend.h"
@@ -64,6 +66,8 @@
 #include "personal.h"
 #include "voice.h"
 #include "pending.h"
+#include "footprint.h"
+#include "standmath.h"
 #include "oneworld.h"
 #include "headcheck.h"
 #include "ride.h"
@@ -171,7 +175,7 @@ struct Settings {
     int aheadMs = 500;                       // ahead_ms: the ped follows the pose this much later (0 off; 400-700 halve the error)
     int taskMs = 0;                          // task_ms: a new walk order this often (0: follow.h's 200 ms)
     float minRate = 0.8f;                    // min_rate: lead's slowest walk animation while ahead
-    float rateCap = 1.15f;                   // rate_cap: lead's walk animation rate at most this (the game drops a rate above 1.15; 0: as before)
+    float rateCap = 1.4f;                    // rate_cap: lead's walk animation rate at most this (above the game's own 1.15: moverate.h)
     float blendGain = 2.0f;                  // blend_gain: lead fits the copy's pace (walk..sprint) to its player's speed (0: the gait, as before)
     float leadGoalMinM = 5.0f;               // lead_goal_min_m: lead's walk order aims at least this far while its player moves (0: 1-2 m, as before)
     // rp-sync-v2: a copy is never slid, only placed when a gap lasts (follow.h), and walks with TASK_GO_STRAIGHT_TO_COORD
@@ -207,6 +211,9 @@ struct Settings {
     // straight_turn_deg: a go-straight order is given again once the way to its target turns this much (20 before: a
     // copy that set off 13-17 degrees wrong kept that way and ended 0.9 m off a 6 m walk). Server: vimp_straight_turn_deg.
     float straightTurnDeg = 8.0f;
+    float straightMinM = 40.0f;              // straight_min_m: a go-straight order aims at least this far (server: vimp_straight_min_m)
+    float paceLearn = 0.6f;                  // pace_learn: a copy learns the pace that makes its player's speed (gait.h Bias; server: vimp_pace_learn; 0: off)
+    int straightRenewMs = 30000;             // straight_renew_ms: ...and is given anew after this long (server: vimp_straight_renew_ms)
     float trimMaxM = 0.0f;                   // trim_max_m: a moving, animating copy set at most this toward its pose a frame (0: off; follow.h)
     float maxRate = 1.4f;                    // max_rate: lead's fastest walk animation while catching up (1.6 crashed the game while sprinting)
     int leadMs = 700;                        // lead_ms: lead aims at the timeline this far ahead
@@ -500,7 +507,7 @@ bool yieldsAt(float x, float y, float z);
 float makePart();
 bool sharedCopy(uint16_t net);
 bool ownCarAt(const float at[3], float m);
-bool makeRoom(uint16_t owner, const float at[3]);
+bool makeRoom(uint16_t owner, const float at[3], float heading, uint64_t model);
 void takenByUs(Vehicle v);
 bool drivenActive();
 bool parkedActive();
@@ -1010,7 +1017,9 @@ void loadSettings() {
     g_cfg.aheadMs = std::atoi(iniString("ahead_ms", "500").c_str());
     g_cfg.aimFace = iniString("aim_face", "1") != "0";
     g_cfg.maxRate = static_cast<float>(std::atof(iniString("max_rate", "1.4").c_str()));
-    g_cfg.rateCap = std::max(0.0f, static_cast<float>(std::atof(iniString("rate_cap", "1.15").c_str())));
+    g_cfg.rateCap = std::max(0.0f, static_cast<float>(std::atof(iniString("rate_cap", "1.4").c_str())));
+    // The vimp.ini of every install so far carries the old default, the game's own limit: that is no wish of the player's.
+    if (std::fabs(g_cfg.rateCap - 1.15f) < 0.001f) g_cfg.rateCap = 1.4f;
     g_cfg.blendGain = std::clamp(static_cast<float>(std::atof(iniString("blend_gain", "2").c_str())), 0.0f, 20.0f);
     g_cfg.leadGoalMinM = std::clamp(static_cast<float>(std::atof(iniString("lead_goal_min_m", "5").c_str())), 0.0f, 30.0f);
     g_cfg.aheadCap = iniString("ahead_cap", "1") != "0";
@@ -1023,6 +1032,7 @@ void loadSettings() {
     g_cfg.standTurnDps = std::max(30.0f, std::min(3600.0f, static_cast<float>(std::atof(iniString("stand_turn_dps", "540").c_str()))));
     g_cfg.pathAim = iniString("path_aim", "1") != "0";
     g_cfg.straightTurnDeg = std::max(2.0f, std::min(45.0f, static_cast<float>(std::atof(iniString("straight_turn_deg", "8").c_str()))));
+    g_cfg.paceLearn = std::clamp(static_cast<float>(std::atof(iniString("pace_learn", "0.6").c_str())), 0.0f, 2.0f);
     g_cfg.trimMaxM = std::max(0.0f, std::min(0.05f, static_cast<float>(std::atof(iniString("trim_max_m", "0").c_str()))));
     if (int vk = keyByName(iniString("debug_key", "F11"))) g_cfg.debugKey = vk;
     g_cfg.pedGuard = iniString("ped_guard", "1") != "0";
@@ -1379,6 +1389,9 @@ struct Remote {
     uint64_t psAt = 0;
     bool psStopping = false;  // stop_ahead: the go-to toward where its player stopped is on
     uint64_t psStopAt = 0;    // since when
+    int carWoken = 0;  // how often its car was woken as it did not follow
+    float psStopTo[2] = {}, psStopDir[2] = {}, psBrake = 6.0f;  // the spot, the way there, how hard its player brakes
+    uint64_t psStopGiven = 0;
     bool standPending = false;
     int turnLogs = 0;  // stop_ahead: its player stood while the copy still went to the spot
     int psGiven = 0, psKept = 0, psDead = 0;
@@ -1409,6 +1422,7 @@ struct Remote {
     Ped lipsPed{};             // lipsFrame: the copy its mouth was last set on, and whether it was set talking
     bool lipsTalking = false;
     uint64_t nextSpawnTry = 0;
+    uint64_t sizeAskedAt = 0;  // its model was asked for, to know its size (footprint.h)
     uint64_t heldSince = 0;    // since when its copy waits for not appearing right in front of us (holdInFront)
     int spawnFails = 0;
     uint64_t lastTask = 0;
@@ -1427,6 +1441,7 @@ struct Remote {
     uint64_t spawnedModel = 0;
     // Stage 2. For a vehicle, `ped` is the vehicle.
     uint16_t vehNet = 0;       // the vehicle this player is in (0: on foot), and the seat (-1 driver)
+    uint16_t standId = 0;      // its own number while it stands on a vehicle that moves, else 0 (standon.h)
     int8_t seat = 0;
     uint64_t lastSeatTry = 0, leaving = 0;
     bool hiddenNoCar = false;  // in a vehicle we have no copy of: hidden, not walking in the air (seatPed)
@@ -1446,6 +1461,7 @@ struct Remote {
     float aimWalkGoal[2] = {}, aimWalkDir[2] = {};  // aim_sync: the last walk-while-aiming order
     uint64_t aimWalkAt = 0;
     uint8_t aimWalkClass = 0;  // the movement class of the last walking aim order
+    float aimWalkMbr = 0.0f;    // the pace of the last walking aim order
     uint64_t weaponTried = 0;  // the weapon last put in the ped's hand
     arm::State arm;            // weaponsync.h: what its ped was given and holds (weaponsync.h), for ped armPed
     Ped armPed;
@@ -1478,6 +1494,8 @@ struct Remote {
     uint64_t jumpPrevAt = 0;
     bool jumpFollowing = false;  // jump way 16: no jump animation came, so it follows its player's height        // the most its copy rose over jumpZ (the jump test line)       // its player's speed on the ground when the jump came (the jump test line)
     follow::State follow;      // walk orders and standing (follow.h)
+    gait::Bias paceBias;       // pace_learn: what the guessed pace is off by, for each gait (gait.h)
+    uint64_t paceAt = 0;
     float prevZ = 0;
     uint64_t prevZT = 0;
     float lastErr = 0;         // for the debug panel
@@ -1888,12 +1906,16 @@ struct ServerSyncIni {
     int meleeGuarded = -1;
     int jumpStyle = -1;
     float walkCatchup = -1.0f;
+    float rateCap = -1.0f;
+    float paceLearn = -1.0f;
     float standTurnDps = -1.0f;
     int stopAhead = -1;
     float stopSlide = -1.0f;
     int standTurn = -1;
     int pathAim = -1;
     float straightTurnDeg = -1.0f;
+    float straightMinM = -1.0f;
+    int straightRenewMs = -1;
 } g_srvIni;
 
 // TASK_GO_STRAIGHT_TO_COORD as the game reads it (rp-beta6 probe 7, from the exe: handler 0x44C5BE0 copies argument
@@ -1983,6 +2005,10 @@ void applyServerSync(uint64_t now) {
     serverBool("vimp_stand_turn", g_cfg.standTurn, g_srvIni.standTurn);
     serverBool("vimp_path_aim", g_cfg.pathAim, g_srvIni.pathAim);
     serverFloat("vimp_straight_turn_deg", 2.0f, 45.0f, g_cfg.straightTurnDeg, g_srvIni.straightTurnDeg);
+    serverFloat("vimp_pace_learn", 0.0f, 2.0f, g_cfg.paceLearn, g_srvIni.paceLearn);
+    serverFloat("vimp_rate_cap", 1.0f, 1.4f, g_cfg.rateCap, g_srvIni.rateCap);
+    serverFloat("vimp_straight_min_m", 8.0f, 60.0f, g_cfg.straightMinM, g_srvIni.straightMinM);
+    serverInt("vimp_straight_renew_ms", 1000, 60000, g_cfg.straightRenewMs, g_srvIni.straightRenewMs);
     // World mode (vimp_world_mode -> players_only / empty_world).
     bool worldChanged = serverBool("players_only", g_cfg.playersOnly, g_srvIni.playersOnly);
     worldChanged |= serverBool("empty_world", g_cfg.emptyWorld, g_srvIni.emptyWorld);
@@ -2206,6 +2232,18 @@ uint16_t g_nextLocal = 1;
 // two: old entity -> our local number, and when we started waiting (after RECLAIM_MS a CLAIM, as before).
 uint32_t renderTime(const Remote& rm, uint64_t now);
 bool poseAt(const Remote& rm, uint32_t t, Pose& out);
+namespace standon {  // standon.h
+bool onNode(uint16_t from, const std::vector<uint8_t>& d);
+void hello();
+void step(Ped me, uint64_t now);
+bool ownSpeed(uint64_t now, float vel[3]);
+bool update(uint16_t id, const Remote& rm, uint64_t now);
+void place(uint16_t id, uint32_t at, Pose& p);
+float legSpeed(uint16_t id, Ped ped);
+void settle(uint16_t id, Remote& rm, const Pose& p, uint64_t now);
+}  // namespace standon
+// How fast a copy goes by its own legs: over the ground, or over the vehicle it stands on.
+float legSpeed(const Remote& rm) { return rm.standId ? standon::legSpeed(rm.standId, rm.ped) : ENTITY::GET_ENTITY_SPEED(rm.ped); }
 
 struct Reclaim {
     uint16_t local = 0;
@@ -2826,6 +2864,10 @@ void onItem(const Item& it, uint64_t now) {
             osync::onRefsNode(it.net, it.data);
             break;
         }
+        if (it.node == standmath::NODE_STAND) {
+            standon::onNode(it.net, it.data);
+            break;
+        }
         if (it.node == carry::kNode) {
             carry::onNode(it.net, it.data);
             break;
@@ -3380,6 +3422,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             crimesync::hello();                  // KIND_HELLO_CRIME (S17-S21)
             polishsync::reset();                 // S22-S31
             carry::hello();
+            standon::hello();
             gearsync::hello();
             lookat::hello();
             grimesync::hello();
@@ -3567,7 +3610,7 @@ bool keepStraight(Remote& rm, const float cur[3], float tx, float ty, float mbr,
     if (dl < 0.1f) return true;
     float nx = dx / dl, ny = dy / dl;
     // The blend ratio is held every frame (drive), so a new one needs no new order.
-    bool renew = !rm.psAt || now - rm.psAt > 3000;
+    bool renew = !rm.psAt || now - rm.psAt > static_cast<uint64_t>(g_cfg.straightRenewMs);
     int why = !rm.psAt ? 0 : 1;
     if (!renew) {
         float cosA = nx * rm.psDir[0] + ny * rm.psDir[1];
@@ -3575,8 +3618,8 @@ bool keepStraight(Remote& rm, const float cur[3], float tx, float ty, float mbr,
         float along = ox * rm.psDir[0] + oy * rm.psDir[1];
         float lateral = std::fabs(ox * rm.psDir[1] - oy * rm.psDir[0]);
         // 20 deg; less than renewWhenLeft of the horizon left (run_horizon: 40 % of it, else 4 m)
-        float sp = ENTITY::GET_ENTITY_SPEED(rm.ped);
-        bool turned = cosA < std::cos(g_cfg.straightTurnDeg * 0.01745329252f), nearEnd = along < gait::renewWhenLeft(gait::horizon(sp, g_cfg.runHorizon), g_cfg.runHorizon);
+        float sp = legSpeed(rm);
+        bool turned = cosA < std::cos(g_cfg.straightTurnDeg * 0.01745329252f), nearEnd = along < gait::renewWhenLeft(std::fmax(gait::horizon(sp, g_cfg.runHorizon), g_cfg.straightMinM), g_cfg.runHorizon);
         renew = turned || nearEnd || lateral > 1.5f;
         why = turned ? 2 : (nearEnd ? 3 : 4);
     }
@@ -3588,7 +3631,7 @@ bool keepStraight(Remote& rm, const float cur[3], float tx, float ty, float mbr,
         renew = true;
         why = 6;
     }
-    if (!renew && mbr > 0.2f && now - rm.psAt > 600 && ENTITY::GET_ENTITY_SPEED(rm.ped) < 0.3f) {
+    if (!renew && mbr > 0.2f && now - rm.psAt > 600 && legSpeed(rm) < 0.3f) {
         renew = true;
         ++rm.psDead;
         why = 5;
@@ -3632,9 +3675,16 @@ void motionStep(Remote& rm, uint64_t now) {
     if (rm.motionQ.size() != waiting) rm.haveMotionShown = true;
 }
 
+bool poseInWorld(const Remote& rm, uint32_t t, Pose& out);
+bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
+    if (!poseInWorld(rm, t, out)) return false;
+    if (rm.standId) standon::place(rm.standId, t, out);  // on a vehicle that moves: where that is here, now
+    return true;
+}
+
 // The pose at timeline time `t`: between the samples around it (on a Hermite curve, interp.h), or
 // the last one carried forward by its velocity (at most 250 ms). proto/src/timeline.rs does the same.
-bool poseAt(const Remote& rm, uint32_t t, Pose& out) {
+bool poseInWorld(const Remote& rm, uint32_t t, Pose& out) {
     if (rm.samples.empty()) return false;
     const auto& last = rm.samples.back();
     if (tdiff(t, last.first) >= 0) {
@@ -4180,6 +4230,8 @@ void pushStep(Ped me, uint64_t now) {
         else weSit = true;
     }
     const Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    Vector3 vel{};
+    if (pusher != me) vel = vh::invoke<Vector3>(0x27306B56B7FA2D4Eull, pusher, 0);  // GET_ENTITY_VELOCITY
     for (auto& [net, rm] : g_remotes) {
         if (rm.kind != ENTITY_VEHICLE || !rm.spawned || net >= 0xFF00 || !ENTITY::DOES_ENTITY_EXIST(rm.ped)) continue;
         pushask::In in;
@@ -4187,6 +4239,7 @@ void pushStep(Ped me, uint64_t now) {
         in.weSit = weSit;
         const Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
         in.dist = std::sqrt((c.x - at.x) * (c.x - at.x) + (c.y - at.y) * (c.y - at.y) + (c.z - at.z) * (c.z - at.z));
+        in.soon = pusher != me && std::fabs(c.z - at.z) < 4.f && pushask::aboutToHit(c.x - at.x, c.y - at.y, vel.x, vel.y);
         auto vi = g_vehInfo.find(net);
         if (vi != g_vehInfo.end()) {
             in.ours = vi->second.owner == static_cast<uint16_t>(g_myId);
@@ -4198,8 +4251,8 @@ void pushStep(Ped me, uint64_t now) {
         if (!asker.step(k, net, in, now)) continue;
         sendBlob(60, {static_cast<uint8_t>(net & 0xFF), static_cast<uint8_t>(net >> 8)});  // KIND_PUSH
         if (asker.asks <= 30)
-            logf("push: %s touches vehicle %u (%s), no one at its wheel: asked the server for it (%d so far)",
-                 pusher == me ? "our ped" : "our car", net, vehInfoText(net).c_str(), asker.asks);
+            logf("push: %s vehicle %u (%s), no one at its wheel: asked the server for it (%d so far)",
+                 pusher == me ? "our ped touches" : in.touching ? "our car touches" : "our car is about to hit", net, vehInfoText(net).c_str(), asker.asks);
     }
 }
 
@@ -4253,7 +4306,8 @@ void setState(uint16_t id, Remote& rm, const std::string& st, uint64_t now) {
 // Someone where a remote car's copy would appear: the game's create task then waits for the spot and never ends
 // (two tries of 12 s each, 15:07 on 2026-12-10, with us 0.9 m away; ViceHook gives up after 300 ticks and our
 // script stands still meanwhile). Its own driver does not count.
-const char* spotTaken(uint16_t id, const float at[3]) {
+footprint::Body bodyOf(const float at[3], float heading, uint64_t model);
+const char* spotTaken(uint16_t id, const float at[3], float heading) {
     auto near3 = [&](const Vector3& c) {
         float dx = c.x - at[0], dy = c.y - at[1], dz = c.z - at[2];
         return dx * dx + dy * dy + dz * dz < 3.0f * 3.0f;
@@ -4275,6 +4329,8 @@ const char* spotTaken(uint16_t id, const float at[3]) {
             const Vector3 c = ENTITY::GET_ENTITY_COORDS(o.ped, FALSE);
             const float oc[3] = {c.x, c.y, c.z};
             if (oneworld::samePlace(oc, at, oneworld::kSameCarM)) return o.kind == ENTITY_VEHICLE ? "another car is there" : "a player stands there";
+            if (o.kind == ENTITY_VEHICLE && footprint::sameSpot(bodyOf(oc, ENTITY::GET_ENTITY_HEADING(o.ped), modelOf(o.ped)), bodyOf(at, heading, g_remotes[id].model)))
+                return "another car is there";
             continue;
         }
         if (near3(ENTITY::GET_ENTITY_COORDS(o.ped, FALSE))) return o.kind == ENTITY_VEHICLE ? "another car is there" : "a player stands there";
@@ -4299,6 +4355,41 @@ bool guardedRequestModel(uint64_t model) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool g_modelNativesBroken = false;
+
+// The size of a vehicle model, kept once the game has it. GET_MODEL_DIMENSIONS writes 16 aligned bytes a corner: with
+// buffers that are not aligned it faults inside a lock and the game hangs.
+bool guardedDimensions(uint64_t model, float* lo, float* hi) {
+    __try {
+        vh::invoke<void>(0x2FAB58182347222Aull, model, lo, hi);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+const footprint::Size& modelSize(uint64_t model) {
+    static std::unordered_map<uint64_t, footprint::Size> all;
+    static bool broken = false;
+    footprint::Size& s = all[model];
+    if (s.known || broken || !model) return s;
+    bool in = false;
+    if (!guardedHasModel(model, in) || !in) return s;
+    alignas(16) float lo[4] = {}, hi[4] = {};
+    if (!guardedDimensions(model, lo, hi)) {
+        broken = true;
+        logf("size of model 0x%016llX: GET_MODEL_DIMENSIONS faulted: one car a spot by centres alone", (unsigned long long)model);
+        return s;
+    }
+    if (!(hi[1] - lo[1] > 0.3f) || !(hi[1] - lo[1] < 150.0f) || !(hi[0] > lo[0])) return s;
+    std::memcpy(s.lo, lo, sizeof s.lo);
+    std::memcpy(s.hi, hi, sizeof s.hi);
+    s.known = true;
+    return s;
+}
+footprint::Body bodyOf(const float at[3], float heading, uint64_t model) {
+    footprint::Body b;
+    std::memcpy(b.pos, at, sizeof b.pos);
+    b.heading = heading;
+    b.size = modelSize(model);
+    return b;
+}
 constexpr uint64_t kModelWaitMs = 60000;
 
 // True when the model is in (or the natives failed: then spawnVehicle's own wait is all there is).
@@ -4524,7 +4615,7 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
             rm.nextSpawnTry = now + 200;
             return false;
         }
-        if (const char* why = spotTaken(id, p.pos)) {
+        if (const char* why = spotTaken(id, p.pos, p.heading)) {
             // Beta 4b: a car whose owner stood beside it waited 84 s for a player joining late ("a player stands
             // there": its owner's copy) and only came when its owner got in. A remote player's copy at the spot: the
             // car is made 4 m above it (out of the spot) and put at its pose on its first frame, where its body
@@ -4536,7 +4627,7 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
             }
             at[2] += 4.0f;
             float above[3] = {at[0], at[1], at[2]};
-            if (spotTaken(id, above)) {
+            if (spotTaken(id, above, p.heading)) {
                 setState(id, rm, std::string("waiting: ") + why, now);
                 rm.nextSpawnTry = now + 1000;
                 return true;
@@ -4549,7 +4640,15 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
             return false;
         }
         if (shared) {
-            if (!trafficsync::makeRoom(rm.owner, p.pos)) {
+            // Its size tells which of ours stands on its spot, and the game knows it once it has the model.
+            if (!g_modelNativesBroken && !modelSize(model).known && (!rm.sizeAskedAt || now - rm.sizeAskedAt < 5000)) {
+                if (!rm.sizeAskedAt) rm.sizeAskedAt = now;
+                guardedRequestModel(model);
+                setState(id, rm, "waiting: its model", now);
+                rm.nextSpawnTry = now + 50;
+                return false;
+            }
+            if (!trafficsync::makeRoom(rm.owner, p.pos, p.heading, model)) {
                 setState(id, rm, "waiting: our own car is on its spot", now);
                 rm.nextSpawnTry = now + 100;
                 return false;
@@ -4875,6 +4974,23 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
             } else {
                 vz = haveVel ? curVel.z : ownZ - 9.8f * dtReal;
             }
+        }
+    }
+    // SIX M: a copy that stands takes no velocity (its standing wheels hold it): it stayed where it was while its driver
+    // backed up, and was put at its place every 4.5 m, three times in a row (synctest 23-12, car lane: 1.7 m off on
+    // average, 7.9 at most). Woken and pushed off with its wheels turning until it goes: 0.2 m, 0.44 at most, never put.
+    if (!still && poseSpeed > 0.3f) {
+        Vector3 ownV{};
+        const float own = guardedSpeedVec(rm.ped, ownV) ? std::hypot(ownV.x, ownV.y) : 0.0f;
+        if (own < 0.3f * poseSpeed) {
+            const BOOL asleep = vh::invoke<BOOL>(0x5F09479E79B97520ull, rm.ped);  // IS_ENTITY_STATIC
+            vh::invoke<void>(0x0F1DF8CF8EFCEE52ull, rm.ped);                      // ACTIVATE_PHYSICS
+            // Along its heading, with its wheels: a velocity alone is held by wheels that stand.
+            const float h = ENTITY::GET_ENTITY_HEADING(rm.ped), fwd = -std::sin(h) * vx + std::cos(h) * vy;
+            vh::invoke<void>(0x60ED09180606D50Bull, rm.ped, fwd, FALSE);  // SET_VEHICLE_FORWARD_SPEED
+            if (++rm.carWoken <= 40 || (rm.carWoken & 63) == 0)
+                logf("car %u: held back: goes %.2f of %.2f m/s, %.2f m off, asleep %d, wheels %d, brake %.2f handbrake %.2f (%d)", id, own, poseSpeed, errH,
+                     asleep ? 1 : 0, wheels ? 1 : 0, rm.controls.brake, rm.controls.handbrake, rm.carWoken);
         }
     }
     if (!still && (!stuck || snap)) vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(vx, vy, vz));  // SET_ENTITY_VELOCITY
@@ -5502,6 +5618,8 @@ namespace {
 #include "outfitsync.h"
 #include "aimsync.h"
 #include "combatsync.h"
+#include "blipnames.h"
+#include "moverate.h"
 #include "blips.h"
 #include "syncreport.h"
 
@@ -5607,6 +5725,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     // placing it, and was "placed" every frame meanwhile (41 lines at 300 m off, 12-12 11:34).
     if (g_cfg.deathSync && id != kMirrorId && rm.kind == ENTITY_PLAYER && ENTITY::IS_ENTITY_DEAD(rm.ped)) return;
     Pose p;
+    rm.standId = rm.kind == ENTITY_PLAYER && standon::update(id, rm, now) ? id : 0;
     if (!poseAt(rm, renderTime(rm, now), p)) return;
     // teleport_mark: its player was put somewhere else at a moment the timeline has now reached. Once a pose from
     // after it has come, the poses before go, and the copy is placed at the new one (no walk, no slide, no ease).
@@ -5630,7 +5749,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         blend::reset(rm.blend);
     }
     // error_blend_ms: a late pose's step is eased out instead of followed at once (blend.h).
-    if (g_cfg.errorBlendMs > 0 && id != kMirrorId) {
+    if (rm.standId) blend::reset(rm.blend);
+    else if (g_cfg.errorBlendMs > 0 && id != kMirrorId) {
         float eased[3];
         blend::step(rm.blend, p.pos, p.vel, now, static_cast<uint32_t>(g_cfg.errorBlendMs), g_cfg.teleportM, eased);
         std::memcpy(p.pos, eased, sizeof eased);
@@ -5651,6 +5771,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         playSeatedEvents(id, rm, now);
         return;
     }
+    if (rm.standId) standon::settle(id, rm, p, now);
     Vector3 cur = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     if (now - rm.lastReport >= 5000) {
         rm.lastReport = now;
@@ -5982,6 +6103,17 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (stanceRemote(id, rm, p, now)) return;
     if (meleeRemote(id, rm, target, now)) return;
 
+    // set_off (SIX M): its player already goes in the newest pose (~0.14 s ahead of what is drawn): the copy sets off
+    // now, at that way and pace. The game takes half a second to get a standing ped going as it is.
+    if (rm.follow.standing && !rm.samples.empty() && std::hypot(p.vel[0], p.vel[1]) <= 0.5f) {
+        const Pose& n = rm.samples.back().second;
+        const float s = std::hypot(n.vel[0], n.vel[1]);
+        if (s > 0.5f && s < 9.0f) {
+            for (int i = 0; i < 3; ++i) p.vel[i] = n.vel[i];
+            p.flags = static_cast<uint8_t>((p.flags & ~GAIT_MASK) | (n.flags & GAIT_MASK));
+        }
+    }
+
     // Where it is and how fast it falls (for blend: the vertical speed stays the game's).
     float zVel = 0;
     if (rm.prevZT && now > rm.prevZT) zVel = (cur.z - rm.prevZ) / (static_cast<float>(now - rm.prevZT) / 1000.0f);
@@ -6017,7 +6149,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     }
     // The copy's own horizontal speed, from the game (not from its moves: a trim would count as walking), along its
     // heading: trim_max_m trims only a copy that really moves (follow.h). Before, this was 0, so the trim never ran.
-    float ownSpeed = g_cfg.trimMaxM > 0 ? ENTITY::GET_ENTITY_SPEED(rm.ped) : 0.0f;
+    float ownSpeed = g_cfg.trimMaxM > 0 ? legSpeed(rm) : 0.0f;
     float ownHead = ownSpeed > 0 ? ENTITY::GET_ENTITY_HEADING(rm.ped) * 0.01745329252f : 0.0f;
     float curA[3] = {cur.x, cur.y, cur.z}, curV[3] = {-std::sin(ownHead) * ownSpeed, std::cos(ownHead) * ownSpeed, zVel};
     const follow::State followBefore = rm.follow;
@@ -6103,14 +6235,36 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     // The blend ratio for the speed the copy must make, a little more while behind (v + 0.6 x the
     // gap along the way, at most 1.4 v + 1), worked out every frame: given with each order and held between them.
     float spNow = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]);
-    float catchCap = 1.4f * spNow + 1.0f;
-    if (spNow < 2.4f) catchCap = std::fmin(catchCap, g_cfg.walkCatchup * spNow);  // walk_catchup: a walk stays a walk
+    // set_off (SIX M): its player's newest known speed (~0.14 s ahead of what is drawn) while that is the faster: a copy
+    // needs longer to get going than its player's pose does, and was 3-5 m behind after the first second of a run.
+    float spLead = spNow;
+    if (!rm.samples.empty()) {
+        const Pose& n = rm.samples.back().second;
+        const float s = std::hypot(n.vel[0], n.vel[1]);
+        if (s > spNow && s < 9.0f) spLead = s;
+    }
+    float catchCap = 1.4f * spLead + 1.0f;
+    if (spLead < 2.4f) catchCap = std::fmin(catchCap, g_cfg.walkCatchup * spLead);  // walk_catchup: a walk stays a walk
     // ...and less while it is ahead (down to 0.6 v): a copy past its pose kept its player's pace, and a runner that had
     // caught up ran on 2-4 m ahead at 5.5-6 m/s against 4, so it was 4-8 m past the end of the lane when its player
     // stopped, and was placed back 8 m (synctest 19-12, run, sprint and runjump lanes).
-    float paceFor = o.behind >= 0.0f ? spNow + 0.6f * o.behind : std::fmax(spNow + 0.6f * o.behind, 0.6f * spNow);
+    float paceFor = o.behind >= 0.0f ? spLead + 0.6f * o.behind : std::fmax(spNow + 0.6f * o.behind, 0.6f * spNow);
     float straightMbr = gait::pace(mbrForSpeed(std::fmin(paceFor, catchCap)),
-                                   g_cfg.inputGait ? static_cast<uint8_t>(p.flags & GAIT_MASK) : 0);
+                                   g_cfg.inputGait ? static_cast<uint8_t>(p.flags & GAIT_MASK) : 0, spLead);
+    if (g_cfg.paceLearn > 0.0f) {
+        // Only under a go-straight order that is under way (0.7 s in: a copy setting off is slow whatever its pace).
+        const bool aimWalks = rm.aiming && rm.aimWalkAt;
+        const bool under = (aimWalks || (rm.psAt && now - rm.psAt > 1200 && !rm.psStopping && !rm.aiming)) && spNow > 1.0f;
+        // Not while it catches up (over 1.2 m behind, a moment after setting off): what it learned from that made it run
+        // 1-1.5 m past its player afterwards.
+        const float dt = under && rm.paceAt && o.behind < 1.2f ? static_cast<float>(now - rm.paceAt) / 1000.0f : 0.0f;
+        const uint8_t g = rm.aiming ? gait::STILL : static_cast<uint8_t>(p.flags & GAIT_MASK);  // aiming: a pace of its own
+        const float want = std::fmin(paceFor, catchCap) * std::fmax(o.moveRate, 1.0f);
+        const float bias = rm.paceBias.step(g, want, dt > 0.0f ? legSpeed(rm) : 0.0f, dt, g_cfg.paceLearn);
+        // What it learned while ahead must not hold it back once it is behind.
+        if (spNow > 0.5f) straightMbr = std::fmax(0.3f, std::fmin(3.0f, straightMbr + (o.behind > 0.4f ? std::fmax(bias, 0.0f) : bias)));
+        rm.paceAt = under ? now : 0;
+    }
     // aim_sync: an aiming copy keeps its weapon up; its walk and stand orders become aim orders.
     // The blend ratio held while it walks aiming is the one with the gap in it (straightMbr: more while behind, less while
     // ahead). With its player's speed alone the copy walked aiming at 1.0-1.1 m/s against 1.4, fell 5 m behind in a
@@ -6125,21 +6279,47 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         float d = std::hypot(last.pos[0] - curA[0], last.pos[1] - curA[1]);
         // Also when the drawn pose stops in the same frame as the newest (a short delay): the copy under a go-straight
         // order still moving (else the go-to took it to the spot and it ran 1.5 m past and walked back, jumptest 16-12).
-        bool stillGoing = rm.psAt && ENTITY::GET_ENTITY_SPEED(rm.ped) > 1.0f;
+        bool stillGoing = rm.psAt && legSpeed(rm) > 1.0f;
+        // brake_ahead (SIX M): while its player brakes, already to where it will stand, not once it stands there.
+        float spot[2] = {last.pos[0], last.pos[1]}, stopM = 0.0f, brake = 6.0f;
+        bool braking = false;
+        if (lastSp >= 0.3f && lastSp < 5.8f && rm.samples.size() > 1) {
+            size_t i = rm.samples.size() - 1;
+            while (i > 0 && tdiff(rm.samples.back().first, rm.samples[i].first) < 120) --i;
+            const Pose& was = rm.samples[i].second;
+            braking = gait::stopsIn(std::hypot(was.vel[0], was.vel[1]), lastSp, static_cast<float>(tdiff(rm.samples.back().first, rm.samples[i].first)) / 1000.0f, stopM, brake);
+            if (braking) {
+                spot[0] += last.vel[0] / lastSp * stopM;
+                spot[1] += last.vel[1] / lastSp * stopM;
+                d = std::hypot(spot[0] - curA[0], spot[1] - curA[1]);
+            }
+        }
         // Up to the placing distance (was 4 m): a copy that ran past the spot is told to go back to it at once, where
         // before it ran on under its go-straight order to the far end of it, 8 m past, and was placed (synctest 19-12).
-        if (lastSp < 0.3f && (spNow > 0.5f || rm.psStopping || stillGoing) && d < g_cfg.teleportM) {
-            if (!rm.psStopping) {
+        if ((lastSp < 0.3f || braking) && (spNow > 0.5f || rm.psStopping || stillGoing) && d < g_cfg.teleportM) {
+            const bool first = !rm.psStopping;
+            const bool moved = !first && now - rm.psStopGiven > 200 && std::hypot(spot[0] - rm.psStopTo[0], spot[1] - rm.psStopTo[1]) > 0.35f;
+            if (braking) rm.psBrake = std::fmin(brake, 9.0f);
+            if (first || moved) {
                 rm.psStopping = true;
-                rm.psStopAt = now;
+                if (first) rm.psStopAt = now;
+                rm.psStopGiven = now;
+                rm.psStopTo[0] = spot[0], rm.psStopTo[1] = spot[1];
+                const float dl = std::fmax(d, 0.01f);
+                rm.psStopDir[0] = (spot[0] - curA[0]) / dl, rm.psStopDir[1] = (spot[1] - curA[1]) / dl;
                 bb(id, "stop-ahead", last.pos, d);
                 // At the pace it goes now (its player's pose is already slowing down: from that it crawled to the spot).
-                float own = ENTITY::GET_ENTITY_SPEED(rm.ped);
-                goStraightCells(rm.ped, last.pos[0], last.pos[1], last.pos[2], std::fmax(mbrForSpeed(own), 0.5f), -1, g_cfg.stopSlide, 40000.0f);
+                float own = legSpeed(rm);
+                goStraightCells(rm.ped, spot[0], spot[1], last.pos[2], std::fmax(mbrForSpeed(own), 0.5f), -1, g_cfg.stopSlide, 40000.0f);
                 rm.psAt = now;
             }
             stopping = d > 0.25f && now - rm.psStopAt < 2500;
+            // Slower as it nears the spot, as its player does.
+            const float left = (rm.psStopTo[0] - curA[0]) * rm.psStopDir[0] + (rm.psStopTo[1] - curA[1]) * rm.psStopDir[1];
+            const float own = legSpeed(rm), most = gait::speedToStopIn(left, rm.psBrake);
+            if (own > 1.0f && most < own) TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO(rm.ped, mbrForSpeed(most));
         } else if (lastSp >= 0.3f) {
+            if (rm.psStopping) rm.psAt = 0;  // it goes on after all: the short order to the spot is no way to go
             rm.psStopping = false;
         }
     }
@@ -6157,10 +6337,23 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             if (g_cfg.pathAim && sp > 0.5f) {
                 // path_aim: the point its player's path reaches a horizon on (not the way from the copy to a goal 1-5 m
                 // ahead, which put a copy a little off the path on a slant: 0.5 m off by the end of a 6 m walk).
-                tx = o.goal[0] + p.vel[0] / sp * horizon;
-                ty = o.goal[1] + p.vel[1] / sp * horizon;
+                // From its player's pose, not from follow.h's goal: for a copy a little ahead that goal lies 5 m to the side
+                // or behind it, and the way "turned" several times a second on a straight walk (synctest 23-12).
+                // Near (1.5 s of the way, 3 m at least), or it cuts a curve 1.5 m wide.
+                const float near_ = std::fmax(3.0f, 1.5f * sp) + std::fabs(o.behind);
+                tx = p.pos[0] + p.vel[0] / sp * near_;
+                ty = p.pos[1] + p.vel[1] / sp * near_;
             } else if (gl > 0.1f) { tx = curA[0] + gx / gl * horizon; ty = curA[1] + gy / gl * horizon; }
-            float mbr = straightMbr;
+            // Straight on through the near point (or it kept 1.5 m outside a player going round in a circle), however far
+            // the order goes.
+            const float tl = std::hypot(tx - curA[0], ty - curA[1]);
+            if (tl > 0.5f && tl < g_cfg.straightMinM) {
+                tx = curA[0] + (tx - curA[0]) / tl * g_cfg.straightMinM;
+                ty = curA[1] + (ty - curA[1]) / tl * g_cfg.straightMinM;
+            }
+            // At the full pace of its gait: the pace held every frame slows it down, but never speeds up an order given
+            // slower (keepStraight), and each new order while it set off began its stride anew.
+            float mbr = std::fmax(straightMbr, (p.flags & GAIT_MASK) >= gait::RUN || spLead > gait::kRunMps ? 3.0f : 1.0f);
             if (!keepStraight(rm, curA, tx, ty, mbr, now)) {
                 float to[3] = {tx, ty, o.goal[2]};
                 bb(id, "straight", to, mbr);
@@ -6210,7 +6403,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             ENTITY::SET_ENTITY_HEADING(rm.ped, p.heading);  // stand_turn: turned below, frame by frame
         if (noHold) {
             if (orderRuns) {
-                float own = ENTITY::GET_ENTITY_SPEED(rm.ped);
+                float own = legSpeed(rm);
                 goStraightCells(rm.ped, p.pos[0], p.pos[1], p.pos[2], std::fmax(mbrForSpeed(own), 0.5f), -1, g_cfg.stopSlide, 40000.0f);
             }
             rm.standRenewAt = 0;
@@ -6239,7 +6432,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     // With no stand-still task the copy drifts a little: closed gently while it stands and does not
     // jump (a ped placed every frame plays no animation, so never within 1.5 s of a jump or while its order ends).
     if (noHold && rm.follow.standing && !aimHolds && !stopping && !rm.psAt && now - rm.lastJump > 1500 && !rm.jumpAnim &&
-        ENTITY::GET_ENTITY_SPEED(rm.ped) < 0.3f) {
+        legSpeed(rm) < 0.3f) {
         float dt = std::min(0.1f, static_cast<float>(now - rm.standConvAt) / 1000.0f);
         float to[3];
         if (rm.standConvAt && follow::standConverge(curA, p.pos, dt, to))
@@ -6284,10 +6477,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         ++rm.diagMove.blendN;
         rm.diagMove.blendSum += o.moveBlend;
     }
-    if (o.moveRate > 0 && !aimHolds) {  // aimsync.h owns the rate (and the gait) of an aiming copy
+    if (o.moveRate > 0) {
         ++rm.diagMove.rateN;
         rm.diagMove.rateSum += o.moveRate;
-        PED::SET_PED_MOVE_RATE_OVERRIDE(rm.ped, o.moveRate);
+        moverate::set(rm.ped, o.moveRate);
     }
     if (o.setVel) ENTITY::SET_ENTITY_VELOCITY(rm.ped, vec(o.vel[0], o.vel[1], o.vel[2]));
 }
@@ -6563,6 +6756,7 @@ void drawDebug(Ped me, uint64_t now) {
 }
 
 #include "ui.h"
+#include "mapnames.h"
 #include "drops.h"
 
 // Our log to a server that keeps its players' logs (logup.h).
@@ -6647,6 +6841,7 @@ void step(uint64_t now) {
 }
 }  // namespace logsend
 #include "crashwatch.h"
+#include "passtime.h"
 #include "lobby.h"
 #include "settings.h"
 
@@ -9093,6 +9288,8 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared) {
 #include "gearsync.h"
 #include "lookat.h"
 #include "grimesync.h"
+#include "standon.h"
+#include "phonehand.h"
 #include "slowmo.h"
 #include "actionprobe.h"
 #include "phone.h"
@@ -9491,12 +9688,16 @@ void tick() {
 
 
 void tickBody() {
+    passtime::begins();
     uint64_t now = nowMs();
     ui::prepareFrame(now);
+    passtime::lap("ui::prepareFrame");
     scripts::beginDrawFrame();
+    passtime::lap("scripts::beginDrawFrame");
     Ped me = PLAYER::PLAYER_PED_ID();
     // Offline (lobby.h): the menu, the console and the badge, and nothing that touches the world.
     lobby::step(ui::worldReady(me, me.valid()), now);
+    passtime::lap("lobby::step");
     if (lobby::g_on) {
         g_step = "lobby";
         console::step(now);
@@ -9505,48 +9706,89 @@ void tickBody() {
         console::frame(now);
         return;
     }
+    passtime::lap("before pause");
     g_step = "pause";
     pausekeep::step(me, now);
+    passtime::lap("pausekeep::step");
+    passtime::lap("before receive");
     g_step = "receive";
     receiveAll(now);
+    passtime::lap("receiveAll");
     if (g_clock.have) g_shownClock.step(g_clock.offset, now);
+    passtime::lap("g_shownClock.step");
+    passtime::lap("before chat");
     g_step = "chat";
     chatQueueStep();  // lines typed since the last tick (natives only work here)
+    passtime::lap("chatQueueStep");
+    passtime::lap("before console");
     g_step = "console";
     console::step(now);  // and in the F8 console
+    passtime::lap("console::step");
+    passtime::lap("before freeroam");
     g_step = "freeroam";
     freeroam::step(me, now);
+    passtime::lap("freeroam::step");
     gameHudStep();
+    passtime::lap("gameHudStep");
     phone::step(me, now);
+    passtime::lap("phone::step");
+    passtime::lap("before mouse");
     g_step = "mouse";
     mouseblock::step(nui::cursorTaken(), scripts::gameMouseBlockedBy(), now);  // the mouse under a page
+    passtime::lap("mouseblock::step");
     syscursor::step(now);                                                      // and Windows' cursor for it
+    passtime::lap("syscursor::step");
     playerModelKeep(me, now);
+    passtime::lap("playerModelKeep");
     population::step(me, now);
+    passtime::lap("population::step");
     clearworld::step(me, now);
+    passtime::lap("clearworld::step");
     mapreveal::step(me, now);
+    passtime::lap("mapreveal::step");
     frontend::step();
+    passtime::lap("frontend::step");
     npcsync::step(me, now);
+    passtime::lap("npcsync::step");
     carry::step(me, now);
+    passtime::lap("carry::step");
+    standon::step(me, now);
+    passtime::lap("standon::step");
     gearsync::step(me, g_heldItem, now);
+    passtime::lap("gearsync::step");
     lookat::step(me, now);
+    passtime::lap("lookat::step");
     grimesync::step(me, now);
+    passtime::lap("grimesync::step");
     slowmo::step(me, now);
+    passtime::lap("slowmo::step");
     inputFrame(me, now);
+    passtime::lap("inputFrame");
     actionprobe::step(me, now);
+    passtime::lap("actionprobe::step");
     gamescripts::step(me, now);
+    passtime::lap("gamescripts::step");
     g_carMe = me;  // spawnWorker makes the car
+    passtime::lap("before scripts");
     g_step = "scripts";
     scripts::tick();
+    passtime::lap("scripts::tick");
     pedbody::g_peds.step(now);
+    passtime::lap("pedbody::g_peds.step");
     native_prompts::tick();
+    passtime::lap("native_prompts::tick");
+    passtime::lap("before voice");
     g_step = "voice";
     voiceFrame(me, now, nui::ingame() ? gameInFront() && !nui::keyboardTaken()
                                       : gameInFront() || (nui::focused() && nui::keepingInput() && nui::helperFocused()));
+    passtime::lap("before lips");
     g_step = "lips";
     lipsFrame(now);
+    passtime::lap("lipsFrame");
+    passtime::lap("before personal");
     g_step = "personal";
     personalStep(me, now);
+    passtime::lap("personalStep");
 
     // The server dropped us (a long stall: a ped being made waits up to 300 frames) or restarted: join again.
     if (g_myId >= 0 && g_lastFromServer && now - g_lastFromServer > 8000) {
@@ -9633,8 +9875,10 @@ void tickBody() {
         sendMsg(w);
         g_lastHello = now;
     }
+    passtime::lap("before our pose");
     g_step = "our pose";
     applyServerSync(now);
+    passtime::lap("applyServerSync");
     double poseEvery = g_poseEvery;
     if (me.valid() && now >= g_nextPose) {
         // 20 Hz on average (g_poseEvery 50): at 60 fps every third frame; at 45 fps 44 then 66 ms, not 66 every time (15
@@ -9668,10 +9912,13 @@ void tickBody() {
         std::memcpy(g_sentPos[g_sentPosN].pos, p.pos, sizeof p.pos);
         g_sentPosN++;
         p.flags = duckWatch(me, stateFlags(me), now);
-        p.flags = inputGait(p.flags, std::hypot(p.vel[0], p.vel[1]), now);
+        // On a vehicle that moves, our legs' speed is the one over it: not a runner for standing in a truck's bed.
+        float legs[3] = {p.vel[0], p.vel[1], p.vel[2]};
+        standon::ownSpeed(now, legs);
+        p.flags = inputGait(p.flags, std::hypot(legs[0], legs[1]), now);
         // The jump: IS_PED_JUMPING or rising fast on foot (jump_vz); the motion node goes from here too.
         bool jumped = false;
-        p.flags = ourMotion(me, p.flags, p.vel[2], now, jumped);
+        p.flags = ourMotion(me, p.flags, legs[2], now, jumped);
         g_lastLocalFlags = p.flags;
         // teleport_mark: put somewhere else (a script, a respawn, a loading screen) on foot: said at this pose's moment,
         // so the others place our copy there instead of drawing the way (blend.h). In a vehicle, the vehicle's poses.
@@ -9801,8 +10048,10 @@ void tickBody() {
         }
     }
 
+    passtime::lap("before remotes");
     g_step = "remotes";
     spawnOrphans();
+    passtime::lap("spawnOrphans");
     if (me.valid()) {
         // Copies are made one a frame, the nearest to us first (not in net-id order: a crowd of far cars made before
         // the one beside us). car_copies_max leaves the farthest car copies uncreated once that many are
@@ -9836,19 +10085,33 @@ void tickBody() {
         }
     }
 
+    passtime::lap("before blips");
     g_step = "blips";
     pblips::step(now);
+    passtime::lap("pblips::step");
     newcars::step(now);
+    passtime::lap("newcars::step");
     vsync::step(me, now);
+    passtime::lap("vsync::step");
     boom::step(me, now);
+    passtime::lap("boom::step");
     wsync::step(now);
+    passtime::lap("wsync::step");
     objsync::step(me, now);
+    passtime::lap("objsync::step");
     pedactivity::step(me, now);
+    phonehand::step(now);
+    passtime::lap("pedactivity::step");
     speechlog::step(me, now);
+    passtime::lap("speechlog::step");
     trafficsync::step(me, now);
+    passtime::lap("trafficsync::step");
     carstate::step(me, now);
+    passtime::lap("carstate::step");
     crimesync::step(me, now);
+    passtime::lap("crimesync::step");
     polishsync::step(me, now);
+    passtime::lap("polishsync::step");
     // S34: F4 test scoreboard summary (logs a compact live snapshot of all sync subsystems when pressed).
     if (g_cfg.syncScoreboard && g_cfg.scoreboardKey) {
         static bool f4Down = false;
@@ -9869,9 +10132,13 @@ void tickBody() {
         f4Down = down;
     }
     osync::step(me, now);
+    passtime::lap("osync::step");
     csync::step(me, now);
+    passtime::lap("csync::step");
     drops::step(me, now);
+    passtime::lap("drops::step");
     logsend::step(now);
+    passtime::lap("logsend::step");
     {
         std::vector<uint8_t> report;
         size_t files = 0;
@@ -9918,28 +10185,44 @@ void tickBody() {
     }
 
     mirrorReport(now);
+    passtime::lap("mirrorReport");
     if (g_cfg.autotest && me.valid()) autotestStep(me, now);
+    passtime::lap("autotestStep");
     if (g_cfg.topCam > 0 && me.valid()) topCamStep(me, now);
+    passtime::lap("topCamStep");
     if (g_cfg.observe && me.valid()) observeStep(me, now);
+    passtime::lap("observeStep");
     if (me.valid()) {
         if (!PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) calibrate(me, now);
         traceSyncSnapshot(me, now);
         drawDebug(me, now);
     }
+    passtime::lap("before entities");
     g_step = "entities";
     entsStep(me, now);
+    passtime::lap("entsStep");
     passenger::step(me, now);  // before the seat is asked for: it starts the getting in
+    passtime::lap("passenger::step");
     paxtest::step(me, now);    // dev=1: the passenger bench (tools\test-passenger.ps1)
+    passtime::lap("paxtest::step");
     if (!jackGuard(me, now)) seatStep(me, now);
+    passtime::lap("seatStep");
     pushStep(me, now);
+    passtime::lap("pushStep");
     markStep(me);
+    passtime::lap("markStep");
     chatcmds::step(me, now);  // /time's check
+    passtime::lap("chatcmds::step");
     diagFrame(me, now);
+    passtime::lap("diagFrame");
 
     // Name tags, the player list and the connection badge (ui.h).
+    passtime::lap("before ui");
     g_step = "ui";
     ui::g_pauseHud = g_cfg.pauseHideHud && pausekeep::menuUp();
     ui::draw(me, me.valid(), now);
+    if (pausekeep::menuUp()) mapnames::draw();
+    passtime::lap("ui::draw");
     if (!ui::g_pauseHud) {
         for (const auto& c : scripts::drawCommands()) {
             const float x = kit::u(c.x), y = kit::u(c.y);
@@ -9954,11 +10237,16 @@ void tickBody() {
         }
     }
     // The settings menu (menu_key, F2) on top, and vimp.ini changes while playing (settings.h).
+    passtime::lap("before settings");
     g_step = "settings";
     settings::frame(now);
+    passtime::lap("settings::frame");
     // The F8 console and resmon on top of everything (console.h).
+    passtime::lap("before console");
     g_step = "console";
     console::frame(now);
+    passtime::lap("console::frame");
+    passtime::ends(g_cfg.syncLog);
 }
 
 void scriptMain() {
@@ -10185,6 +10473,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
                 sendto(g_sock, bye, sizeof bye, 0, reinterpret_cast<const sockaddr*>(&g_server), g_serverLen);
             }
         }
+        if (!reserved) blipnames::stop();  // unloaded while the game goes on
         scriptUnregister(module);
         if (g_sock != INVALID_SOCKET) closesocket(g_sock);
         if (!reserved) gameHudRestore();

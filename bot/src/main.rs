@@ -13,6 +13,7 @@
 mod activities;
 mod jumptest;
 
+mod rider;
 mod scenario;
 mod twin;
 mod synctest;
@@ -58,6 +59,9 @@ struct Cfg {
     /// --scripts: say HELLO_SCRIPTS and print what scripts send; --event name:hex sends a script
     /// event (msgpack arguments in hex, e.g. 9105 for (5)) once in.
     scripts: bool,
+    /// --story yes|no|quiet|invite:ID : a player of vimp-story (SIX M). It says hello only when asked for it, as a
+    /// game whose first hello was lost; then answers an invite, or invites player ID.
+    story: Option<String>,
     events: Vec<(String, Vec<u8>)>,
     /// --activities: walk and jump, sprint, shoot, drive a car (activities.rs); --car-model and --gun pick the
     /// car's model and the pistol.
@@ -97,7 +101,7 @@ fn usage() -> ! {
          \x20                       lane; the synctest resource says /synctest; --list-lanes lists names)\n\
          \x20        [--ghost <player name> [--delay 3] [--offset 1.5,0]]   (one bot that repeats that player)
 \n                  [--replay vimp-rec-<name>.csv [--offset 1.5,0]]   (one bot that plays a recording, in a loop)\n\
-         \x20        --scenario car --for <player> [--name botcar] [--path line|circle|park] [--speed 5] [--drive 30] [--car-model 0x..] [--wait 300]"
+         \x20        --scenario car --for <player> [--name botcar] [--path line|circle|north|park] [--speed 5] [--drive 30] [--car-model 0x..] [--wait 300]"
     );
     std::process::exit(2)
 }
@@ -125,6 +129,7 @@ fn parse_cfg(mut a: impl Iterator<Item = String>) -> Cfg {
         names: Vec::new(),
         showcase: false,
         scripts: false,
+        story: None,
         events: Vec::new(),
         activities: false,
         degrees: false,
@@ -229,6 +234,10 @@ fn parse_cfg(mut a: impl Iterator<Item = String>) -> Cfg {
                 c.events.push((name.to_string(), bytes.unwrap_or_else(|| usage())));
                 c.scripts = true;
             }
+            "--story" => {
+                c.story = Some(v);
+                c.scripts = true;
+            }
             "--latent" => {
                 let p: Vec<&str> = v.rsplitn(3, ':').collect();
                 // name:bytes or name:bytes:rate; a name may have colons of its own.
@@ -331,7 +340,7 @@ fn gait(vel: [f32; 3]) -> u8 {
     if speed < 0.3 { 0 } else if speed < 2.2 { 1 } else if speed < 4.5 { 2 } else { 3 }
 }
 
-/// `--scenario car --for <player> [--name botcar] [--path line|circle|park] [--speed 5] [--drive 30] [--car-model 0x..] [--wait 300]`
+/// `--scenario car --for <player> [--name botcar] [--path line|circle|north|park] [--speed 5] [--drive 30] [--car-model 0x..] [--wait 300]`
 /// (and `--server`): one scripted bot (scenario.rs) instead of the walking ones.
 /// SIX M: `--watch <player> [--server a] [--name botwatch] [--seconds 120] [--hit N --hit-every 3 --damage 5]
 /// [--gun 0x..] [--hellos]`: see watch.rs.
@@ -381,6 +390,24 @@ fn watch_args() -> Option<watch::Watch> {
     Some(w)
 }
 
+fn rider_args() -> Option<rider::Rider> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let target = get("--ride")?;
+    let off: Vec<f32> = get("--off").unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    Some(rider::Rider {
+        server: get("--server").unwrap_or(format!("127.0.0.1:{DEFAULT_PORT}")).to_socket_addrs().ok().and_then(|mut i| i.next()).unwrap_or_else(|| usage()),
+        target,
+        name: get("--name").unwrap_or("rider".into()),
+        car_model: get("--car-model").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0xAB8A_9425_D879_B1C4),
+        ped_model: DEFAULT_MODEL,
+        off: if off.len() == 3 { [off[0], off[1], off[2]] } else { [0.0, -1.7, 1.9] },
+        walk: args.iter().any(|a| a == "--walk"),
+        phone: get("--phone").and_then(|v| v.parse().ok()).unwrap_or(0),
+        seconds: get("--seconds").and_then(|v| v.parse().ok()).unwrap_or(60),
+    })
+}
+
 fn twin_args() -> Option<twin::Twin> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     args.iter().position(|a| a == "--twin")?;
@@ -395,6 +422,7 @@ fn twin_args() -> Option<twin::Twin> {
         model: DEFAULT_MODEL,
         name: get("--name").unwrap_or("bottwin".into()),
         hurt: get("--hurt").and_then(|v| v.parse().ok()).unwrap_or(0),
+        ram: get("--ram").and_then(|v| v.parse().ok()).unwrap_or(0),
         offset: get("--offset").and_then(|v| v.split_once(',').and_then(|(x, y)| Some([x.parse().ok()?, y.parse().ok()?]))).unwrap_or([4.0, 4.0]),
         seed: get("--seed").and_then(|v| v.parse().ok()).unwrap_or(0),
     })
@@ -426,7 +454,7 @@ fn scenario_args() -> Option<scenario::Scenario> {
             "--server" => s.server = v.to_socket_addrs().ok().and_then(|mut i| i.next()).unwrap_or_else(|| usage()),
             "--name" => s.name = v,
             "--for" => s.target = v,
-            "--path" if v == "line" || v == "circle" || v == "park" => s.path = v,
+            "--path" if v == "line" || v == "circle" || v == "park" || v == "north" => s.path = v,
             "--speed" => s.speed = v.parse().unwrap_or_else(|_| usage()),
             "--drive" => s.drive_s = v.parse().unwrap_or_else(|_| usage()),
             "--wait" => s.wait_s = v.parse().unwrap_or_else(|_| usage()),
@@ -451,6 +479,9 @@ fn main() {
     }
     if let Some(w) = watch_args() {
         std::process::exit(watch::run(w));
+    }
+    if let Some(r) = rider_args() {
+        std::process::exit(rider::run(r));
     }
     if let Some(t) = twin_args() {
         std::process::exit(twin::run(t));
@@ -657,6 +688,37 @@ fn main() {
                             }
                         } else if n == "synctest:stop" {
                             b.lane.stop(&mut b.cl, id, now);
+                        }
+                    }
+                    blob::KIND_EVENT if c.story.is_some() && blob::read_event(&body).is_some_and(|(n, _)| n.starts_with("story:")) => {
+                        let (n, a) = blob::read_event(&body).unwrap_or_default();
+                        let text: String = a.iter().map(|&x| if (32..127).contains(&x) { x as char } else { '.' }).collect();
+                        println!("{}: {n} {text}", b.cl.name);
+                        let mode = c.story.as_deref().unwrap_or("");
+                        if n == "story:hello?" {
+                            // A key of its own for each name, the same every time.
+                            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                            b.cl.name.bytes().for_each(|x| h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+                            let key = format!("{h:016x}{:016x}", h.rotate_left(17) ^ 0x5134_4d);
+                            let mut m = vec![0x91, 0xd9, 32];
+                            m.extend(key.bytes());
+                            b.cl.send_blob(blob::KIND_EVENT, &blob::event("story:hello", &m));
+                        } else if n == "story:hi" {
+                            if let Some(id) = mode.strip_prefix("invite:").and_then(|v| v.parse::<u16>().ok()) {
+                                let mut m = vec![0x91, 0x82, 0xa2, b't', b'o', 0xcd];
+                                m.extend(id.to_be_bytes());
+                                m.extend(b"\xa4mode\xa4pair");
+                                b.cl.send_blob(blob::KIND_EVENT, &blob::event("story:invite", &m));
+                            }
+                        } else if n == "story:invited" && (mode == "yes" || mode == "no") {
+                            // {id = 16 hex}: msgpack "id" then a 16 byte string.
+                            if let Some(i) = a.windows(4).position(|w| w == [0xa2, b'i', b'd', 0xb0]).filter(|i| i + 20 <= a.len()) {
+                                let mut m = vec![0x91, 0x82];
+                                m.extend(&a[i..i + 20]);
+                                m.extend(b"\xa3yes");
+                                m.push(if mode == "yes" { 0xc3 } else { 0xc2 });
+                                b.cl.send_blob(blob::KIND_EVENT, &blob::event("story:answer", &m));
+                            }
                         }
                     }
                     blob::KIND_EVENT => {

@@ -91,8 +91,8 @@ void reportedAndFollowed() {
     check(t.update(g, cfg, b, 200, false, 10).damage == 0, "a hit waits for the others of the same moment");
     check(g.hp == 200, "and the copy's health is put back");
     g.hurt(15, true);
-    t.update(g, cfg, b, 200, false, 100);
-    combat::Outcome o = t.update(g, cfg, b, 200, false, 10 + combat::kHitSumMs);
+    check(t.update(g, cfg, b, 200, false, 11).damage == 0, "pellets of one shot wait for each other");
+    combat::Outcome o = t.update(g, cfg, b, 200, false, 10 + combat::kPelletMs);
     check(o.damage == 55 && !o.byCar && o.recorded, "40 + 15 go as one hit of 55");
     // Someone else hurts it, and we did not fire: not ours, put back all the same.
     g.hurt(10);
@@ -454,7 +454,7 @@ void meleeFights() {
 void hurts() {
     combat::HurtCheck h;
     h.given(180, 40, 1000);
-    check(h.due(180, false, 1100) == -1, "the game's own damage is given time");
+    check(h.due(180, false, 1030) == -1, "the game's own damage is given time");
     check(h.due(140, false, 1300) == -1, "a hurt the game took needs nothing more");
     h.given(180, 40, 2000);
     h.given(180, 30, 2100);
@@ -495,9 +495,34 @@ void hitReacts() {
 
 }  // namespace
 
+// SIX M: the first hit goes within kPelletMs, automatic fire at most every kHitSumMs, and no damage is lost.
+void rapidFire() {
+    Stub g;
+    combat::Blame b;
+    b.note(0, me());
+    combat::Config cfg;
+    combat::HealthTrack t;
+    t.update(g, cfg, b, 200, false, 1);
+    int total = 0, hits = 0;
+    uint64_t first = 0, last = 0, least = 1000;
+    for (uint64_t now = 10; now < 1400; now += 10) {
+        if (now <= 1000 && now % 70 == 0) g.hurt(9, true);  // 14 bullets of 9
+        int d = t.update(g, cfg, b, 200, false, now).damage;
+        if (!d) continue;
+        total += d;
+        if (!hits++) first = now;
+        else least = std::min(least, now - last);
+        last = now;
+    }
+    check(first == 70 + combat::kPelletMs, "the first bullet goes at once");
+    check(total == 14 * 9, "every bullet counts");
+    check(least >= combat::kHitSumMs && hits <= 11, "at most ten hits a second go to one copy");
+}
+
 int main() {
     geometry();
     reportedAndFollowed();
+    rapidFire();
     shotsBlame();
     floor();
     deaths();

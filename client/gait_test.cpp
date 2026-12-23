@@ -37,6 +37,19 @@ int main() {
     }
     check(pace(2.5f, SPRINT) == 3.0f, "a sprint's copy gets a sprint's pace");
     check(pace(2.5f, RUN) == 2.5f, "a run's pace as read from the speed");
+    check(pace(1.2f, SPRINT, 2.0f) == 1.2f, "braking from a sprint: no longer a sprint's pace");
+    {
+        float m = 0, b = 0;
+        check(stopsIn(5.3f, 4.0f, 0.2f, m, b) && std::fabs(b - 6.5f) < 0.01f && std::fabs(m - 16.0f / 13.0f) < 0.01f, "brakes at 6.5 m/s2 from 4 m/s: 1.23 m on");
+        check(!stopsIn(4.0f, 3.9f, 0.2f, m, b), "a little slower is no stop");
+        check(!stopsIn(1.4f, 4.0f, 0.2f, m, b) && !stopsIn(4.0f, 1.0f, 0.0f, m, b), "faster, or no time between: no stop");
+        check(stopsIn(6.4f, 5.7f, 0.2f, m, b) && m <= kBrakeMostM, "never farther than 4 m on");
+        check(speedToStopIn(-1.0f, 6.0f) == 0.0f && std::fabs(speedToStopIn(3.0f, 6.0f) - 6.0f) < 0.01f, "the speed to still stop in 3 m");
+        Bias learn;
+        for (int i = 0; i < 600; ++i) learn.step(RUN, 4.0f, 5.0f, 1.0f / 60.0f, 0.25f);
+        check(learn.of[RUN] == -kMostBias && learn.of[WALK] == 0.0f, "too fast: learned slower, for that gait only, never past the most");
+        check(learn.step(RUN, 4.0f, 5.0f, 0.016f, 0.0f) == 0.0f, "pace_learn 0: off");
+    }
     std::printf("gait_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

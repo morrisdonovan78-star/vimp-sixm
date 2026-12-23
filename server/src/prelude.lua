@@ -578,6 +578,8 @@ if IS_SERVER then
 	end
 	-- VI:MP: the PvP commands of a player (the pvp resource): '/passive', '/pvp', '/team 2', '/pvp status'.
 	function VimpPvpCommand(id, line) host.pvp_command(tonumber(id) or 0, tostring(line or '')) end
+	-- VI:MP: true while that player can neither hurt nor be hurt by the others.
+	function VimpIsPassive(id) return host.player_passive(tonumber(id) or 0) end
 	-- VI:MP: every player on everyone's map, not only those in range (the playerblips resource's Config.Global).
 	function VimpSetGlobalBlips(on) host.global_blips(on and true or false) end
 	function MumbleIsPlayerMuted(id) return muted[tonumber(id) or 0] == true end

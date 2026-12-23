@@ -39,7 +39,39 @@ inline float horizon(float speedMps, bool runHorizon) {
 }
 inline float renewWhenLeft(float horizonM, bool runHorizon) { return runHorizon ? kRenewPart * horizonM : 4.0f; }
 
-// The pace (move blend ratio) for a sprint's copy: at least a sprint's.
-inline float pace(float fromSpeed, uint8_t g) { return g == SPRINT && fromSpeed < 3.0f ? 3.0f : fromSpeed; }
+// The pace (move blend ratio) for a sprint's copy: at least a sprint's, while its player still goes at one (one that
+// brakes from a sprint is sent as a sprint to the end: its copy ran on at full pace, 4-5 m past the spot).
+inline float pace(float fromSpeed, uint8_t g, float speedMps = 99.0f) {
+    return g == SPRINT && fromSpeed < 3.0f && speedMps > kSprintMps ? 3.0f : fromSpeed;
+}
+
+// brake_ahead (SIX M): where a player that is slowing down will stand, from its two newest known speeds (`dtS` apart), so
+// that its copy, which needs a second to stop too, is told in time. False: it does not brake.
+constexpr float kBrakeMin = 2.5f;     // m/s2: less is a change of pace, not a stop
+constexpr float kBrakeMostM = 4.0f;
+inline bool stopsIn(float before, float now, float dtS, float& metres, float& brake) {
+    if (!(dtS > 0.03f) || !std::isfinite(before) || !std::isfinite(now) || now >= before) return false;
+    brake = (before - now) / dtS;
+    if (brake < kBrakeMin) return false;
+    metres = std::fmin(now * now / (2.0f * brake), kBrakeMostM);
+    return true;
+}
+// The speed from which it still stops in `leftM` at `brake`.
+inline float speedToStopIn(float leftM, float brake) { return leftM > 0.0f ? std::sqrt(2.0f * brake * leftM) : 0.0f; }
+
+// pace_learn (SIX M): the blend ratio read from a speed (mbrForSpeed) is a guess: in build 1.0.2.1 1.68 makes a copy run
+// 4.1 m/s, not 3.4, so a running copy settled 1.0-1.5 m AHEAD of its player for the whole way and ran 2 m past the
+// spot where it stopped (synctest 23-12). Each copy learns what is missing, for each gait: the speed it should make now
+// (`want`, m/s, the gap already in it) against the one it makes (`own`). `learn`: blend a second for each m/s off.
+constexpr float kMostBias = 0.7f;
+struct Bias {
+    float of[4] = {};
+    float step(uint8_t g, float want, float own, float dtS, float learn) {
+        float& b = of[g & 3];
+        if (learn > 0.0f && dtS > 0.0f && std::isfinite(want) && std::isfinite(own))
+            b = std::fmax(-kMostBias, std::fmin(kMostBias, b + learn * std::fmax(-2.0f, std::fmin(2.0f, want - own)) * std::fmin(dtS, 0.1f)));
+        return learn > 0.0f ? b : 0.0f;
+    }
+};
 
 }  // namespace gait

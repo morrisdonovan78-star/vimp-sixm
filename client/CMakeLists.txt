@@ -150,6 +150,8 @@ set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
 add_subdirectory("${OPUS_DIR}" opus EXCLUDE_FROM_ALL)
 
 add_library(vimp SHARED vimp.cpp trace.cpp scripts.cpp script_sandbox.cpp nui.cpp nui_surface.cpp nui_frame.cpp mouseblock.cpp syscursor.cpp native_prompts.cpp voice.cpp ui_fonts.rc
+            ../third_party/minhook/src/buffer.c ../third_party/minhook/src/hook.c ../third_party/minhook/src/trampoline.c
+            ../third_party/minhook/src/hde/hde64.c
             "${CMAKE_CURRENT_BINARY_DIR}/gen/version.rc")
 target_include_directories(vimp PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_link_libraries(vimp PRIVATE "${VICEHOOK_LIB}" ws2_32 lua54 opus winmm shcore windowscodecs ole32)
@@ -256,6 +258,10 @@ target_compile_options(throwsync_test PRIVATE /W4 /EHsc /utf-8)
 # npcowner_test: whose game makes the people where two players meet (npcowner.h), no game.
 add_executable(npcowner_test npcowner_test.cpp)
 target_compile_options(npcowner_test PRIVATE /W4 /EHsc /utf-8)
+
+# mapview_test: where a place is on the full map, against measured pictures of it, no game.
+add_executable(mapview_test mapview_test.cpp)
+target_compile_options(mapview_test PRIVATE /W4 /EHsc /utf-8)
 
 # oneworld_test: one car and one person on each spot for every player, and hooked functions, no game.
 add_executable(oneworld_test oneworld_test.cpp)

@@ -128,6 +128,8 @@ pub struct PlayerInfo {
     pub pos: Option<[f32; 3]>,
     /// Measured round-trip time in whole milliseconds; 0 while unmeasured (GetPlayerPing).
     pub ping: i64,
+    /// In passive mode right now (VimpIsPassive).
+    pub passive: bool,
     pub endpoint: String,
     pub license: Option<String>,
     /// The Discord id a pass proved (docs/DISCORD.md), for the `discord:` identifier.
@@ -826,6 +828,11 @@ impl Runtime {
         t.set(
             "player_ping",
             lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).map_or(0, |p| p.ping)))?,
+        )?;
+        let h = host.clone();
+        t.set(
+            "player_passive",
+            lua.create_function(move |_, id: u16| Ok(h.lock().unwrap().players.get(&id).is_some_and(|p| p.passive)))?,
         )?;
         let h = host.clone();
         t.set(
@@ -1613,6 +1620,7 @@ impl Runtime {
                 name: name.to_string(),
                 pos: None,
                 ping: 0,
+                passive: false,
                 endpoint: endpoint.to_string(),
                 license: license.map(str::to_string),
                 discord,
@@ -1648,7 +1656,7 @@ impl Runtime {
         {
             let mut h = self.host.lock().unwrap();
             let discord = old.and_then(|o| h.discord_of.remove(&o));
-            let info = PlayerInfo { name: name.to_string(), pos: None, ping: 0, endpoint: endpoint.to_string(), license: license.map(str::to_string), discord };
+            let info = PlayerInfo { name: name.to_string(), pos: None, ping: 0, passive: false, endpoint: endpoint.to_string(), license: license.map(str::to_string), discord };
             h.players.insert(id, info);
         }
         // FiveM: playerJoining, source the new id, argument the old (temporary) one.
@@ -1687,6 +1695,12 @@ impl Runtime {
     pub fn set_player_pos(&mut self, id: u16, pos: Option<[f32; 3]>) {
         if let Some(p) = self.host.lock().unwrap().players.get_mut(&id) {
             p.pos = pos;
+        }
+    }
+
+    pub fn set_player_passive(&mut self, id: u16, passive: bool) {
+        if let Some(p) = self.host.lock().unwrap().players.get_mut(&id) {
+            p.passive = passive;
         }
     }
 

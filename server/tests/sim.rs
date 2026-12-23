@@ -1931,8 +1931,8 @@ mod handover {
             w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(0, 0));
             w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
             assert_eq!(w.core.vehicle_owner(car), Some((ida, 0)), "{:?}", w.core.log);
-            // B 20 m away: no.
-            let far = [0.0, 20.0];
+            // B 40 m away: no.
+            let far = [0.0, 40.0];
             w.run(500, |w| tick(w, &ids, &far, car, 1.0, &[]));
             w.cl[b].send_blob(blob::KIND_PUSH, &blob::push(car));
             w.run(1000, |w| tick(w, &ids, &far, car, 1.0, &[]));
@@ -3660,6 +3660,35 @@ fn a_caching_client_gets_hashes_and_only_the_files_it_asks_for() {
     w.cl[a].send_blob(blob::KIND_FILE_WANT, &blob::file_want("hud", "a.lua", &sha256(b"not offered")));
     w.run(5_000, |_| {});
     assert_eq!(w.cl[a].blobs, vec![(blob::KIND_FILE, blob::file("hud", "b.lua", b"B = 2"))]);
+}
+
+/// Two resources with a file alike (the same ui_page name makes one) both get theirs: with the offer kept by hash alone
+/// the second was never sent, and its resource never started on a player's first join.
+#[test]
+fn two_resources_with_the_same_file_both_get_it() {
+    use vimp_proto::{blob, sha256::sha256};
+    let mut w = World::new(Conditions::PERFECT, 11);
+    let page = |n: &str| vimp_server::ClientResource {
+        name: n.into(),
+        files: vec![(n.into(), "page".into(), b"html/index.html".to_vec().into())],
+        ..Default::default()
+    };
+    w.core.set_client_resources(vec![page("phone"), page("story")]);
+    let a = w.add("Ana");
+    w.cl[a].send_blob(blob::KIND_HELLO_CACHE, &[]);
+    w.cl[a].send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
+    w.run(2_000, |_| {});
+    let ida = w.id(a);
+    w.core.take_script_in();
+    w.core.send_resources(ida);
+    w.run(2_000, |_| {});
+    w.cl[a].blobs.clear();
+    for n in ["phone", "story", "story"] {
+        w.cl[a].send_blob(blob::KIND_FILE_WANT, &blob::file_want(n, "page", &sha256(b"html/index.html")));
+    }
+    w.run(2_000, |_| {});
+    let want: Vec<_> = ["phone", "story"].iter().map(|n| (blob::KIND_FILE, blob::file(n, "page", b"html/index.html"))).collect();
+    assert_eq!(w.cl[a].blobs, want);
 }
 
 /// With a key (resources.key), a caching client gets the key first, then the hashes of the sealed files; what the

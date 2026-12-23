@@ -117,6 +117,17 @@ inline uint32_t scenarioFor(uint16_t net) {
     return it != g.want.end() && it->second.kind == ACT_SCENARIO ? it->second.scenario : 0;
 }
 
+inline bool onPhone(uint16_t net) {
+    auto it = g.want.find(net);
+    return it != g.want.end() && it->second.kind == ACT_PHONE;
+}
+// Our player looks at a phone: the game's, or a SIX M page that opens from it.
+inline bool usingPhone(Ped me) {
+    if (PED::IS_PED_RUNNING_MOBILE_PHONE_TASK(me, FALSE)) return true;
+    const std::string by = nui::focusedBy();
+    return by == "vimp-phone" || by == "vimp-story" || by == "vimp-battles";
+}
+
 // Plays it on a copy (the stance's start). A fault turns this off for the session.
 inline bool start(Ped copy, uint32_t hash) {
     if (startScenario(copy, hash)) {
@@ -160,12 +171,15 @@ inline void step(Ped me, uint64_t now) {
     if (usingScen) {
         mine.kind = ACT_SCENARIO;
         mine.scenario = g.askedHash ? g.askedHash : gameScenario(me);
+    } else if (usingPhone(me)) {
+        mine.kind = ACT_PHONE;
     }
     uint16_t myNet = static_cast<uint16_t>(g_myId);
     if (g.sent[myNet] != mine) {
         g.sent[myNet] = mine;
         pushNode(myNet, NODE_ACTIVITY, encode(mine));
         ++g.txCount;
+        if (mine.kind == ACT_PHONE) logf("activity: ours: looking at the phone");
         if (mine.scenario)
             logf("activity: ours: scenario 0x%08X (%s)", mine.scenario, g.askedHash ? "a resource asked it" : "the game started it");
         else if (usingScen)

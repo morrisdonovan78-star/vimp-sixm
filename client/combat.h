@@ -42,8 +42,10 @@ constexpr float kMeleeReachM = 2.5f;
 // A drop on a copy in reach this soon after we were in a melee fight (IS_PED_IN_MELEE_COMBAT) is our blow (melee_blame:
 // the game's damage record, which damage_by_me asks for, does not name us for many punches).
 constexpr uint64_t kMeleeBlameMs = 1000;
-// Hits on one copy are summed this long before they go (one HIT, not one per pellet).
-constexpr uint64_t kHitSumMs = 200;
+// SIX M: a hit on a copy goes after kPelletMs (the next frame: a shotgun's pellets still go as one HIT), and further ones
+// at most every kHitSumMs, summed (the server takes 20 HITs a second from a player). Before, every hit waited 200 ms.
+constexpr uint64_t kPelletMs = 20;
+constexpr uint64_t kHitSumMs = 100;
 // damage_by_me 1 or 2: a drop smaller than this is not ours (elaaabozak's VI-MP: the copy chips 1 point on its own).
 constexpr int kMinDrop = 2;
 // A copy whose health does not follow its player's is set again this often.
@@ -248,6 +250,7 @@ struct HealthTrack {
     uint32_t owed = 0, owedByCar = 0;
     bool owedRecorded = false, owing = false, owedMelee = false;
     uint64_t owedSince = 0;
+    uint64_t sentAt = 0;    // our last HIT for this copy went
     bool dying = false;     // dead here while its player lives, since deadSince
     uint64_t deadSince = 0;
     bool ownerWasDead = false;  // its player was seen dead: the next life is a respawn
@@ -302,7 +305,8 @@ struct HealthTrack {
                 haveHere = g.health(here);
             }
         }
-        if (owing && now - owedSince >= kHitSumMs) {
+        if (owing && now - owedSince >= kPelletMs && (!sentAt || now - sentAt >= kHitSumMs)) {
+            sentAt = now;
             out.damage = static_cast<int>(std::min<uint32_t>(std::max<uint32_t>(owed, 1), 0xFFFF));
             out.byCar = owedByCar * 2 > owed;
             out.recorded = owedRecorded;
@@ -404,7 +408,9 @@ inline int absorb(float (&parts)[kArmourParts], int dmg) {
 // A HURT taken on our own ped: the damage given with the game's function, and checked a while later; if our health
 // did not go down by at least half of it, it is set (ReVIved's way).
 struct HurtCheck {
-    static constexpr uint64_t kWaitMs = 300;
+    // SIX M: 50 ms, not 300: in build 1.0.2.1 the game's own damage did not take once in the tests, so every hit from
+    // another player showed a third of a second late.
+    static constexpr uint64_t kWaitMs = 50;
     bool waiting = false;
     int before = 0, amount = 0;
     uint64_t at = 0;

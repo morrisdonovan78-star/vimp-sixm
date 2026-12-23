@@ -26,6 +26,8 @@ pub struct Twin {
     /// After this many seconds: a car of ours burns, one has burst tyres, one blows up (their copies must follow), and
     /// the same is told of three of theirs (KIND_CAR_HIT: their game must do it and say so).
     pub hurt: u64,
+    /// After this many seconds: we drive into the parked car nearest the player (KIND_PUSH) and push it 5 m east in 1.5 s.
+    pub ram: u64,
     /// Where we stand from the player.
     pub offset: [f32; 2],
 }
@@ -68,6 +70,8 @@ pub fn run(w: Twin) -> i32 {
     let mut handed: Vec<u16> = Vec::new();
     let mut hit: Vec<(u16, [u8; 7])> = Vec::new();
     let mut hurt_done = false;
+    let mut seeded: BTreeMap<u16, [f32; 3]> = BTreeMap::new(); // --seed: our cars, where they stood
+    let mut ram: Option<(u16, Pose, Option<u64>)> = None; // --ram: the car, where it stood, and when it became ours
     let mut looks: BTreeMap<u16, [u8; 7]> = BTreeMap::new();
     let mut changed: Vec<u16> = Vec::new();
     while ms() < w.seconds * 1000 {
@@ -115,8 +119,28 @@ pub fn run(w: Twin) -> i32 {
             .filter_map(|&n| cl.remotes.get(&n).and_then(|r| r.timeline.last_t().and_then(|t| r.timeline.at(t))).map(|p| (n, p)))
             .collect();
         if now >= next_scan {
-            for (n, p) in given {
-                cl.send_vehicle_move(n, p, now);
+            for (n, p) in given.iter().filter(|g| ram.as_ref().is_none_or(|r| r.0 != g.0)) {
+                cl.send_vehicle_move(*n, *p, now);
+            }
+        }
+        if w.seed > 0 && seeded.len() < own.len() {
+            seeded = own.iter().filter_map(|(l, o)| Some((*cl.mine.get(l)?, o.pose.pos))).collect();
+        }
+        if let Some((net, from, since)) = &mut ram {
+            if since.is_none() {
+                *since = cl.driving.contains_key(net).then_some(now);
+                if since.is_some() {
+                    say(format!("car {net} is ours: pushing it"));
+                }
+            }
+            if let Some(t0) = since {
+                let t = ((now - *t0) as f32 / 1500.0).min(1.0);
+                let mut p = *from;
+                p.pos[0] += 5.0 * t;
+                p.vel = [if t < 1.0 { 3.33 } else { 0.0 }, 0.0, 0.0];
+                if now % 100 < 11 {
+                    cl.send_vehicle_move(*net, p, now);
+                }
             }
         }
         // What the player's game did to our cars: taken as a game takes it, and said to everyone.
@@ -251,8 +275,30 @@ pub fn run(w: Twin) -> i32 {
                 say(format!("their car {net}, {m:.0} m from them: told {s:?}"));
             }
         }
+        if w.ram > 0 && ram.is_none() && now > w.ram * 1000 {
+            let sat = |n: u16| cl.seats.contains_key(&(n, -1));
+            let mut near: Vec<(f32, u16, Pose)> = cl.remotes.iter().filter(|(&n, r)| r.kind == ENTITY_VEHICLE && r.owner == pid && !sat(n)).filter_map(|(&n, r)| Some((r.timeline.last_t().and_then(|t| r.timeline.at(t))?, n))).map(|(p, n)| ((p.pos[0] - ppos[0]).hypot(p.pos[1] - ppos[1]), n, p)).collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((m, net, at)) = near.first() {
+                cl.send_blob(blob::KIND_PUSH, &blob::push(*net));
+                say(format!("asked for car {net}, {m:.1} m from them, to push it"));
+                ram = Some((*net, *at, None));
+            }
+        }
         doubles = own.values().filter(|o| o.meta && theirs.iter().any(|t| near(t.2.pos, o.pose.pos, 1.6))).count();
         best = best.max(doubles);
+        if now >= next_say {
+            // vehicles of theirs lying over, and two of theirs on one spot: a pile-up the count of doubles does not see
+            let tipped: Vec<String> = theirs.iter().filter(|t| t.2.rot[0].abs() > 0.26 || t.2.rot[1].abs() > 0.26)
+                .map(|t| format!("{} at {:.1},{:.1},{:.1} tilt {:.2}/{:.2} rad", t.0, t.2.pos[0], t.2.pos[1], t.2.pos[2], t.2.rot[0], t.2.rot[1])).collect();
+            let mut pairs = Vec::new();
+            for (i, a) in theirs.iter().enumerate() {
+                for b in &theirs[i + 1..] {
+                    if near(a.2.pos, b.2.pos, 1.8) { pairs.push(format!("{}+{} at {:.1},{:.1}", a.0, b.0, a.2.pos[0], a.2.pos[1])); }
+                }
+            }
+            say(format!("tipped {}: {} | on one spot {}: {}", tipped.len(), tipped.join("; "), pairs.len(), pairs.join("; ")));
+        }
         if now >= next_say {
             next_say = now + 5000;
             gaps.sort_unstable();
@@ -268,6 +314,13 @@ pub fn run(w: Twin) -> i32 {
             gaps.clear();
             let states = theirs.iter().filter(|t| cl.remotes.get(&t.0).is_some_and(|r| r.nodes.contains_key(&vimp_proto::NODE_VEHSTATE))).count();
             say(format!("their cars whose look and damage we know: {states} of {}", theirs.len()));
+            for (net, at) in &seeded {
+                let by = cl.owners.get(net).map_or(me, |o| o.0);
+                let p = cl.remotes.get(net).and_then(|r| r.timeline.last_t().and_then(|t| r.timeline.at(t)));
+                if let (true, Some(p)) = (by != me, p) {
+                    say(format!("our car {net} is player {by}'s now: we see it at {:.2},{:.2}, {:.2} m from where it stood", p.pos[0], p.pos[1], (p.pos[0] - at[0]).hypot(p.pos[1] - at[1])));
+                }
+            }
             for (net, s) in &hit {
                 let d = cl.remotes.get(net).and_then(|r| r.nodes.get(&vimp_proto::NODE_VEHSTATE)).map(|(_, d)| d.clone());
                 say(format!("their car {net}, told {s:?}: they say {d:?}"));

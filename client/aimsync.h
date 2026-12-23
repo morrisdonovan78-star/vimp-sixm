@@ -237,18 +237,22 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
         float dx = vel[0] / sp, dy = vel[1] / sp;
         // The order's blend ratio is its movement class's (aim.h), the wanted one is held every frame, no move rate.
         cls = aim::moveClass(sp);
-        aimMbr = aim::classBlend(cls);
+        // The order itself at the pace it needs (SIX M): this game's walking aim takes its speed from the order, not from
+        // the ratio held every frame (synctest 23-12: 1.8 m/s at a held 0.3), so the copy ran 2.5 m ahead of its player,
+        // then to within a metre of the order's end, 4 m past its player, where it slowed to a crawl.
+        aimMbr = std::clamp(mbr, 0.4f, cls == 2 ? 2.0f : 1.4f);
         if (rm.aimState.on && rm.aimState.walking) TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO(rm.ped, aim::heldBlend(mbr));
-        wgoal[0] = pose[0] + dx * 4.0f;
-        wgoal[1] = pose[1] + dy * 4.0f;
+        wgoal[0] = pose[0] + dx * 12.0f;
+        wgoal[1] = pose[1] + dy * 12.0f;
         wgoal[2] = pose[2];
         float cosA = dx * rm.aimWalkDir[0] + dy * rm.aimWalkDir[1];
         float left = std::hypot(rm.aimWalkGoal[0] - cur[0], rm.aimWalkGoal[1] - cur[1]);
         // Not again within 300 ms (an order given the frame after another one did not take: the copy stood 2 s), but
         // again when it still stands 300 ms after one (the first one after the standing aim seldom takes).
         uint64_t since = now - rm.aimWalkAt;
-        bool stuck = since > 300 && ENTITY::GET_ENTITY_SPEED(rm.ped) < 0.3f;
-        walkOrder = !rm.aimWalkAt || stuck || aim::runOrderDue(cls, rm.aimWalkClass, cosA, left < 2.0f, since);
+        bool stuck = since > 300 && legSpeed(rm) < 0.3f;
+        walkOrder = !rm.aimWalkAt || stuck || aim::runOrderDue(cls, rm.aimWalkClass, cosA, left < 5.0f, since) ||
+                    (since > 700 && std::fabs(aimMbr - rm.aimWalkMbr) > 0.25f);
     }
     bool wasOn = rm.aimState.on;
     // A walking aim order is renewed for a 20 degree turn of the aim after 6 frames; a standing one for ~3 degrees after 300 ms.
@@ -285,6 +289,7 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
             rm.aimWalkDir[0] = vel[0] / sp;
             rm.aimWalkDir[1] = vel[1] / sp;
             rm.aimWalkClass = cls;
+            rm.aimWalkMbr = aimMbr;
             rm.aimWalkAt = now;
         } else if (!o.task && !rm.follow.lastIssued) {  // no walk goal yet: the next frame's walk order brings one
             rm.aimState.given = 0;

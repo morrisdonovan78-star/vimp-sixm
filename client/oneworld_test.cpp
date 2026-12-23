@@ -1,4 +1,6 @@
 // oneworld_test: one world for everyone (oneworld.h) and the check of hooked functions (headcheck.h), no game.
+#include "footprint.h"
+#include "standmath.h"
 #include "oneworld.h"
 #include "vehstate.h"
 #include <cstring>
@@ -53,6 +55,57 @@ int main() {
     check(!samePlace(a, beside, kSameCarM), "the car in the next space is another car");
     check(!samePlace(a, above, kSameCarM), "the car on the next floor is another car");
     check(samePlace(a, on, kSameCarM), "a car half a metre off is the same space");
+
+    {
+        using footprint::Body;
+        auto body = [](float x, float y, float h, float len, float wide, float tall, float z = 0, float off = 0) {
+            Body b;
+            b.pos[0] = x, b.pos[1] = y, b.pos[2] = z, b.heading = h;
+            b.size = {{-wide / 2, -len / 2 + off, 0}, {wide / 2, len / 2 + off, tall}, true};
+            return b;
+        };
+        auto same = [](const Body& p, const Body& q) { return footprint::sameSpot(p, q) && footprint::sameSpot(q, p); };
+        auto apart = [](const Body& p, const Body& q) { return !footprint::sameSpot(p, q) && !footprint::sameSpot(q, p); };
+        const Body car = body(0, 0, 0.7f, 5, 2, 1.7f), trailer = body(0, 0, 0, 16, 2.6f, 4), cab = body(0, 4, 0, 7, 2.5f, 3.5f);
+        check(std::fabs(footprint::area(footprint::corners(car)) - 10) < 0.01f, "a car's ground");
+        check(std::fabs(footprint::shared(footprint::corners(car), footprint::corners(car)) - 10) < 0.01f, "all of it lies within itself");
+        check(same(trailer, cab), "a lorry where the other game has a trailer: one spot, centres 4 m apart");
+        check(apart(trailer, body(0, 9.2f, 0, 7, 2.5f, 3.5f)), "the lorry that pulls the trailer is another place");
+        check(apart(car, body(2.2f * std::cos(0.7f), 2.2f * std::sin(0.7f), 0.7f, 5, 2, 1.7f)), "door to door: two places");
+        check(apart(body(0, 0, 0, 5, 2, 1.7f), body(0, 4.6f, 0, 5, 2, 1.7f)), "nose to tail after a knock: two places");
+        check(apart(body(0, 0, 0, 5, 2, 1.7f), body(0, 0, 0, 5, 2, 1.7f, 3.0f)), "the next floor: two places");
+        const Body jet = body(0, 0, 0, 60, 55, 16), small = body(1, 12, 0.1f, 32, 30, 9);
+        check(same(jet, small), "an airliner and a small jet on one stand: one spot");
+        check(apart(jet, body(50, 0, 0, 60, 55, 16)), "the airliner on the next stand, wing under wing: two places");
+        check(apart(jet, body(0, 28, 0, 5, 2.5f, 2)), "the tug under its nose is not on its spot");
+        check(apart(jet, body(15, 0, 0, 16, 2.6f, 4)), "a tanker under its wing is not either");
+        check(same(body(0, 0, 0, 16, 2.6f, 4, 0, -6), body(0, -12, 3.1415927f, 16, 2.6f, 4, 0, -6)), "turned about, its origin at one end");
+        Body unknown = car;
+        unknown.size.known = false;
+        check(apart(car, unknown), "a model the game does not have yet: the centres decide");
+    }
+
+    {
+        using namespace standmath;
+        Node n, m;
+        n.net = 407, n.t = 0xFFFFFFF0u, n.at.off[0] = -1.25f, n.at.off[1] = -31.5f, n.at.off[2] = 2.7f, n.at.heading = -0.5f;
+        check(read(write(n), m) && m.net == 407 && m.t == n.t && !changed(n.at, m.at), "a place on a vehicle, written and read");
+        check(write(Node{}).size() == 2 && read(write(Node{}), m) && !m.net, "off it");
+        check(!read({1}, m) && !read({1, 0, 3}, m), "half a message is not read");
+        Track t;
+        Place a, b;
+        b.off[1] = 1.0f, b.heading = 6.2f;
+        float v[3];
+        Place o;
+        check(!t.sample(5, o, v), "nothing known yet");
+        t.add(0xFFFFFF00u, a);
+        t.add(0xFFFFFF00u + 5000u, b);  // over the clock's end, after 5 s without news
+        check(t.sample(0xFFFFFF00u + 3000u, o, v) && o.off[1] == 0 && v[1] == 0, "it stood still until just before it moved");
+        check(t.sample(0xFFFFFF00u + 4950u, o, v) && std::fabs(o.off[1] - 0.5f) < 0.01f && std::fabs(v[1] - 10.0f) < 0.1f &&
+                  std::fabs(std::remainder(o.heading, 6.2831853f)) < 0.06f,
+              "between two places, turning the short way");
+        check(t.sample(0xFFFFFF00u + 9000u, o, v) && o.off[1] == 1.0f && v[1] == 0, "after the last: there it stands");
+    }
 
     std::vector<P> none, one{{{10, 0, 0}}}, far{{{400, 0, 0}}}, crowd(99, P{{5, 5, 0}});
     check(makeShare(a, none) == 1.0f && makeShare(a, far) == 1.0f, "alone, or the others far off: the usual number");

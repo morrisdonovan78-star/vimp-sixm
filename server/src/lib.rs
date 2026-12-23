@@ -123,7 +123,7 @@ pub const AREA_EVERY_MS: u64 = 1_000;
 /// A player who pushes a vehicle no one drives (blob::KIND_PUSH) is given it when within PUSH_REACH metres of its last
 /// pose, and it last changed hands at least PUSH_HOLD_MS ago: two players pushing the same car do not pass it back and
 /// forth on every touch.
-pub const PUSH_REACH: f32 = 12.0;
+pub const PUSH_REACH: f32 = 30.0; // SIX M: 12 before; asked for half a second before a car hits it
 pub const PUSH_HOLD_MS: u64 = 3_000;
 /// What a client may write to its own state bag (KIND_STATE): the key, the packed value, and how often (a token
 /// bucket: STATE_RATE a second, STATE_BURST at once). Each write is rebroadcast to every client.
@@ -392,8 +392,10 @@ struct Player {
     cs: bool,
     /// It was sent the key the cached files are sealed with (KIND_FILE_KEY).
     key_sent: bool,
-    /// The hashes it was offered (KIND_FILE_REF) and has not asked for yet: it is sent only those, each once.
-    offered: HashSet<[u8; 32]>,
+    /// The files it was offered (KIND_FILE_REF: resource, path, hash) and has not asked for yet: it is sent only those,
+    /// each once. By name too: two resources with a file alike (the same ui_page) both wait for theirs, and with the
+    /// hash alone the second was never sent and never started.
+    offered: HashSet<(String, String, [u8; 32])>,
     /// It said it shows chat (HELLO_CHAT): it is sent chat lines.
     chat: bool,
     /// It said it lists every player (HELLO_PLAYERS): it is sent KIND_PLAYERS then and at every join and leave.
@@ -649,7 +651,7 @@ fn push_resource(p: &mut Player, cr: &ClientResource, key: Option<&[u8; 32]>) {
     for (i, (r, path, bytes)) in cr.files.iter().enumerate() {
         let body = match cr.cached.get(i) {
             Some((sha, sealed)) if p.cache => {
-                p.offered.insert(*sha);
+                p.offered.insert((r.clone(), path.clone(), *sha));
                 blob::split(blob::KIND_FILE_REF, &blob::file_ref(r, path, sha, sealed.len() as u32))
             }
             _ => {
@@ -2577,7 +2579,7 @@ impl Core {
                         // Only a file it was offered, once: a client cannot have the server send it the same
                         // files over and over.
                         let Some((r, path, sha)) = blob::read_file_want(&body) else { return };
-                        if !p.offered.remove(&sha) {
+                        if !p.offered.remove(&(r.clone(), path.clone(), sha)) {
                             return;
                         }
                         let found = self.client_resources.iter().filter(|c| c.name == r).find_map(|c| {
@@ -3278,6 +3280,12 @@ impl Core {
 
     pub fn features(&self) -> features::Features {
         self.features
+    }
+
+    /// The player can neither hurt nor be hurt by other players right now (VimpIsPassive on the server).
+    pub fn player_passive(&mut self, id: u16) -> bool {
+        let key = self.pvp_key(id);
+        !key.is_empty() && !self.pvp.is_active(&key, self.now)
     }
 
     /// `/passive`, `/pvp` or `/team N` from player `id` (the pvp resource's commands, VimpPvpCommand): the answer

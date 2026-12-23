@@ -238,7 +238,7 @@ blob, takes part; an older client or server ignores the blob and everything stay
   not give way when we push it. To a server whose HELLO_VEHICLES answer has bit 1, a client sends PUSH (60) when its
   ped on foot, or the car it drives, touches (`IS_ENTITY_TOUCHING_ENTITY`) the copy of a vehicle that is not its own and
   that no one drives, within 10 m, at most once a second for each vehicle. The server hands it over (reason 7) when no
-  one sits at its wheel, the pusher is within 12 m of its last pose and in its routing bucket (and shares traffic, for
+  one sits at its wheel, the pusher is within 30 m of its last pose and in its routing bucket (and shares traffic, for
   shared traffic and parked cars), it is not waiting for a new owner's first pose, and it last changed hands 3 s ago or
   more (two players pushing the same car do not pass it back and forth on every touch). Else the PUSH is ignored. Our
   copy becomes our car, simulated by our game, so it moves as we push it. An older server never sets bit 1 and is sent

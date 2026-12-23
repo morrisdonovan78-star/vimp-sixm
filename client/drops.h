@@ -11,7 +11,8 @@
 // - On the ground: each weapon within 60 m shows as a tag at its place (its name, and "E: pick up" within reach), as
 //   the player tags do. There is no 3D weapon on the ground: no native this build is known to take for making a
 //   pickup or a weapon object of a hash (CREATE_PICKUP's arguments are not known).
-// - Picking up: weapon_pickup_key (E) within 1.5 m, on foot and alive, asks the server; the first to ask gets it and
+// - Picking up: walking over it (SIX M, as in GTA Online: a controller has no E), or weapon_pickup_key (E) within
+//   1.5 m, on foot and alive, asks the server; the first to ask gets it and
 //   everyone else sees it go. Ours: given to our ped with the inventory's own add (as GiveWeaponToPed does), and the
 //   game's give-weapon steps as a second way (weaponsync.h's giveInternal).
 //
@@ -27,6 +28,7 @@ namespace drops {
 
 constexpr uint8_t KIND_HELLO_DROPS = 20, KIND_DROP = 21, KIND_DROPPED = 22, KIND_PICKUP = 23, KIND_PICKED = 24;
 constexpr float kShowM = 60.0f, kReachM = 1.5f;
+constexpr float kWalkOverM = 1.1f, kLeftOwnM = 3.0f;  // SIX M: walked over, it is picked up; our own drop only once we went away from it
 constexpr uint64_t kMakePedDropWeapon = 0x1AFD2C98310B39A2ull, kHasPedGotWeapon = 0x770BD74372134FD0ull;
 constexpr uint64_t kDeleteEntity = 0xAE3CBE5BF394C9C9ull;
 
@@ -37,6 +39,7 @@ struct Ground {
     uint16_t ammo = 0;
     float pos[3] = {};
     uint64_t asked = 0;  // when we last asked for it (0: not)
+    bool left = false;   // ours: we have been kLeftOwnM away from it since
 };
 
 bool g_srv = false;                   // the server answered HELLO_DROPS
@@ -78,6 +81,19 @@ void sendDrop(uint64_t weapon, uint16_t ammo, const Vector3& at, const char* why
          at.x, at.y, at.z, why, g_n.sent);
 }
 
+// SIX M: rounds for a weapon we already have (the game refuses a second one, and a picked up gun gave nothing at all).
+// The three natives answered right in build 1.0.2.1 (23-12: 73 rounds read, 77 set, 77 read). How many we have now; 0: none.
+int guardedAddRounds(Ped me, uint32_t item, int rounds) {
+    __try {
+        const uint32_t type = vh::invoke<uint32_t>(0x70CEED7D1368EFE5ull, item);  // _GET_AMMO_RECOMMENDED_TYPE_FOR_WEAPON
+        if (!type) return 0;
+        const int have = vh::invoke<int>(0xAA86B93EC62DDFCEull, me, type);  // GET_PED_AMMO_BY_TYPE
+        if (have < 0 || have > 9999) return 0;
+        vh::invoke<void>(0xEE189281A02E1E0Full, me, type, have + rounds, 0u);  // SET_PED_AMMO_BY_TYPE
+        return vh::invoke<int>(0xAA86B93EC62DDFCEull, me, type);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
 // Our ped gets the weapon: the inventory's own add (what GiveWeaponToPed uses), then the game's give steps.
 void give(const Ground& g) {
     Ped me = PLAYER::PLAYER_PED_ID();
@@ -92,9 +108,13 @@ void give(const Ground& g) {
     } else if (me.valid()) {
         how = !wsync::on() ? "this build's inventory is not the dump's" : "this game has no such weapon";
     }
-    if (ok) ++g_n.given;
+    int now = 0;
+    if (!ok && me.valid()) now = guardedAddRounds(me, item, std::min<int>(g.ammo ? g.ammo : 30, 250));
+    if (now > 0) how = "we have one: its rounds";
+    if (ok || now > 0) ++g_n.given;
     logf("drops: picked up #%u, %s (0x%08X, %u rounds): %s", g.id, nameOf(g.weapon).c_str(), item, ammo, how);
     if (ok) ui::notice("Picked up", nameOf(g.weapon), kit::kSun);
+    else if (now > 0) ui::notice("Picked up", "Rounds for " + nameOf(g.weapon) + " (" + std::to_string(now) + " now)", kit::kSun);
 }
 
 // Blobs 20, 22 and 24; false: not one of these.
@@ -195,6 +215,14 @@ void dropHeld(Ped me) {
     sendDrop(item, 0, at, "weapon_drop_key");
 }
 
+void ask(Ground& g, uint64_t now, const char* why) {
+    g.asked = now;
+    std::vector<uint8_t> b(4);
+    std::memcpy(b.data(), &g.id, 4);
+    sendBlob(KIND_PICKUP, b);
+    logf("drops: we ask for #%u, %s (%s)", g.id, nameOf(g.weapon).c_str(), why);
+}
+
 // Once a frame (from tick()): what we hold, our death, the keys.
 void draw(Vector3 mePos, const ui::Cam& cam, uint64_t now);
 
@@ -221,6 +249,15 @@ void step(Ped me, uint64_t now) {
     }
     g_wasDead = dead;
     if (dead) return;
+    if (!g_ground.empty() && !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) {
+        Vector3 c = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+        for (auto& [id, g] : g_ground) {
+            const float d = std::hypot(g.pos[0] - c.x, g.pos[1] - c.y);
+            if (d > kLeftOwnM) g.left = true;
+            const bool own = g_myId >= 0 && g.by == static_cast<uint16_t>(g_myId);
+            if (d <= kWalkOverM && std::fabs(g.pos[2] - c.z) < 2.0f && (!own || g.left) && (!g.asked || now - g.asked > 3000)) ask(g, now, "walked over it");
+        }
+    }
     bool mayKey = gameInFront() && !ui::g_typing && !ui::g_menuOpen && !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE);
     if (g_cfg.weaponDropKey) {
         bool down = mayKey && (GetAsyncKeyState(g_cfg.weaponDropKey) & 0x8000);
@@ -239,11 +276,7 @@ void step(Ped me, uint64_t now) {
                 if (d2 <= bestD && std::fabs(dz) < 2.0f && (!g.asked || now - g.asked > 1000)) best = &g, bestD = d2;
             }
             if (best) {
-                best->asked = now;
-                std::vector<uint8_t> b(4);
-                std::memcpy(b.data(), &best->id, 4);
-                sendBlob(KIND_PICKUP, b);
-                logf("drops: we ask for #%u, %s", best->id, nameOf(best->weapon).c_str());
+                ask(*best, now, "weapon_pickup_key");
             }
         }
         g_keyDown = down;
@@ -266,7 +299,7 @@ void draw(Vector3 mePos, const ui::Cam& cam, uint64_t now) {
         kit::TagView v;
         v.name = nameOf(g.weapon);
         bool reach = dx * dx + dy * dy <= kReachM * kReachM && std::fabs(dz) < 2.0f;
-        v.state = reach && g_cfg.weaponPickupKey ? "E: pick up" : "on the ground";
+        v.state = "walk over it to pick it up";
         v.accent = reach ? kit::kSun : kit::kMist;
         v.dist = dist;
         v.sx = sx * kit::W;

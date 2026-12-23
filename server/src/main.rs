@@ -1280,6 +1280,7 @@ fn main() {
                 for id in core.player_ids() {
                     s.rt.set_player_pos(id, core.player_pos(id));
                     s.rt.set_player_ping(id, core.player_ping(id));
+                    s.rt.set_player_passive(id, core.player_passive(id));
                 }
                 s.rt.sync_entities(core.entity_views());
                 s.rt.tick();

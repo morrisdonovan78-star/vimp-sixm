@@ -298,7 +298,7 @@ Commands typed in the `vimp-server` window run with `source = 0` and full permis
 | `/pvp [status]` | the `pvp` resource runs | Leaves passive mode / shows PvP status. |
 | `/team <1-8 \| 0>` | `vimp_pvp teams` & the `pvp` resource | Joins team `1..8` (friendly fire off) or `0` (no team). |
 
-These three are registered by the default `pvp` resource (`VimpPvpCommand(playerId, line)`); remove it from `server.cfg` to reclaim the names for your own resources. Any server resource registering a command with the same name as a built-in admin command (`kick`, `ban`, etc.) takes precedence.
+These three are registered by the default `pvp` resource (`VimpPvpCommand(playerId, line)`; `VimpIsPassive(playerId)` says whether a player is passive); remove it from `server.cfg` to reclaim the names for your own resources. Any server resource registering a command with the same name as a built-in admin command (`kick`, `ban`, etc.) takes precedence.
 
 `VimpSetGlobalBlips(on)` (server Lua): every player on everyone's map, not only those in `vimp_range` (`true`), or
 back to range only (`false`). The default `playerblips` resource calls it with `Config.Global` from its `config.lua`;

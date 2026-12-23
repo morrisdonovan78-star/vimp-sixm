@@ -36,6 +36,7 @@ struct SharedVeh {
 struct Spot {
     uint16_t net = 0, owner = 0;
     float pos[3] = {};
+    footprint::Body body;
 };
 
 struct State {
@@ -55,6 +56,7 @@ struct State {
     std::unordered_set<uint16_t> yieldSaid;
     float myPos[3] = {};
     uint32_t yieldedOut = 0, yieldedDeleted = 0, yieldFailed = 0, unsharedRemoved = 0, unsharedSeen = 0;
+    uint32_t yieldedBySize = 0;               // of those that made way: told by their size, not by their centres
     uint32_t nowDriven = 0, nowParked = 0;    // cars whose kind changed (oneworld::kindNow)
     std::unordered_set<uintptr_t> scripted;   // a script's cars near us, not shared (counted for the log)
 } g;
@@ -165,14 +167,29 @@ inline std::vector<Spot> spots() {
         s.net = net;
         s.owner = rm.owner;
         std::memcpy(s.pos, p.pos, sizeof s.pos);
+        s.body = bodyOf(p.pos, p.heading, rm.model);
         out.push_back(s);
     }
     return out;
 }
 // The one on this place whose car stays while ours goes (oneworld.h); null: ours stays.
-inline const Spot* theirs(const std::vector<Spot>& all, const float at[3], bool claimed) {
-    for (const Spot& s : all)
-        if (oneworld::samePlace(s.pos, at, oneworld::kSameCarM) && oneworld::theirsStays(claimed, g_myId, s.owner)) return &s;
+inline const Spot* theirs(const std::vector<Spot>& all, Vehicle ours, uint64_t model, const float at[3], bool claimed) {
+    footprint::Body b;
+    bool have = false;
+    for (const Spot& s : all) {
+        if (!oneworld::theirsStays(claimed, g_myId, s.owner)) continue;
+        if (oneworld::samePlace(s.pos, at, oneworld::kSameCarM)) return &s;
+        const float dx = s.pos[0] - at[0], dy = s.pos[1] - at[1];
+        if (!s.body.size.known || dx * dx + dy * dy > footprint::kReachM * footprint::kReachM) continue;
+        if (!have) {
+            have = true;
+            b = bodyOf(at, ENTITY::GET_ENTITY_HEADING(ours), model ? model : modelOf(ours));
+        }
+        if (footprint::sameSpot(b, s.body)) {
+            ++g.yieldedBySize;
+            return &s;
+        }
+    }
     return nullptr;
 }
 
@@ -191,9 +208,10 @@ inline void hello() {
 // Before a copy of another game's shared car is made at `at`: our own game's car on that very spot goes, and only that
 // one (CLEAR_AREA took every car within 4 m, ours that the others saw too: 275 times in one session). false: ours
 // stays there (we shared it and have the lower id, or a player is in it): the copy waits, its owner takes it away.
-bool makeRoom(uint16_t owner, const float at[3]) {
+bool makeRoom(uint16_t owner, const float at[3], float heading, uint64_t model) {
     if (population::g.posAt < 0) return true;
     bool still = false;
+    const footprint::Body theirBody = bodyOf(at, heading, model);
     std::unordered_set<uintptr_t> keep;
     for (auto& [_, mv] : g_myVehicles)
         if (uintptr_t p = resolveEntity(&mv.veh)) keep.insert(p);
@@ -202,17 +220,25 @@ bool makeRoom(uint16_t owner, const float at[3]) {
             if (uintptr_t p = resolveEntity(&rm.ped)) keep.insert(p);
     for (uintptr_t ptr : poolEntries(2, 2048)) {
         float c[3] = {};
-        if (keep.count(ptr) || !population::entityPos(ptr, c[0], c[1], c[2]) || !oneworld::samePlace(c, at, oneworld::kSameCarM)) continue;
+        if (keep.count(ptr) || !population::entityPos(ptr, c[0], c[1], c[2])) continue;
+        Entity ref;
+        const bool centre = oneworld::samePlace(c, at, oneworld::kSameCarM);
+        if (!centre) {
+            const float dx = c[0] - at[0], dy = c[1] - at[1];
+            if (!theirBody.size.known || dx * dx + dy * dy > footprint::kReachM * footprint::kReachM) continue;
+            if (!clearworld::refOf(ptr, ref) || !ENTITY::DOES_ENTITY_EXIST(ref)) continue;
+            if (!footprint::sameSpot(bodyOf(c, ENTITY::GET_ENTITY_HEADING(ref), modelOf(ref)), theirBody)) continue;
+        }
         auto b = g.byPtr.find(ptr);
         if (!oneworld::theirsStays(b != g.byPtr.end(), g_myId, owner)) return false;
-        Entity ref;
         bool mission = false;
-        if (!clearworld::refOf(ptr, ref)) return false;
+        if (centre && !clearworld::refOf(ptr, ref)) return false;
         if (!npcsync::guardedCarMission(ref, mission) || mission || !removeCar(ref)) {
             ++g.yieldFailed;
             return false;
         }
         ++g.yieldedDeleted;
+        if (!centre) ++g.yieldedBySize;
         still = still || ENTITY::DOES_ENTITY_EXIST(ref);
         if (b == g.byPtr.end()) continue;
         auto it = g.mine.find(b->second);
@@ -399,6 +425,8 @@ inline void step(Ped me, uint64_t now) {
             logf("traffic: one car a spot: %u of ours we shared and %u of the game's own made way for another player's, %u kept (a "
                  "player or a script's person in it) (%zu sharing players near); %u now driven, %u now parked; %zu of a script's not shared",
                  g.yieldedOut, g.yieldedDeleted, g.yieldFailed, g.others.size(), g.nowDriven, g.nowParked, g.scripted.size());
+        if (g.yieldedBySize) logf("traffic: %u of those stood on the same spot with their centres apart (another model)", g.yieldedBySize);
+        g.yieldedBySize = 0;
         g.yieldedOut = g.yieldedDeleted = g.yieldFailed = g.nowDriven = g.nowParked = 0;
         g.scripted.clear();
         g.sumAt = now;
@@ -446,7 +474,7 @@ inline void step(Ped me, uint64_t now) {
                 if (!sv.movedAt || moved > oneworld::kMovedM) sv.movedAt = now;
                 std::memcpy(sv.at, pos, sizeof sv.at);
                 // Another player's car on the same spot, shared too, and theirs stays: ours goes.
-                if (moved < 1.5f && theirs(theirCars, pos, true)) {
+                if (moved < 1.5f && theirs(theirCars, sv.ref, sv.model, pos, true)) {
                     if (removeCar(sv.ref)) {
                         if (sv.net) {
                             Item gi;
@@ -519,7 +547,7 @@ inline void step(Ped me, uint64_t now) {
                 continue;
             }
             const float pos[3] = {x, y, z};
-            if (theirs(theirCars, pos, false)) {  // another player's car is on this spot already: ours goes
+            if (theirs(theirCars, ref, 0, pos, false)) {  // another player's car is on this spot already: ours goes
                 if (removeCar(ref)) {
                     ++g.yieldedDeleted;
                     continue;
