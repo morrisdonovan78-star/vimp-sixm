@@ -21,3 +21,4 @@ vimp.db-*
 resources.key
 
 testdata/cs/resources/csclient/csclient.net.*
+trace_test_out/
