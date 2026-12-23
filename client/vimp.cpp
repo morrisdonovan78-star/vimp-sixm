@@ -9275,6 +9275,7 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared);
 #include "npcsync.h"
 #include "objsync.h"
 #include "looseobj.h"
+#include "storycash.h"
 #include "pedactivity.h"
 #include "speechlog.h"
 #include "trafficsync.h"
@@ -10428,6 +10429,8 @@ void scriptMain() {
         // .NET starts only when this session's server is one `cs` allows; each resource's C# is checked again
         // before it loads (scripts.cpp), so a server cannot get C# run by sending it without HELLO_CS.
         env.cs = g_cfg.cs != "0" && !g_cfg.cs.empty() && csharpFor(g_cfg.cs, g_cfg.server);
+        env.wallet = [](int64_t& pocket) { return storycash::pocket(pocket); };
+        env.addToWallet = [](int64_t amount) { return storycash::add(amount); };
         env.csAllowed = []() { return g_cfg.cs != "0" && !g_cfg.cs.empty() && csharpFor(g_cfg.cs, g_cfg.server); };
         env.csDir = runtimeDir("cs");
         env.dotnetDir = runtimeDir("dotnet");

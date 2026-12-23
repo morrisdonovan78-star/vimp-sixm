@@ -111,6 +111,9 @@ struct Env {
     // is loaded, whatever the server announced: a server that sends .net.dll files without HELLO_CS still gets
     // nothing run. None: no C# runs.
     bool (*csAllowed)() = nullptr;
+    // GetVimpWallet and AddVimpWallet (storycash.h): the pocket money, for giving some to another player.
+    bool (*wallet)(int64_t& pocket) = nullptr;
+    bool (*addToWallet)(int64_t amount) = nullptr;
     std::string csDir;
     std::string dotnetDir;
 };

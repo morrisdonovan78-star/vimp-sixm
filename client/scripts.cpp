@@ -1427,6 +1427,20 @@ int l_measure_text(lua_State* L) {
     return 1;
 }
 
+// GetVimpWallet() -> dollars in the pocket; nothing when it cannot be read.
+int l_wallet(lua_State* L) {
+    int64_t pocket = 0;
+    if (!g_env.wallet || !g_env.wallet(pocket)) return 0;
+    lua_pushinteger(L, pocket);
+    return 1;
+}
+// AddVimpWallet(amount) -> true when the game took the request; the pocket changes about a frame later.
+int l_add_wallet(lua_State* L) {
+    const lua_Integer amount = luaL_checkinteger(L, 1);
+    lua_pushboolean(L, g_env.addToWallet && g_env.addToWallet(amount));
+    return 1;
+}
+
 int l_draw_rect(lua_State* L) {
     const double x = drawNumber(L, 1, -8192, 8192), y = drawNumber(L, 2, -8192, 8192);
     const double w = drawNumber(L, 3, 0, 8192), h = drawNumber(L, 4, 0, 8192);
@@ -2418,6 +2432,7 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
     luaL_unref(L, LUA_REGISTRYINDEX, hostRef);
     const std::pair<const char*, lua_CFunction> drawFns[] = {
         {"DrawVimpText", l_draw_text}, {"MeasureVimpText", l_measure_text}, {"DrawVimpRect", l_draw_rect},
+        {"GetVimpWallet", l_wallet}, {"AddVimpWallet", l_add_wallet},
     };
     for (const auto& f : drawFns) {
         lua_pushlightuserdata(L, raw);

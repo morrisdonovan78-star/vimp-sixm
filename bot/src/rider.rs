@@ -117,7 +117,7 @@ pub fn run(r: Rider) -> i32 {
             say(format!("welcome, id {me}"));
             cl.set_node(me, NODE_APPEARANCE, appearance(r.ped_model, 0));
             cl.hello_vehicles();
-            if r.racer > 0.0 {
+            if r.racer != 0.0 {
                 cl.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
             }
             cl.send_blob(blob::KIND_HELLO_OBJECTS, &[blob::OBJECTS_TRUE_BROKEN | blob::OBJECTS_MOVED]);
@@ -138,6 +138,13 @@ pub fn run(r: Rider) -> i32 {
                     "race:go" => {
                         go = Some(now);
                         say("GO".into());
+                    }
+                    // money: [number, amount, name]; taken, except from one called "Refuser"
+                    "money:get" => {
+                        let ok = r.name != "Refuser";
+                        say(format!("was given money ({}): {}", args.iter().map(|b| format!("{b:02x}")).collect::<String>(), if ok { "takes it" } else { "says no" }));
+                        let n = args.get(1).copied().unwrap_or(0);
+                        cl.send_blob(blob::KIND_EVENT, &blob::event("money:got", &[0x92, n, if ok { 0xC3 } else { 0xC2 }]));
                     }
                     "race:over" | "race:closed" => {
                         say(format!("{name}: {}", String::from_utf8_lossy(&args).chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect::<String>()));
