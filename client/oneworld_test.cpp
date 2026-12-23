@@ -1,6 +1,7 @@
 // oneworld_test: one world for everyone (oneworld.h) and the check of hooked functions (headcheck.h), no game.
 #include "footprint.h"
 #include "standmath.h"
+#include "firemath.h"
 #include "oneworld.h"
 #include "vehstate.h"
 #include <cstring>
@@ -85,6 +86,37 @@ int main() {
         check(apart(car, unknown), "a model the game does not have yet: the centres decide");
     }
 
+    {
+        using namespace firemath;
+        std::vector<firemath::P> f{{-3342.0f, 10.0f, 5.0f}, {-3339.5f, 12.25f, 5.5f}}, g;
+        check(firemath::read(firemath::write(f), g) && g.size() == 2 && dist(g[1], f[1]) < 0.05f, "fires, written and read");
+        check(firemath::read(firemath::write({}), g) && g.empty(), "no fires");
+        check(!firemath::read({2, 0, 0}, g), "half a list is not read");
+        Books a;
+        a.look({{1, f[0]}}, {}, 1000);
+        check(a.ours(1100).empty(), "a flash is not told");
+        a.look({{1, f[0]}}, {}, 1500);
+        check(a.ours(1500).size() == 1, "our fire is told");
+        // the other game: misses it, lights it (a script's), never tells it as its own, nor what spreads from it
+        Books m;  // a friend's molotov shown here burns before they tell of the fire
+        m.look({{3, f[0]}}, {}, 1000, {f[0]});
+        m.look({{3, f[0]}}, {}, 1900, {f[0]});
+        check(m.ours(1900).empty(), "a friend's explosion's fire is not ours");
+        Books b;
+        b.look({}, {f[0]}, 1000);
+        check(b.missing({f[0]}).size() == 1, "theirs is missing here");
+        b.look({{7, f[0]}}, {f[0]}, 1200);
+        check(b.missing({f[0]}).empty() && b.ours(3000).empty(), "lit here, and not ours");
+        check(b.missing({{f[0].x, f[0].y, f[0].z - 1.4f}}).empty(), "the game put it on the ground, higher than asked");
+        firemath::P spread{f[0].x + 2.0f, f[0].y, f[0].z};
+        b.look({{7, f[0]}, {8, spread}}, {f[0]}, 2000);
+        check(b.ours(5000).empty(), "what spreads from theirs is theirs");
+        b.look({{7, f[0]}, {8, spread}}, {}, 2500);
+        check(b.over(3000).empty() && b.over(4000).size() == 2, "out when they say so, after a moment");
+        firemath::P far{f[0].x + 30.0f, f[0].y, f[0].z};
+        b.look({{9, far}}, {f[0]}, 5000);
+        check(b.ours(6000).size() == 1, "our own fire beside theirs is told");
+    }
     {
         using namespace standmath;
         Node n, m;

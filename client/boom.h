@@ -178,6 +178,19 @@ bool oursNear(const Vector3& at, float m, uint64_t now) {
     return false;
 }
 
+// A molotov (type 2) shown with no harm at all splashes for a second and leaves nothing burning; with a tenth it burns
+// its eight seconds as it does for the one who threw it, a hundredth does not (2026-12-23).
+constexpr int kMolotov = 2;
+constexpr float kFireHarm = 0.1f;
+
+// Where another player's explosion was shown here in the last three seconds (firesync.h).
+std::vector<firemath::P> theirBlasts(uint64_t now) {
+    std::vector<firemath::P> l;
+    for (const Seen& s : g_seen)
+        if (s.theirs && now - s.t < 3000) l.push_back({s.p[0], s.p[1], s.p[2]});
+    return l;
+}
+
 // Someone else's explosion (EVENT_EXPLOSION from the server): shown here at once.
 void play(uint16_t from, const std::vector<uint8_t>& d, uint64_t now) {
     if (!g_cfg.explosionSync || g_broken || d.size() < 17) return;
@@ -188,7 +201,8 @@ void play(uint16_t from, const std::vector<uint8_t>& d, uint64_t now) {
     if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return;
     if (type < 0 || type >= kTypes) type = 2;  // not known: a plain explosion (EXPLOSION_ROCKET)
     theirs(p[0], p[1], p[2], now);
-    if (!addExplosion(vec(p[0], p[1], p[2]), type, g_cfg.explosionDamage)) return broken("ADD_EXPLOSION");
+    if (!addExplosion(vec(p[0], p[1], p[2]), type, type == kMolotov ? std::max(g_cfg.explosionDamage, kFireHarm) : g_cfg.explosionDamage))
+        return broken("ADD_EXPLOSION");
     ++g_shown;
     if (now - g_saidAt >= 2000) {
         g_saidAt = now;

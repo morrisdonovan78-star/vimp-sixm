@@ -13,6 +13,7 @@ namespace pedactivity {
 
 constexpr uint8_t NODE_ACTIVITY = 14;
 constexpr uint8_t ACT_NONE = 0, ACT_SCENARIO = 1, ACT_PHONE = 2, ACT_CONVERSE = 3;
+constexpr uint8_t kBurning = 1;  // flags: the player is on fire (pedburn.h)
 constexpr uint64_t kIsUsingAnyScenario = 0x7F07AEBCA854B5CFull;      // IS_PED_USING_ANY_SCENARIO
 constexpr uint64_t kTaskStartScenarioHash = 0xEDD6EAB0ADB4ABC9ull;   // TASK_START_SCENARIO_IN_PLACE_HASH
 // The type of the scenario a ped is in. _GET_SCENARIO_POINT_TYPE_PED_IS_USING(ped) (rage.tools, exe-ghidra-medium;
@@ -37,6 +38,7 @@ struct Rec {
 
 struct State {
     bool broken = false;
+    bool burning = false;  // our player (pedburn.h)
     std::map<uint16_t, Rec> sent;
     std::map<uint16_t, Rec> want;
     std::map<uint16_t, Rec> applied;
@@ -121,6 +123,10 @@ inline bool onPhone(uint16_t net) {
     auto it = g.want.find(net);
     return it != g.want.end() && it->second.kind == ACT_PHONE;
 }
+inline bool burning(uint16_t net) {
+    auto it = g.want.find(net);
+    return it != g.want.end() && (it->second.flags & kBurning);
+}
 // Our player looks at a phone: the game's, or a SIX M page that opens from it.
 inline bool usingPhone(Ped me) {
     if (PED::IS_PED_RUNNING_MOBILE_PHONE_TASK(me, FALSE)) return true;
@@ -147,7 +153,7 @@ inline void step(Ped me, uint64_t now) {
             logf("activity: sent %u, recv %u, applied %u, err %u", g.txCount, g.rxCount, g.applyCount, g.errCount);
         g.sumAt = now;
     }
-    if (now - g.stepAt < 500) return;
+    if (now - g.stepAt < 200) return;
     g.stepAt = now;
     // Check local player activity.
     bool usingScen = false;
@@ -174,6 +180,7 @@ inline void step(Ped me, uint64_t now) {
     } else if (usingPhone(me)) {
         mine.kind = ACT_PHONE;
     }
+    if (g.burning) mine.flags |= kBurning;
     uint16_t myNet = static_cast<uint16_t>(g_myId);
     if (g.sent[myNet] != mine) {
         g.sent[myNet] = mine;

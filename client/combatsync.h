@@ -135,7 +135,7 @@ void tame(uint16_t id, Remote& rm) {
     if (want) {
         ENTITY::SET_ENTITY_INVINCIBLE(rm.ped, FALSE);
         ENTITY::SET_ENTITY_CAN_BE_DAMAGED(rm.ped, TRUE);
-        ENTITY::SET_ENTITY_PROOFS(rm.ped, 0, FALSE);
+        ENTITY::SET_ENTITY_PROOFS(rm.ped, npc ? 0 : 2, npc ? FALSE : TRUE);  // a player burns in their own game only (pedburn.h)
     } else {
         ENTITY::SET_ENTITY_INVINCIBLE(rm.ped, TRUE);
     }

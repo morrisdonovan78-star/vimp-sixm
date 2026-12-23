@@ -403,6 +403,9 @@ fn rider_args() -> Option<rider::Rider> {
         ped_model: DEFAULT_MODEL,
         off: if off.len() == 3 { [off[0], off[1], off[2]] } else { [0.0, -1.7, 1.9] },
         walk: args.iter().any(|a| a == "--walk"),
+        burn: get("--burn").and_then(|v| v.parse().ok()).unwrap_or(0),
+        molotov: args.iter().any(|a| a == "--molotov"),
+        fires: get("--fires").and_then(|v| v.parse().ok()).unwrap_or(0),
         phone: get("--phone").and_then(|v| v.parse().ok()).unwrap_or(0),
         seconds: get("--seconds").and_then(|v| v.parse().ok()).unwrap_or(60),
     })

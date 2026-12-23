@@ -68,6 +68,7 @@
 #include "pending.h"
 #include "footprint.h"
 #include "standmath.h"
+#include "firemath.h"
 #include "oneworld.h"
 #include "headcheck.h"
 #include "ride.h"
@@ -2232,6 +2233,10 @@ uint16_t g_nextLocal = 1;
 // two: old entity -> our local number, and when we started waiting (after RECLAIM_MS a CLAIM, as before).
 uint32_t renderTime(const Remote& rm, uint64_t now);
 bool poseAt(const Remote& rm, uint32_t t, Pose& out);
+namespace firesync {  // firesync.h
+void onNode(uint16_t from, const std::vector<uint8_t>& d);
+void hello();
+}  // namespace firesync
 namespace standon {  // standon.h
 bool onNode(uint16_t from, const std::vector<uint8_t>& d);
 void hello();
@@ -2864,6 +2869,10 @@ void onItem(const Item& it, uint64_t now) {
             osync::onRefsNode(it.net, it.data);
             break;
         }
+        if (it.node == firemath::NODE_FIRES) {
+            firesync::onNode(it.net, it.data);
+            break;
+        }
         if (it.node == standmath::NODE_STAND) {
             standon::onNode(it.net, it.data);
             break;
@@ -3423,6 +3432,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             polishsync::reset();                 // S22-S31
             carry::hello();
             standon::hello();
+            firesync::hello();
             gearsync::hello();
             lookat::hello();
             grimesync::hello();
@@ -9290,6 +9300,8 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared) {
 #include "grimesync.h"
 #include "standon.h"
 #include "phonehand.h"
+#include "pedburn.h"
+#include "firesync.h"
 #include "slowmo.h"
 #include "actionprobe.h"
 #include "phone.h"
@@ -10101,6 +10113,8 @@ void tickBody() {
     passtime::lap("objsync::step");
     pedactivity::step(me, now);
     phonehand::step(now);
+    pedburn::step(me, now);
+    firesync::step(me, now);
     passtime::lap("pedactivity::step");
     speechlog::step(me, now);
     passtime::lap("speechlog::step");

@@ -13,6 +13,7 @@ use vimp_proto::{appearance, read_appearance, Pose, ENTITY_VEHICLE, NODE_APPEARA
 
 pub const NODE_STAND: u8 = 26;
 const NODE_ACTIVITY: u8 = 14;
+const NODE_FIRES: u8 = 27;
 const LATE: u32 = 100;
 
 pub struct Rider {
@@ -25,6 +26,12 @@ pub struct Rider {
     pub walk: bool,
     /// Looks at the phone the first `phone` seconds.
     pub phone: u64,
+    /// Three fires burn 6 m west of the player the first `fires` seconds.
+    pub fires: u64,
+    /// Throws a molotov 6 m west of the player after 5 s, as a game tells it: the explosion, then one fire for 8 s.
+    pub molotov: bool,
+    /// Is on fire from the 4th to the `burn`th second.
+    pub burn: u64,
     pub seconds: u64,
 }
 
@@ -60,7 +67,9 @@ pub fn run(r: Rider) -> i32 {
     let mut buf = [0u8; 1500];
     let (mut said, mut car, mut next_node) = (false, None::<u16>, 0u64);
     let mut last = Pose::default();
+    let mut thrown = None::<(u64, [f32; 3])>;
     let mut activity = Vec::new();
+    let (mut burning, mut fire_at) = (0usize, None::<[f32; 3]>);
     while ms() < r.seconds * 1000 {
         let now = ms();
         while let Ok((n, _)) = sock.recv_from(&mut buf) {
@@ -84,17 +93,63 @@ pub fn run(r: Rider) -> i32 {
         let at = |cl: &Client, n: u16| cl.remotes.get(&n).and_then(|q| q.timeline.last_t().and_then(|t| q.timeline.at(t.wrapping_sub(LATE)).or_else(|| q.timeline.at(t))));
         let Some(pid) = cl.remotes.iter().find(|(_, q)| q.nodes.get(&NODE_IDENTITY).is_some_and(|(_, d)| d == r.target.as_bytes())).map(|(&n, _)| n) else { continue };
         let Some(them) = at(&cl, pid) else { continue };
-        cl.set_node(me, NODE_ACTIVITY, vec![if now < r.phone * 1000 { 2 } else { 0 }, 0, 0, 0, 0, 0, 0, 0]);
+        cl.set_node(me, NODE_ACTIVITY, vec![if now < r.phone * 1000 { 2 } else { 0 }, 0, 0, 0, 0, 0, 0, (now > 4000 && now < r.burn * 1000) as u8]);
         if let Some((_, d)) = cl.remotes.get(&pid).and_then(|q| q.nodes.get(&NODE_ACTIVITY)) {
             if *d != activity {
                 activity = d.clone();
                 say(format!("{} {}", r.target, match d.first() { Some(2) => "looks at the phone", Some(1) => "is in a scenario", _ => "does nothing special" }));
+                say(format!("{} is {}on fire", r.target, if d.get(7).is_some_and(|f| f & 1 != 0) { "" } else { "not " }));
+            }
+        }
+        if r.molotov && now > 5000 {
+            let (t, b) = *thrown.get_or_insert_with(|| {
+                let b = [them.pos[0] - 6.0, them.pos[1], them.pos[2] - 0.95];
+                cl.event(me, vimp_proto::EVENT_EXPLOSION, vimp_proto::explosion(b, 2, 0), now);
+                say("throws a molotov".into());
+                (now, b)
+            });
+            let mut d = vec![0u8];
+            if (600..8500).contains(&(now - t)) {
+                d[0] = 1;
+                for v in b {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+                d.extend_from_slice(&[0; 6]);
+            }
+            cl.set_node(me, NODE_FIRES, d);
+        }
+        if r.fires > 0 {
+            let b = *fire_at.get_or_insert([them.pos[0] - 6.0, them.pos[1], them.pos[2] + 0.2]);
+            let mut d = vec![0u8];
+            if now < r.fires * 1000 {
+                d[0] = 3;
+                for v in b {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+                for o in [[0i16, 0, 0], [-64, 0, 0], [0, 64, 0]] {
+                    for v in o {
+                        d.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            cl.set_node(me, NODE_FIRES, d);
+        }
+        if let Some((_, d)) = cl.remotes.get(&pid).and_then(|q| q.nodes.get(&NODE_FIRES)) {
+            let n = d.first().copied().unwrap_or(0) as usize;
+            if n != burning {
+                burning = n;
+                let f = |k: usize| d.get(k..k + 4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0.0);
+                say(format!("{} has {n} fire(s) burning, the first at {:.1},{:.1},{:.1}", r.target, f(1), f(5), f(9)));
             }
         }
         if car.is_none() {
             // near them first: only then does the server tell us of what is there
             last = them;
             last.pos[0] -= 3.0;
+            if r.car_model == 1 && r.off[2] == 0.0 {
+                last.pos[0] += r.off[0];
+                last.pos[1] += r.off[1];
+            }
             cl.send_move(me, last, now);
             let mut all: Vec<(f32, u16)> = cl.remotes.iter()
                 .filter(|(_, q)| q.kind == ENTITY_VEHICLE && q.nodes.get(&NODE_APPEARANCE).and_then(|(_, d)| read_appearance(d)).is_some_and(|a| a.0 == r.car_model))
