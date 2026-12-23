@@ -8,7 +8,9 @@
 //
 // Settings: vimp.ini beside this file (see vimp.ini.example). Log: vimp.log beside it.
 // Protocol: docs/PROTOCOL.md (the Rust side is proto/src/lib.rs).
+#include <filesystem>
 #include <mutex>
+#include <sstream>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -9276,6 +9278,7 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared);
 #include "objsync.h"
 #include "looseobj.h"
 #include "storycash.h"
+#include "sceneshare.h"
 #include "pedactivity.h"
 #include "speechlog.h"
 #include "trafficsync.h"
@@ -9761,6 +9764,8 @@ void tickBody() {
     passtime::lap("mouseblock::step");
     syscursor::step(now);                                                      // and Windows' cursor for it
     passtime::lap("syscursor::step");
+    sceneshare::step();
+    passtime::lap("sceneshare::step");
     playerModelKeep(me, now);
     passtime::lap("playerModelKeep");
     population::step(me, now);
@@ -10431,6 +10436,9 @@ void scriptMain() {
         env.cs = g_cfg.cs != "0" && !g_cfg.cs.empty() && csharpFor(g_cfg.cs, g_cfg.server);
         env.wallet = [](int64_t& pocket) { return storycash::pocket(pocket); };
         env.addToWallet = [](int64_t amount) { return storycash::add(amount); };
+        sceneshare::init(iniString("scenes", "1"), env.nuiHost);
+        env.setScenes = [](const std::string& text) { return sceneshare::set(text); };
+        env.scenes = [](bool& playing, bool& shown, std::vector<uint32_t>& ids) { return sceneshare::state(playing, shown, ids); };
         env.csAllowed = []() { return g_cfg.cs != "0" && !g_cfg.cs.empty() && csharpFor(g_cfg.cs, g_cfg.server); };
         env.csDir = runtimeDir("cs");
         env.dotnetDir = runtimeDir("dotnet");

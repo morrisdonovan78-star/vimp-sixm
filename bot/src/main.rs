@@ -403,6 +403,8 @@ fn rider_args() -> Option<rider::Rider> {
         ped_model: DEFAULT_MODEL,
         off: if off.len() == 3 { [off[0], off[1], off[2]] } else { [0.0, -1.7, 1.9] },
         walk: args.iter().any(|a| a == "--walk"),
+        scenes: get("--scenes").unwrap_or_default().to_string(),
+        scene: get("--scene").and_then(|v| v.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).unwrap_or((0, 0)),
         racer: get("--racer").and_then(|v| v.parse().ok()).unwrap_or(0.0),
         loose: get("--loose").and_then(|v| {
             let (m, rest) = v.split_once(',')?;

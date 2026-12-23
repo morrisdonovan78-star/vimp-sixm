@@ -1,0 +1,65 @@
+diff --git a/src/input.cpp b/src/input.cpp
+index 8fef934..ec4f07a 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -42,11 +42,22 @@ bool blocked(uint32_t what) {
+     return (g_block.load(std::memory_order_relaxed) & what) && GetTickCount64() - g_blockAt.load() < 500;
+ }
+ 
++// Which of the buttons in DOWN (those of ASKED that are held) to keep from the game: all while a block is on, and
++// after it the ones that went down under it, until they are let go. The A that pressed a page's Close is still held
++// when the page is gone, and the game would jump on it.
++std::atomic<uint32_t> g_padHid[XUSER_MAX_COUNT];
++WORD hide(std::atomic<uint32_t>& hid, uint32_t down, uint32_t asked) {
++    if (blocked(VH_BLOCK_PAD_NAV)) hid.fetch_or(down);
++    hid.fetch_and(~(asked & ~down));
++    return static_cast<WORD>(hid.load() & down);
++}
++
+ SHORT WINAPI hkKey(int vk) { return blocked(VH_BLOCK_KEYBOARD) ? 0 : g_key(vk); }
+ 
+ DWORD WINAPI hkPad(DWORD slot, XINPUT_STATE* state) {
+     DWORD r = g_pad(slot, state);
+-    if (r == ERROR_SUCCESS && state && blocked(VH_BLOCK_PAD_NAV)) state->Gamepad.wButtons &= ~kPadNav;
++    if (r == ERROR_SUCCESS && state && slot < XUSER_MAX_COUNT)
++        state->Gamepad.wButtons &= ~hide(g_padHid[slot], state->Gamepad.wButtons & kPadNav, kPadNav);
+     return r;
+ }
+ 
+@@ -107,6 +118,7 @@ constexpr ULONGLONG kSdlReuseMs = 5000;    // not read for this long: the slot c
+ struct SdlSeen {
+     std::atomic<void*> pad;
+     std::atomic<uint32_t> buttons;  // bit b: SDL button b down
++    std::atomic<uint32_t> hid;      // bit b: kept from the game until it is let go (hide)
+     std::atomic<int16_t> axes[kSdlAxes];
+     std::atomic<ULONGLONG> at;  // GetTickCount64 of the layer's last read
+ };
+@@ -123,6 +135,7 @@ SdlSeen* sdlSlot(void* pad, ULONGLONG now) {
+         if (old && (at >= now || now - at < kSdlReuseMs)) continue;
+         if (!s.pad.compare_exchange_strong(old, pad)) continue;
+         s.buttons.store(0, std::memory_order_relaxed);
++        s.hid.store(0, std::memory_order_relaxed);
+         for (auto& a : s.axes) a.store(0, std::memory_order_relaxed);
+         return &s;
+     }
+@@ -139,6 +152,10 @@ bool __cdecl hkSdlButton(void* pad, int b) {
+             if (down) s->buttons.fetch_or(1u << b, std::memory_order_relaxed);
+             else s->buttons.fetch_and(~(1u << b), std::memory_order_relaxed);
+             s->at.store(now, std::memory_order_relaxed);
++            if (sdlNav(b)) {
++                const bool hidden = hide(s->hid, down ? 1u << b : 0, 1u << b) != 0;  // also when up: that ends the hiding
++                return down && !hidden;
++            }
+         }
+     }
+     return down && sdlNav(b) && blocked(VH_BLOCK_PAD_NAV) ? false : down;
+@@ -275,6 +292,9 @@ uint8_t padTriggersRaw() {
+ }
+ 
+ void inputEndFrame() {
++    // Not only when a plugin asks for a pad: until SDL is hooked nothing keeps its pads from the game, and larp loads
++    // it after inputStart.
++    sdlFind(GetTickCount64());
+     g_block = g_blockNext;
+     g_blockAt = GetTickCount64();
+     g_blockNext = 0;

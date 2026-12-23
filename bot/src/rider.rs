@@ -37,6 +37,10 @@ pub struct Rider {
     /// Joins every race it is asked to and goes straight for the finish, m/s (0: does not).
     pub racer: f32,
     pub loose: Option<(u32, [f32; 3], [f32; 2])>,
+    /// Shares cutscenes: what sixm-share would be told goes into this file (sharetest.exe reads it).
+    pub scenes: String,
+    /// Its own cutscene, seconds from and to.
+    pub scene: (u64, u64),
     pub seconds: u64,
 }
 
@@ -59,6 +63,39 @@ pub fn stand_text(d: &[u8]) -> String {
     }
     let i = |k: usize| i16::from_le_bytes([d[k], d[k + 1]]) as f32 / 256.0;
     format!("stands on vehicle {} at {:.2},{:.2},{:.2} of it", u16::from_le_bytes([d[0], d[1]]), i(6), i(8), i(10))
+}
+
+/// The words of sixm-share.dll (share.h) from what scenes_server.lua tells: one line at most is enough here.
+#[derive(Default)]
+struct SceneWords {
+    peer: String,
+    to: Vec<u8>,
+    from: Option<u8>,
+    scene: bool,
+}
+impl SceneWords {
+    fn event(&mut self, name: &str, args: &[u8]) {
+        match name {
+            "scenes:lines" => {
+                let at = |k: &[u8]| args.windows(k.len()).position(|w| w == k).map(|p| p + k.len());
+                let host = at(b"host").and_then(|p| args.get(p)) == Some(&0xC3);
+                self.peer = match (number(args, "id"), at(b"secret").and_then(|p| args.get(p + 2..p + 66))) {
+                    (Some(id), Some(key)) => format!("peer={id}:{}:{}", String::from_utf8_lossy(key), if host { 'h' } else { 'g' }),
+                    _ => String::new(),
+                };
+            }
+            "scenes:audience" => self.to = args.get(2..).unwrap_or(&[]).to_vec(),
+            "scenes:watch" => self.from = args.get(1).copied(),
+            "scenes:over" => self.from = None,
+            _ => {}
+        }
+    }
+    fn text(&self, me: u16) -> String {
+        let mut t = format!("me={me} {}", self.peer);
+        self.to.iter().for_each(|i| t += &format!(" to={i}"));
+        self.from.iter().for_each(|i| t += &format!(" from={i}"));
+        t + if self.scene { " scene=1" } else { "" }
+    }
 }
 
 /// The number under a key of a msgpack map somewhere in `b` (enough for our own scripts' events).
@@ -98,6 +135,7 @@ pub fn run(r: Rider) -> i32 {
     let mut activity = Vec::new();
     let (mut finish, mut go, mut raced) = (None::<[f32; 2]>, None::<u64>, 0u64);
     let (mut burning, mut fire_at) = (0usize, None::<[f32; 3]>);
+    let (mut words, mut wrote, mut can_at) = (SceneWords::default(), String::new(), 0u64);
     while ms() < r.seconds * 1000 {
         let now = ms();
         while let Ok((n, _)) = sock.recv_from(&mut buf) {
@@ -117,13 +155,17 @@ pub fn run(r: Rider) -> i32 {
             say(format!("welcome, id {me}"));
             cl.set_node(me, NODE_APPEARANCE, appearance(r.ped_model, 0));
             cl.hello_vehicles();
-            if r.racer != 0.0 {
+            if r.racer != 0.0 || !r.scenes.is_empty() {
                 cl.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
             }
             cl.send_blob(blob::KIND_HELLO_OBJECTS, &[blob::OBJECTS_TRUE_BROKEN | blob::OBJECTS_MOVED]);
         }
         for (kind, body) in std::mem::take(&mut cl.blobs) {
             if let Some((name, args)) = (kind == blob::KIND_EVENT).then(|| blob::read_event(&body)).flatten() {
+                if !r.scenes.is_empty() && name.starts_with("scenes:") {
+                    words.event(&name, &args);
+                    say(name.to_string());
+                }
                 match &name[..] {
                     "race:lobby" if finish.is_none() && !heard.contains_key(&(1, [0; 3])) => {
                         heard.insert((1, [0; 3]), 1);
@@ -162,6 +204,23 @@ pub fn run(r: Rider) -> i32 {
             if *n == 1 || flags & blob::MOVED_REST != 0 {
                 say(format!("object 0x{model:08X} of {:.1},{:.1},{:.1} {} {:.2},{:.2},{:.2} (told {n} times)", home[0], home[1], home[2],
                     if flags & blob::MOVED_REST != 0 { "lies at" } else { "moves:" }, pos[0], pos[1], pos[2]));
+            }
+        }
+        if !r.scenes.is_empty() {
+            if words.peer.is_empty() && now >= can_at {
+                can_at = now + 5000;
+                cl.send_blob(blob::KIND_EVENT, &blob::event("scenes:can", &[&[0x91, 0xB0][..], b"0123456789abcdef"].concat()));
+            }
+            let on = now >= r.scene.0 * 1000 && now < r.scene.1 * 1000;
+            if on != words.scene {
+                words.scene = on;
+                say(format!("its own cutscene: {on}"));
+                cl.send_blob(blob::KIND_EVENT, &blob::event("scenes:state", &[0x92, if on { 0xC3 } else { 0xC2 }, 0xC2]));
+            }
+            let text = words.text(me);
+            if text != wrote {
+                let _ = std::fs::write(&r.scenes, &text);
+                wrote = text;
             }
         }
         if let Some((model, home, by)) = r.loose {

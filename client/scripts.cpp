@@ -1441,6 +1441,26 @@ int l_add_wallet(lua_State* L) {
     return 1;
 }
 
+// SetVimpScenes(text) -> true when this PC can do it (sceneshare.h). Said again at least every 5 s.
+int l_set_scenes(lua_State* L) {
+    size_t n = 0;
+    const char* text = luaL_checklstring(L, 1, &n);
+    lua_pushboolean(L, g_env.setScenes && g_env.setScenes(std::string(text, n)));
+    return 1;
+}
+// GetVimpScenes() -> a cutscene of our own plays, a friend's is on the screen, { ids with a line }; nothing when this
+// PC cannot do it.
+int l_scenes(lua_State* L) {
+    bool playing = false, shown = false;
+    std::vector<uint32_t> ids;
+    if (!g_env.scenes || !g_env.scenes(playing, shown, ids)) return 0;
+    lua_pushboolean(L, playing);
+    lua_pushboolean(L, shown);
+    lua_createtable(L, static_cast<int>(ids.size()), 0);
+    for (size_t i = 0; i < ids.size(); ++i) lua_pushinteger(L, ids[i]), lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    return 3;
+}
+
 int l_draw_rect(lua_State* L) {
     const double x = drawNumber(L, 1, -8192, 8192), y = drawNumber(L, 2, -8192, 8192);
     const double w = drawNumber(L, 3, 0, 8192), h = drawNumber(L, 4, 0, 8192);
@@ -2433,6 +2453,7 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
     const std::pair<const char*, lua_CFunction> drawFns[] = {
         {"DrawVimpText", l_draw_text}, {"MeasureVimpText", l_measure_text}, {"DrawVimpRect", l_draw_rect},
         {"GetVimpWallet", l_wallet}, {"AddVimpWallet", l_add_wallet},
+        {"SetVimpScenes", l_set_scenes}, {"GetVimpScenes", l_scenes},
     };
     for (const auto& f : drawFns) {
         lua_pushlightuserdata(L, raw);
