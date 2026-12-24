@@ -26,6 +26,12 @@ pub struct Watch {
     pub gun: u64,
     pub hits: u32,
     pub hit_every_s: f32,
+    /// Stands this many metres north of them, facing them (`--near 1.2`); 0: 5.7 m off.
+    pub near: f32,
+    /// Circles them at this speed (m/s) while it is `near` (`--circle 1.2`).
+    pub circle: f32,
+    /// Fights them with fists: each hit starts the next of these moves (`--box 0x..,0x..`), the damage 250 ms on.
+    pub moves: Vec<u32>,
     pub damage: u16,
     /// Also say hello for shared people and traffic (as a game does).
     pub hellos: bool,
@@ -128,7 +134,14 @@ pub fn run(w: Watch) -> i32 {
         }
         std::thread::sleep(step);
     };
-    let place = |p: [f32; 3]| Pose { pos: [p[0] + 4.0, p[1] + 4.0, p[2]], ..Pose::default() };
+    let place = |p: [f32; 3]| if w.near > 0.0 {
+        Pose { pos: [p[0], p[1] + w.near, p[2]], heading: std::f32::consts::PI, ..Pose::default() }
+    } else {
+        Pose { pos: [p[0] + 4.0, p[1] + 4.0, p[2]], ..Pose::default() }
+    };
+    let mut blow_at = 0u64;
+    let mut fighting = false;
+    let (mut angle, mut blow_until, centre) = (0.0f32, 0u64, ppos);
     standing = place(ppos);
     say(format!("found {} (id {pid}) at {:.1},{:.1},{:.1}; standing 5.7 m off", w.target, ppos[0], ppos[1], ppos[2]));
 
@@ -143,6 +156,17 @@ pub fn run(w: Watch) -> i32 {
         let now = ms();
         cl.send_move(me, standing, now);
         pump(&mut cl, &mut buf, now);
+        if w.circle > 0.0 && w.near > 0.0 {
+            // Stands still while a blow plays, as a player does.
+            if blow_until <= now { angle += w.circle / w.near * 0.01; }
+            let (s, c) = angle.sin_cos();
+            let v = if blow_until <= now { w.circle } else { 0.0 };
+            standing.pos = [centre[0] + s * w.near, centre[1] + c * w.near, centre[2]];
+            standing.vel = [c * v, -s * v, 0.0];
+            // As a player: faces its way while it walks, them while it hits (measured 24-12: no sidestep with fists).
+            standing.heading = if v > 0.0 { -std::f32::consts::FRAC_PI_2 - angle } else { std::f32::consts::PI - angle };
+            standing.flags = if v > 0.0 { 1 /* walking */ } else { 0 };
+        }
         let snow = cl.server_now(now);
         if let Some((_, p)) = find(&cl) {
             let d = ((p.pos[0] - standing.pos[0]).powi(2) + (p.pos[1] - standing.pos[1]).powi(2)).sqrt();
@@ -169,6 +193,11 @@ pub fn run(w: Watch) -> i32 {
             *owners.entry((r.kind as u64) << 16 | r.owner as u64).or_default() += 1;
         }
         for (ent, t, kind, data) in std::mem::take(&mut cl.events) {
+            if ent == pid && kind == vimp_proto::EVENT_MELEE {
+                if let Some((ph, tgt, _, _, mv)) = vimp_proto::read_melee(&data) {
+                    say(format!("{} melee phase {ph} at #{tgt}{} move 0x{mv:08X}, {} ms old", w.target, if tgt == me { " (me)" } else { "" }, snow.map(|s| s.wrapping_sub(t) as i32).unwrap_or(-1)));
+                }
+            }
             if ent == pid && kind == EVENT_SHOOT {
                 let age = snow.map(|s| s.wrapping_sub(t) as i32);
                 say(format!("{}'s shot at s={t} seen here {} ms after it left their game (to {:?})", w.target,
@@ -182,7 +211,27 @@ pub fn run(w: Watch) -> i32 {
                 }
             }
         }
-        if w.hits > 0 && hits_sent < w.hits && now >= next_hit {
+        if !w.moves.is_empty() {
+            if hits_sent < w.hits && now >= next_hit {
+                let m = w.moves[hits_sent as usize % w.moves.len()];
+                cl.event(me, vimp_proto::EVENT_MELEE, vimp_proto::melee(1, pid, 0, standing.pos, m), now);
+                fighting = true;
+                hits_sent += 1;
+                next_hit = now + (w.hit_every_s * 1000.0) as u64;
+                blow_at = now + 250;
+                blow_until = now + 1000;
+                say(format!("BLOW {hits_sent}/{} move 0x{m:08X}, s={}", w.hits, snow.unwrap_or(0)));
+            }
+            if blow_at > 0 && now >= blow_at {
+                blow_at = 0;
+                cl.send_blob(blob::KIND_HIT, &blob::hit(pid, w.damage, w.gun));
+            }
+            if fighting && hits_sent >= w.hits && now >= next_hit {
+                fighting = false;
+                cl.event(me, vimp_proto::EVENT_MELEE, vimp_proto::melee(0, 0, 0, standing.pos, 0), now);
+                say("stops fighting".into());
+            }
+        } else if w.hits > 0 && hits_sent < w.hits && now >= next_hit {
             let aim = [ppos[0], ppos[1], ppos[2] + 0.5];
             cl.event(me, EVENT_SHOOT, shot(aim), now);
             cl.send_blob(blob::KIND_HIT, &blob::hit(pid, w.damage, w.gun));

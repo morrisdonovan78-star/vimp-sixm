@@ -174,6 +174,19 @@ inline void animStep(Ped me, uint64_t now) {
     logf("dev: anim 0x%08X/0x%08X on %s's copy", g_anim.dict, g_anim.clip, best->name.c_str());
 }
 
+// One melee move on the nearest player's copy, at us (TASK_MELEE), with the form's three switches.
+inline void blow(Ped me, uint32_t move, unsigned a, unsigned b, unsigned c) {
+    Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    Remote* best = nullptr;
+    float d = 1e9f;
+    for (auto& [id, rm] : g_remotes) {
+        if (rm.kind != ENTITY_PLAYER || !rm.spawned) continue;
+        Vector3 p = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+        if (const float m = std::hypot(p.x - at.x, p.y - at.y); m < d) d = m, best = &rm;
+    }
+    if (best) logf("dev: blow 0x%08X on %s's copy: %s", move, best->name.c_str(), guardedTaskMelee(best->ped, me, move, a, b, c) ? "asked" : "faulted (guarded)");
+}
+
 inline void step(Ped me, uint64_t now) {
     animStep(me, now);
     static uint64_t next = 0;
@@ -210,6 +223,11 @@ inline void step(Ped me, uint64_t now) {
     else if (w == "trim") g_cfg.trimMaxM = a / 1000.0f;  // mm a step (trim_max_m)
     else if (w == "feet") g_devFeet = a != 0;
     else if (w == "setoff") g_setOff = static_cast<int>(a);
+    else if (w == "blow") {
+        unsigned h = 0, p = 0, q = 0, r = 0;
+        std::sscanf(line.c_str(), "%*s %x %u %u %u", &h, &p, &q, &r);
+        blow(me, h, p, q, r);
+    }
     else if (w == "pace") g_devPaceAt = a != 0 ? now : 0;  // copies named P<pace x 100> walk off at that pace, speeds logged
     else if (w == "hold") g_devHold = a != 0;
     else if (w == "shove") g_noBlocked = a != 0;  // 1: a copy whose spot is taken is pushed for ever, as released

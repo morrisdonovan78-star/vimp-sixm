@@ -1644,6 +1644,9 @@ struct Remote {
     uint64_t meleeLeashUntil = 0;      // SIX M: walked off its player's spot while fighting: follows its pose until then
     uint32_t moveCheck = 0;            // a move just given to the copy (melee action hash): whether it plays, at moveCheckAt
     uint64_t moveCheckAt = 0;
+    uint32_t blow = 0;                 // the blow its copy is playing (TASK_MELEE), since blowAt
+    uint64_t blowSeen = 0;             // when it was first seen playing, 0: not yet
+    uint64_t blowAt = 0, fistsAt = 0;  // fistsAt: its fists were last put up (action mode), 0: they are down
     anim::Controls controls;           // a vehicle: its driver's controls (NODE_CONTROLS)
     uint64_t controlsAt = 0;
     // Network sync (jitter.h): how far behind the shared clock it is drawn (adaptive_delay), and the news it had.
@@ -10392,6 +10395,7 @@ void tickBody() {
     if (me.valid()) {
         probe(me, now);
         pedGuardInit(me);
+        softFists(now, 0);
         meleeOurs(me, now);
         meleeGuard(me, now);
         carControlsOurs(me, now);

@@ -1229,7 +1229,9 @@ uint32_t meleeMove(Ped p) {
 // In the 17-12 test only 2 of 14 moves played this way (perhaps a move must fit what the ped does at that moment;
 // not checked): the lines below gather which ones do. A copy that does not play it goes on as before.
 constexpr uint64_t kSetPedMeleeAction = 0xC8E38BF83B750BDFull, kIsPedPerformingMeleeAction = 0x0667F0282335E6E2ull;
-constexpr uint64_t kMoveCheckMs = 150, kMoveWantMs = 600;
+constexpr uint64_t kMoveCheckMs = 150, kMoveWantMs = 600, kBlowStartMs = 900;
+constexpr int kProofBlows = 16;
+constexpr float kBlowOffM = 0.5f;
 struct MoveStats { int tried = 0, refused = 0, played = 0, notPlayed = 0, lines = 0; bool broken = false; } g_moveStats;
 
 bool guardedSetMove(Ped p, uint32_t move, bool& took) {
@@ -1238,9 +1240,36 @@ bool guardedSetMove(Ped p, uint32_t move, bool& took) {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+// One melee move at a target, now. Its argument is a form the game copies out (0x1437C0750): who +0x00, at whom
+// +0x10, three switches +0x20..0x22, the move's hash +0x24, +0x28..0x43 left at 0.
+// TASK_PUT_PED_DIRECTLY_INTO_MELEE: TASK_MELEE has the same form, but its ped waits its turn, up to 0.9 s.
+constexpr uint64_t kPutIntoMelee = 0x789001C6E3932EB5ull;
+constexpr uint32_t kCivGroup = 0xE884F9B9u;  // joaat "CIV", the group copies are put in (combatsync.h kCivilians)
+struct MeleeGuard { bool on = false; Ped who{}; uint64_t until = 0; bool broken = false; int grabs = 0, lines = 0; } g_meleeGuard;
+bool meleeGuardFor(Remote& rm, uint64_t now);
+void softFists(uint64_t now, uint64_t until);
+void meleeGuard(Ped me, uint64_t now);
+bool guardedTaskMelee(Ped p, Entity target, uint32_t move, uint8_t a = 0, uint8_t b = 0, uint8_t c = 0) {
+    alignas(16) static uint8_t form[0x60];
+    static_assert(sizeof(Entity) == 16);
+    std::memset(form, 0, sizeof form);
+    std::memcpy(form, &p, 16), std::memcpy(form + 0x10, &target, 16), std::memcpy(form + 0x24, &move, 4);
+    form[0x20] = a, form[0x21] = b, form[0x22] = c;
+    __try {
+        vh::invoke<void>(kPutIntoMelee, reinterpret_cast<Any>(form));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 bool guardedPlaysMove(Ped p, uint32_t move, bool& plays) {
     __try {
         plays = vh::invoke<BOOL>(kIsPedPerformingMeleeAction, p, 0, static_cast<Hash>(move)) != 0;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool guardedFists(Ped p, bool up) {
+    __try {
+        vh::invoke<void>(0x1F04AC9828A5330Aull, p, up ? TRUE : FALSE, -1);  // SET_PED_USING_ACTION_MODE
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -1253,12 +1282,31 @@ void moveLine(uint16_t id, const Remote& rm, uint32_t move, const char* what) {
          move, what, s.tried, s.played, s.notPlayed, s.refused);
 }
 
+Entity meleeTarget(const Remote& rm, bool& person);
 void meleeMoveRemote(uint16_t id, Remote& rm, uint32_t move, uint64_t now) {
     if (g_moveStats.broken || !move || !rm.spawned || !ENTITY::DOES_ENTITY_EXIST(rm.ped) || !pedOrdersOk(rm.ped)) return;
-    bool took = false;
-    if (!guardedSetMove(rm.ped, move, took)) {
+    bool took = true, person = false;
+    const Entity at = meleeTarget(rm, person);
+    if (arm::normalize(rm.melee.weapon) == 0 && arm::normalize(rm.weapon) == 0) guardedSetWeapon(rm.ped, arm::kUnarmed);
+    rm.blow = move;
+    rm.blowAt = now;
+    rm.blowSeen = 0;
+    softFists(now, now + 3200);
+    TASK::CLEAR_PED_TASKS_IMMEDIATELY(rm.ped, FALSE, FALSE);
+    // Thrown from where its player threw it, or it would hit the air beside its target.
+    const Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+    const float* from = rm.melee.pos;
+    const float off = std::hypot(c.x - from[0], c.y - from[1]);
+    if (off > kBlowOffM && off < 12.0f && std::fabs(c.z - from[2]) < 2.0f)
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(from[0], from[1], c.z), FALSE, FALSE, FALSE, -1.0f);
+    if (at.valid() && ENTITY::DOES_ENTITY_EXIST(at)) {
+        const Vector3 t = ENTITY::GET_ENTITY_COORDS(at, FALSE), n = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+        ENTITY::SET_ENTITY_HEADING(rm.ped, std::atan2(-(t.x - n.x), t.y - n.y));
+    }
+    if (!guardedTaskMelee(rm.ped, at, move, 0, 0, 1)) {
+        rm.blow = 0;
         g_moveStats.broken = true;
-        logf("melee: _SET_PED_MELEE_ACTION failed (guarded): the others' moves are not played for this session");
+        logf("melee: TASK_MELEE failed (guarded): the others' moves are not played for this session");
         return;
     }
     if (!took && now < rm.moveWantUntil) return;  // its copy is only just starting to fight: again next frame
@@ -1275,6 +1323,34 @@ void meleeMoveRemote(uint16_t id, Remote& rm, uint32_t move, uint64_t now) {
 }
 
 // Every frame for each remote: whether the move given a moment ago plays.
+// While a copy's blow plays, the blows of all but the player do no damage here (SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER 0): its
+// player's real ones come as HURT. copy_hit_guard gives back what one still takes, but could not undo a death.
+// That is a frame too late for one nearly dead, so our ped is proof against blows meanwhile: only HURT can finish us.
+uint64_t g_softUntil = 0;
+Ped g_blowProof{};
+void blowProof(Ped me, bool on) {
+    if (on == g_blowProof.valid() && (!on || g_blowProof == me)) return;
+    __try {
+        if (g_blowProof.valid()) vh::invoke<void>(0x9076F4470511F663ull, g_blowProof, 0, FALSE);  // SET_ENTITY_PROOFS
+        g_blowProof = {};
+        if (on) vh::invoke<void>(0x9076F4470511F663ull, me, kProofBlows, TRUE), g_blowProof = me;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_blowProof = {}; }
+}
+void softFists(uint64_t now, uint64_t until) {
+    static bool soft = false;
+    if (until > g_softUntil) g_softUntil = until;
+    if (now < g_softUntil) g_meleeGuard.until = 0;  // no blow begins at a target that cannot be hurt
+    const bool want = now < g_softUntil;
+    const Ped me = PLAYER::PLAYER_PED_ID();
+    blowProof(me, want && me.valid() && !ENTITY::IS_ENTITY_DEAD(me));
+    if (want == soft) return;
+    soft = want;
+    __try {
+        if (want) vh::invoke<void>(0x22BE8DAB99B9F212ull, 0.0f);
+        else vh::invoke<void>(0x2E29C3C0B91A9583ull);  // RESET_AI_MELEE_WEAPON_DAMAGE_MODIFIER
+    } __except (EXCEPTION_EXECUTE_HANDLER) { logf("melee: the copies' blows could not be made harmless (guarded)"); }
+}
+
 void meleeMoveCheck(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.moveWant && rm.meleeOn) meleeMoveRemote(id, rm, rm.moveWant, now);
     if (!rm.moveCheck || now < rm.moveCheckAt) return;
@@ -1317,7 +1393,7 @@ uint16_t netOfPed(Entity e) {
 }
 
 void meleeOurs(Ped me, uint64_t now) {
-    if (g_melee.broken || g_myId < 0 || now - g_melee.last < 100) return;
+    if (g_melee.broken || g_myId < 0 || now - g_melee.last < 30) return;
     g_melee.last = now;
     bool in = false;
     Entity t{};
@@ -1359,6 +1435,7 @@ void meleeEvent(uint16_t id, Remote& rm, const std::vector<uint8_t>& d, uint64_t
     if (!anim::readMelee(d, m)) return;
     if (rm.meleeOn && m.phase && m.target == rm.melee.target) {  // the same fight, said again (every 4 s) or a move
         rm.meleeAt = now;
+        std::memcpy(rm.melee.pos, m.pos, sizeof m.pos);
         if (m.action) rm.moveWant = m.action, rm.moveWantUntil = now + kMoveWantMs;
         meleeMoveRemote(id, rm, m.action, now);
         return;
@@ -1377,6 +1454,7 @@ void meleeEvent(uint16_t id, Remote& rm, const std::vector<uint8_t>& d, uint64_t
     rm.moveWant = rm.meleeOn ? m.action : 0;
     rm.moveWantUntil = now + kMoveWantMs;
     if (rm.meleeOn) meleeMoveRemote(id, rm, m.action, now);
+    if (!rm.meleeOn && rm.fistsAt) guardedFists(rm.ped, false), rm.fistsAt = 0;
     if (was && !rm.meleeOn && rm.meleeTasked) {
         if (pedOrdersOk(rm.ped)) {
             bb(id, "melee-end");
@@ -1400,8 +1478,6 @@ void meleeEvent(uint16_t id, Remote& rm, const std::vector<uint8_t>& d, uint64_t
 // - if we are grabbed meanwhile (GET_PED_IS_BEING_GRAPPLED), every copy fighting us is stopped at once and gets no
 //   fighting AI for 5 s (it faces us, as melee_at_us=0).
 // copy_hit_guard still gives back what a copy's blow takes. "melee: guard" lines say when it is on and what it did.
-constexpr uint32_t kCivGroup = 0xE884F9B9u;  // joaat "CIV", the group copies are put in (combatsync.h kCivilians)
-struct MeleeGuard { bool on = false; Ped who{}; uint64_t until = 0; bool broken = false; int grabs = 0, lines = 0; } g_meleeGuard;
 
 bool guardedImmune(Ped me, bool immune) {
     __try {
@@ -1416,7 +1492,6 @@ bool guardedGrabbed(Ped me, bool& out) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-void meleeGuard(Ped me, uint64_t now);
 
 // Whether a copy fighting us may get the fighting AI now, guarded. Renews the guard (on at once).
 bool meleeGuardFor(Remote& rm, uint64_t now) {
@@ -1482,10 +1557,59 @@ bool guardedStationary(Ped p) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// Whom a remote fights: us, another copy, or a person of the street (person).
+Entity meleeTarget(const Remote& rm, bool& person) {
+    person = false;
+    if (!rm.melee.target) return {};
+    if (rm.melee.target == g_myId) return PLAYER::PLAYER_PED_ID();
+    auto f = g_remotes.find(rm.melee.target);
+    if (f != g_remotes.end() && (f->second.kind == ENTITY_PLAYER || (g_cfg.meleeNpc && f->second.kind == ENTITY_PED)) && f->second.spawned) {
+        person = f->second.kind == ENTITY_PED;
+        return f->second.ped;
+    }
+    Entity t{};
+    if (g_cfg.meleeNpc && (t = npcsync::refOf(rm.melee.target)).valid()) person = true;
+    return t;
+}
+
 // While a remote fights a player we know: TASK_COMBAT_PED at that player, renewed every 2 s at most; no walk order
 // meanwhile. It is the game's own fighting, which may hurt for real (see melee_at_us and the guard above).
 bool meleeRemote(uint16_t id, Remote& rm, const Vector3& want, uint64_t now) {
     meleeMoveCheck(id, rm, now);
+    if (rm.blow) {
+        bool plays = false;
+        const Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+        const float off = std::hypot(c.x - want.x, c.y - want.y);
+        guardedPlaysMove(rm.ped, rm.blow, plays);
+        static std::string seen;
+        static uint32_t lastSeen = 1;
+        if (g_cfg.carProbe) {
+            if (now == rm.blowAt || seen.empty()) lastSeen = 1;
+            const uint32_t is = meleeMove(rm.ped);
+            if (is != lastSeen && seen.size() < 300) {
+                char t[48];
+                std::snprintf(t, sizeof t, " %llu:%08X", (unsigned long long)(now - rm.blowAt), is);
+                seen += t, lastSeen = is;
+            }
+        }
+        if (plays && !rm.blowSeen) rm.blowSeen = now;
+        // 24-12: left alone it began up to 2 s late (a standing copy thinks seldom), or with a move of the AI's own first.
+        // Its old orders cleared, woken, and told the move again each frame until it plays: 0.08-0.12 s, 10 of 10.
+        if (!rm.blowSeen) {
+            bool took = false;
+            forcePedUpdate(rm.ped);
+            guardedSetMove(rm.ped, rm.blow, took);
+        }
+        const bool wait = !rm.blowSeen && now - rm.blowAt < kBlowStartMs;  // it takes a moment to begin
+        if ((plays || wait) && now - rm.blowAt < 3000 && off < kMeleeLeashM) return true;
+        if (plays || wait) TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
+        if (g_moveStats.lines < 300) logf("melee: player %u (%s) blow 0x%08X: began after %lld ms, over after %llu ms, %.2f m from its player", id, rm.name.c_str(), rm.blow, rm.blowSeen ? (long long)(rm.blowSeen - rm.blowAt) : -1ll, (unsigned long long)(now - rm.blowAt), off);
+        if (!seen.empty()) logf("dev: blow seen:%s", seen.c_str()), seen.clear();
+        rm.blow = 0;
+        rm.follow.lastIssued = 0;
+        rm.follow.lastTask = 0;
+        rm.follow.standing = false;
+    }
     if (!rm.meleeOn || !rm.melee.target) return false;
     if (now - rm.meleeAt > 8000) {  // no news for 8 s: its end was lost (or it left)
         rm.meleeOn = false;
@@ -1495,22 +1619,17 @@ bool meleeRemote(uint16_t id, Remote& rm, const Vector3& want, uint64_t now) {
         logf("melee: player %u (%s) no news for 8 s: stops fighting here", id, rm.name.c_str());
         return false;
     }
-    Entity target{};
     bool person = false;
-    if (rm.melee.target == g_myId) target = PLAYER::PLAYER_PED_ID();
-    else {
-        auto f = g_remotes.find(rm.melee.target);
-        if (f != g_remotes.end() && (f->second.kind == ENTITY_PLAYER || (g_cfg.meleeNpc && f->second.kind == ENTITY_PED)) &&
-            f->second.spawned) {
-            target = f->second.ped;
-            person = f->second.kind == ENTITY_PED;
-        } else if (g_cfg.meleeNpc && (target = npcsync::refOf(rm.melee.target)).valid()) {
-            person = true;
-        }
-    }
+    const Entity target = meleeTarget(rm, person);
     // A person (ours or a copy) fought by another player's copy: the copy's fighting AI plays the blows here, and the
     // person is shielded from them meanwhile (the real hits come as NPC_HURT and its owner's health, as before).
     if (person) npcsync::shield(rm.melee.target, now + 2500);
+    // SIX M: its blows are its player's own, each played as it is thrown (meleeMoveRemote). In between its fists are up and
+    // it follows its player's pose. The game's fighting AI (below) threw blows of its own and none of its player's.
+    if (!g_moveStats.broken) {
+        if (now - rm.fistsAt >= 1000) guardedFists(rm.ped, true), rm.fistsAt = now;
+        return false;
+    }
     if (!target.valid() || !ENTITY::DOES_ENTITY_EXIST(target)) return false;
     // melee_at_us=0 (default): a copy fighting us is not given the game's fighting AI. In a session of 12-12 (11:33)
     // such an AI grabbed a player and killed him for real, while its player was only holding him; copy_hit_guard

@@ -383,6 +383,9 @@ fn watch_args() -> Option<watch::Watch> {
         hit_every_s: 3.0,
         damage: 5,
         hellos: false,
+        near: 0.0,
+        circle: 0.0,
+        moves: Vec::new(),
         center: [0.0; 3],
     };
     let mut it = args.into_iter();
@@ -406,6 +409,9 @@ fn watch_args() -> Option<watch::Watch> {
             "--seconds" => w.seconds = v.parse().unwrap_or_else(|_| usage()),
             "--hit" => w.hits = v.parse().unwrap_or_else(|_| usage()),
             "--hit-every" => w.hit_every_s = v.parse().unwrap_or_else(|_| usage()),
+            "--circle" => w.circle = v.parse().unwrap_or_else(|_| usage()),
+            "--near" => w.near = v.parse().unwrap_or_else(|_| usage()),
+            "--box" => w.moves = v.split(',').filter_map(|m| u32::from_str_radix(m.trim_start_matches("0x"), 16).ok()).collect(),
             "--damage" => w.damage = v.parse().unwrap_or_else(|_| usage()),
             "--gun" => w.gun = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),
             "--model" => w.ped_model = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),

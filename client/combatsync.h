@@ -265,6 +265,7 @@ void onHurt(const std::vector<uint8_t>& b, uint64_t now) {
     auto f = g_remotes.find(from);
     if (f != g_remotes.end() && f->second.spawned && ENTITY::DOES_ENTITY_EXIST(f->second.ped)) by = f->second.ped;
     int before = ENTITY::GET_ENTITY_HEALTH(me);
+    blowProof(me, false);  // a real one: back on next frame if it is still needed
     int left = armourTakes(me, dmg, from);  // the armour first (C16); 0: it took it all
     if (left > 0 && g_cfg.hurtApply) {
         Hash w = static_cast<Hash>(weapon & 0xFFFFFFFFull);
@@ -276,7 +277,9 @@ void onHurt(const std::vector<uint8_t>& b, uint64_t now) {
     g_hurtSinceGuard += std::max(0, left);
     uint32_t w32 = static_cast<uint32_t>(weapon & 0xFFFFFFFFull);
     bool blow = w32 && combat::isMelee(arm::normalize(w32));
-    if (blow) blowFelt(me, by, dmg);
+    // Its copy just threw that very blow at us here (TASK_MELEE): the game has us reel from it already.
+    const bool landed = f != g_remotes.end() && f->second.blowSeen && now - f->second.blowSeen < 1500 && f->second.melee.target == g_myId;
+    if (blow && !landed) blowFelt(me, by, dmg);
     if (often(g_n.hurts))
         logf("combat: hurt by player %u (%s): %u damage, weapon 0x%llX%s, health %d before (%u so far)", from,
              f != g_remotes.end() ? f->second.name.c_str() : "?", dmg, (unsigned long long)weapon,
