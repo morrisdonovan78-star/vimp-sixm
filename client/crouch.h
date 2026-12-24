@@ -22,6 +22,12 @@ constexpr float kDropOff = 0.15f;   // m below standing: up again
 constexpr uint64_t kHoldMs = 150;   // held this long before it counts (a stumble, a landing)
 constexpr float kMinOff = 0.15f;    // an offset outside these is a bad read (no head bone, a ragdoll)
 constexpr float kMaxOff = 1.6f;
+// SIX M: a head is 0.67 m over its ped standing. While the world loads the ped lies lower than it looks and reads 1.03:
+// learned as standing, every stance after it was "crouched", the whole session, and friends saw a slow crouched walk
+// (24-12-2026). Nobody stands this tall, so nothing is learned from it.
+constexpr float kMaxStand = 0.90f;
+// ...and low this long with no tap of the crouch button: that is how it stands.
+constexpr uint64_t kNoTapMs = 4000;
 constexpr float kSettle = 0.002f;   // how fast the standing height comes down a frame while standing
 constexpr float kRiseCap = 0.10f;
 constexpr uint64_t kRiseMs = 3000;
@@ -35,6 +41,7 @@ struct Head {
     float base = 0;
     float highLow = 0;
     uint64_t highSince = 0;
+    uint64_t untapped = 0;  // crouched by the head alone, since
 
     void reset() { *this = Head{}; }
 
@@ -42,7 +49,7 @@ struct Head {
     // vehicle, jumping, falling, climbing, swimming or ragdoll). dropOn: duck_drop_m. Returns whether it crouches.
     bool step(float offset, bool onFoot, uint64_t now, float dropOn = kDropOn) {
         upright = false;
-        if (!onFoot || offset < kMinOff || offset > kMaxOff) {
+        if (!onFoot || offset < kMinOff || offset > kMaxOff || offset > kMaxStand) {
             on = false;
             lowSince = 0;
             highSince = 0;
@@ -85,6 +92,20 @@ struct Head {
         }
         return on;
     }
+
+    // Each frame after step: whether the crouch button said it too. The head alone is believed for kNoTapMs.
+    void confirm(bool byButton, float offset, uint64_t now) {
+        if (!on || byButton) {
+            untapped = 0;
+            return;
+        }
+        if (!untapped) untapped = now ? now : 1;
+        if (now - untapped < kNoTapMs) return;
+        stand = base = offset;
+        on = false;
+        upright = true;
+        lowSince = highSince = untapped = 0;
+    }
 };
 
 // Crouching told by the crouch button (0.3.3-beta.8 logs: INPUT_DUCK is a tap of ~30 ms that turns
@@ -94,17 +115,22 @@ struct Head {
 // the head never showed (still up kHeadCheckMs after the tap) is dropped, and the head crouching counts on its own.
 constexpr float kSprintUpMps = 3.0f;
 constexpr uint64_t kHeadCheckMs = 900;
+// SIX M: low with no tap counts only after this long. Somebody bumped into dips his head for up to half a second: it went
+// out as crouched, up, crouched, and friends saw him twitch between the two (24-12-2026).
+constexpr uint64_t kHeadAloneMs = 1200;
 
 struct Toggle {
     bool on = false;
     uint64_t since = 0;
     int taps = 0, dropped = 0;
+    uint64_t lowSince = 0;  // the head low with no tap, since
 
     // tapped: the crouch button went down this frame. headKnown/headLow: what the head says, when it can be read.
     // Returns whether it crouches.
     bool step(bool tapped, bool onFoot, bool sprintHeld, float speedMps, uint64_t now, bool headKnown = false, bool headLow = false) {
         if (!onFoot) {
             on = false;
+            lowSince = 0;
             return false;
         }
         if (tapped) {
@@ -114,7 +140,12 @@ struct Toggle {
         }
         if (on && sprintHeld && speedMps > kSprintUpMps && headKnown && !headLow) on = false;
         if (headKnown) {
-            if (headLow) return true;
+            if (headLow) {
+                if (on) return true;
+                if (!lowSince) lowSince = now ? now : 1;
+                return now - lowSince >= kHeadAloneMs;
+            }
+            lowSince = 0;
             if (on && now - since >= kHeadCheckMs) {
                 on = false;
                 ++dropped;

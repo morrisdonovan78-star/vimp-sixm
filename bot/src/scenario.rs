@@ -37,6 +37,8 @@ pub struct Scenario {
     pub loss: u32,
     /// Where it really was goes to this file: ms, x, y, heading, speed.
     pub truth: Option<String>,
+    /// The ground on its way: lines of ms, height, pitch, roll. Without it the car keeps the height it starts at.
+    pub ground: Option<String>,
 }
 
 /// The pitch and roll sent, 4 s each, in a loop.
@@ -284,11 +286,21 @@ pub fn run(s: Scenario) -> i32 {
     let mut stood = Vec::new();
     let mut stood_at = 0;
     let mut truth = String::new();
+    let ground: Vec<[f32; 4]> = s.ground.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map_or(Vec::new(), |x| {
+        x.lines().filter_map(|l| { let v: Vec<f32> = l.split(',').filter_map(|n| n.trim().parse().ok()).collect(); v.try_into().ok() }).collect()
+    });
     say(format!("driving {} s along a {}", s.drive_s, s.path));
     while !until(s.drive_s, t0, ms()) {
         let now = ms();
         let t = now.saturating_sub(t0 + s.lag as u64) as f32 / 1000.0;
         let mut p = drive_pose_at(c, if s.path == "echo" { "park" } else { &s.path }, t, s.speed);
+        if let Some(k) = ground.iter().rposition(|g| g[0] <= t * 1000.0) {
+            let (a, b) = (ground[k], ground[(k + 1).min(ground.len() - 1)]);
+            let f = if b[0] > a[0] { ((t * 1000.0 - a[0]) / (b[0] - a[0])).min(1.0) } else { 0.0 };
+            p.pos[2] = a[1] + (b[1] - a[1]) * f;
+            p.vel[2] = if b[0] > a[0] && f < 1.0 { (b[1] - a[1]) / (b[0] - a[0]) * 1000.0 } else { 0.0 };
+            p.rot = [a[2] + (b[2] - a[2]) * f, a[3] + (b[3] - a[3]) * f];
+        }
         if s.path == "echo" {
             // The player's own car again, 0.7 s behind in its tracks: real driving over real ground (5 m beside it while it stands).
             let theirs = cl.remotes.get(&pid).and_then(|r| r.nodes.get(&NODE_VEHICLE)).and_then(|n| vimp_proto::read_vehicle(&n.1));

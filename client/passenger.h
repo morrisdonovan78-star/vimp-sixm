@@ -11,7 +11,7 @@
 // - Two players pressed G by a car whose driver's seat was empty in their game (its driver was still getting in
 //   there) and were seen in the driver's seat 1.5 s after sitting down: the game moves a passenger over to an empty
 //   driver's seat by itself. passenger_stay=1 puts us back in the seat we asked for while we sit (and sets the ped
-//   flag that stops that move in GTA V, 184, passenger_flag; 0 sets none). 0: the game's move, as in beta.3.
+//   flag that stops that move, 51 in this game, passenger_flag; 0 sets none). 0: the game's move, as in beta.3.
 // From the test of 0.2.8-beta.4 (passenger_stay, reworked):
 // - In an empty car the game moved us to the wheel every 1.3 s and we put ourselves back each time (23 times in a
 //   row, seen as a loop). Now an empty car is left to the game: it seats us at the wheel and we drive.
@@ -159,7 +159,7 @@ uint16_t driverOther(Vehicle v) {
 
 // The seat we send in our VEHICLE node (sendStage2): while we ride by G, never the wheel another player holds.
 int reportSeat(Vehicle v, int seat) {
-    if (!g_cfg.passengerStay || seat != -1 || !g.car.valid() || v != g.car || g.seat < 0 || !(driverOther(v) || (!g_cfg.jackSync && carOfOther(netOfVehicle(v))))) return seat;
+    if (!g_cfg.passengerStay || seat != -1 || !g.car.valid() || v != g.car || g.seat < 0 || !driverOther(v)) return seat;
     if (!g.saidKept) {
         g.saidKept = true;
         logf("passenger: the game has us at the wheel #%u holds: seat %d sent, not the wheel", driverOther(v), g.seat);
@@ -180,7 +180,10 @@ void setFlag(Ped me, bool on) {
 // preference (AITRANSPORT), the seat shuffle, enter or driving controls disabled (none of them is down when it
 // starts: the game starts it by itself). The copy in our relationship group changed nothing (5/5 with 1+2).
 constexpr int kGuardBack = 1, kGuardClear = 2, kGuardTask161 = 4;
-int g_guardMode = kGuardBack | kGuardClear | kGuardTask161;
+// 24-12-2026 (SIX M): task 161 is on whenever we sit, driver or not, so 4 put us back in our seat every frame: the man
+// shook in his seat. What the game does to move us is ended by ped flag 51 instead (passenger_flag), held from before we
+// sit: 700 flags tried in an empty car, 1.3 s to the wheel without it, 12 s in the seat with it. 4 is off.
+int g_guardMode = kGuardBack | kGuardClear;
 // What the guard does to the driver's copy while we sit (the dev bench tries others): 1 the copy's flag 26
 // (DontDragMeOutCar in GTA V) each frame; 2 its being-pulled-out task cleared softly (CLEAR_PED_TASKS) when it starts;
 // 4 the copy, pulled or off the wheel, cleared at once and put back at the wheel in the same frame as we sit back.
@@ -440,12 +443,19 @@ void stay(Ped me, uint64_t now) {
     if (g.leavingUntil > now) return leaveStep(me, now);
     g.leavingUntil = 0;
     if (!g_cfg.passengerStay || g.seat < 0) return;
+    // The wheel is free and we press the gas: over to it, the game's own way (flag 51 let go).
+    static const Hash kGas = static_cast<Hash>(joaatName("INPUT_VEH_ACCELERATE"));
+    if (!driverOther(g.car) && !pedInSeat(g.car, -1).valid() && inFront() && !ui::g_typing && !ui::g_menuOpen &&
+        PAD::GET_CONTROL_NORMAL(0, kGas) > 0.5f) {
+        logf("passenger: vehicle %u has no driver and we press the gas: over to the wheel", netOfVehicle(g.car));
+        forget(me);
+        return;
+    }
     guard(me, now);
     uint16_t driver = driverOther(g.car);
     if (pedInSeat(g.car, -1) == me && pedInSeat(g.car, g.seat) != me) {
-        const bool theirs = !g_cfg.jackSync && carOfOther(netOfVehicle(g.car));
-        if (!seatFree(g.car, g.seat) || (g.putBack >= 5 && !theirs)) {
-            if (!driver && !theirs) {
+        if (!seatFree(g.car, g.seat) || g.putBack >= 5) {
+            if (!driver) {
                 logf("passenger: vehicle %u has no driver: the game put us at the wheel, we drive (%d put back before)", netOfVehicle(g.car),
                      g.putBack);
                 g.seat = -1;
@@ -617,7 +627,7 @@ bool padHeld(Ped me, uint64_t now) {
     return !why;
 }
 
-// Another player's car: we get in beside them, or not at all.
+// Another player at the wheel: we get in beside them, or not at all.
 bool rideInstead(Ped me, Vehicle v, uint16_t who, uint64_t now) {
     auto r = g_remotes.find(who);
     const std::string name = r != g_remotes.end() && !r->second.name.empty() ? r->second.name : "#" + std::to_string(who);
@@ -673,6 +683,7 @@ void ourDoor(Ped me, Vehicle v, uint16_t who, uint64_t now) {
 int g_pullsStopped = 0;
 void keepTheirs(Ped me, uint64_t now) {
     if (g_cfg.jackSync) return;
+    if (g_exclusiveCar.valid() && !carOfOther(netOfVehicle(g_exclusiveCar))) clearExclusive();  // they got out: anyone's
     static uint64_t looked = 0;
     static Vehicle theirs;
     static uint16_t whose = 0;
@@ -692,7 +703,7 @@ void keepTheirs(Ped me, uint64_t now) {
         };
         for (auto& [n, r] : g_remotes)
             if (r.kind == ENTITY_VEHICLE && r.spawned) look(n, r.ped);
-        for (auto& [l, mv] : g_myVehicles)  // they got out: our game keeps it now, it is still theirs
+        for (auto& [l, mv] : g_myVehicles)  // ours until the server says they drive it
             if (mv.net) look(mv.net, mv.veh);
         atDoor = theirs.valid() && best < kDoorM * kDoorM && nearestIsTheirs(theirs, best, at);
     }
@@ -719,7 +730,7 @@ void keepTheirs(Ped me, uint64_t now) {
             seat = g.car == v && g.seat >= 0 && seatFree(v, g.seat) ? g.seat : freeSeat(v, why);
             EnterOpts o;
             o.warp = true;
-            if (seat >= 0) issue(me, v, seat, o, now);
+            if (seat >= 0) setFlag(me, true), issue(me, v, seat, o, now);
         }
         logf("passenger: we were pulling %s out of vehicle %u: stopped, %s (%d so far)", r.name.c_str(), r.vehNet,
              seat >= 0 ? ("seated in seat " + std::to_string(seat)).c_str() : "left standing by it", g_pullsStopped);
@@ -738,7 +749,7 @@ void step(Ped me, uint64_t now) {
     if (!g_cfg.passengerKey && !g_cfg.passengerPad) return;
     bool may = inFront() && !ui::g_typing && !ui::g_menuOpen && !ENTITY::IS_ENTITY_DEAD(me) &&
                !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE);
-    bool down = g_cfg.passengerKey && (GetAsyncKeyState(g_cfg.passengerKey) & 0x8000) != 0;
+    bool down = g_cfg.passengerKey && gameInFront() && (GetAsyncKeyState(g_cfg.passengerKey) & 0x8000) != 0;
     bool pressed = may && ((down && !g.keyDown) || held) && now - g.pressedAt > 300;
     g.keyDown = down;
     if (!pressed) return;

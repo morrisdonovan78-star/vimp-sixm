@@ -114,6 +114,7 @@ struct Target {
     int gait;  // 0 unknown, 1 walk, 2 run, 3 sprint
     // lead: where the timeline says it will be a little later (the path itself, corners included),
     // when the timeline has it. Better than pos + vel * t, which cuts no corner.
+    bool grounded = false;  // on its feet: not jumping, falling, climbing or swimming (the level rule)
     bool haveAhead = false;
     float ahead[3] = {};
 };
@@ -135,7 +136,10 @@ struct State {
     uint64_t lastSlide = 0;
     float blendAdj = 0;           // blendGain: over or under the sender's gait now
     uint64_t farSince = 0;        // snap: since when the moving copy is more than snapBehindM off (0: it is not)
+    uint64_t levelSince = 0;      // on another level than its player, since (snap)
+    bool dropped = false;         // it was put over the edge its player went down
     uint64_t offSince = 0;        // snap: since when the standing copy is more than snapStandM off
+    int levels = 0;               // placings because it was on another level
     int snaps = 0;                // snap: placings because a gap lasted (for the log)
     uint64_t lastFarPlace = 0;    // when it was last placed from further than teleportM
 };
@@ -158,6 +162,9 @@ struct Step {
     float behind = 0;      // how far behind the pose along its motion (+ behind)
     float err = 0;
 };
+
+constexpr float kLevelM = 0.6f;
+constexpr uint64_t kLevelMs = 350;
 
 inline Step step(Mode mode, const Params& k, State& s, const Target& t, const float cur[3], const float curVel[3],
                  uint64_t now) {
@@ -213,6 +220,23 @@ inline Step step(Mode mode, const Params& k, State& s, const Target& t, const fl
             place(t.pos);
             s.farSince = s.offSince = 0;
             ++s.snaps;
+        }
+        // SIX M: on another level than its player: it went past the stairs, or stands on what he has come down from. Only the
+        // way over the ground was looked at, so it stood 2.9 m under him for 5 s (24-12-2026). More than what a stair as
+        // steep as 45 degrees makes of the gap, for kLevelMs, its player on his feet. Below him it is placed; above him it
+        // is put over his spot at its own height, and falls as he did; still up there after that, it is placed too.
+        const bool level = t.grounded && std::fabs(dz) > kLevelM + herr && herr < 4.0f;
+        if (!level) {
+            s.levelSince = 0;
+            if (std::fabs(dz) < kLevelM) s.dropped = false;
+        } else if (!s.levelSince) {
+            s.levelSince = now ? now : 1;
+        } else if (now - s.levelSince >= kLevelMs && !o.place) {
+            float at[3] = {t.pos[0], t.pos[1], dz < 0.0f && !s.dropped ? cur[2] : t.pos[2]};
+            s.dropped = dz < 0.0f;
+            place(at);
+            s.levelSince = 0;
+            ++s.levels;
         }
     } else if (mode == LEAD && k.catchupRate <= 0 && herr > 3.0f) {  // far: part of the way, once in a while
         if (now - s.lastTask >= k.taskEveryMs) {
@@ -392,6 +416,47 @@ inline bool standConverge(const float cur[3], const float pose[3], float dtS, fl
     out[2] = cur[2];  // the height stays the game's (ground, slopes)
     return true;
 }
+
+// SIX M: a standing player whose spot lies inside somebody standing here (a few cm of lag between two people standing
+// close is enough): his copy was walked and placed into them and pushed out again for as long as they stood there. Its
+// spot is then beside them, on the side it is on. Returns whether `spot` was moved. Two bodies touch at ~0.53 m.
+constexpr float kBesideM = 0.60f;
+inline bool beside(const float other[3], const float cur[3], float spot[3]) {
+    const float sx = spot[0] - other[0], sy = spot[1] - other[1];
+    if (!(std::sqrt(sx * sx + sy * sy) < kBesideM) || !(std::fabs(spot[2] - other[2]) < 1.2f)) return false;
+    float dx = cur[0] - other[0], dy = cur[1] - other[1], d = std::sqrt(dx * dx + dy * dy);
+    if (!(d > 0.05f)) dx = sx, dy = sy, d = std::sqrt(dx * dx + dy * dy);
+    if (!(d > 0.01f)) dx = 1.0f, dy = 0.0f, d = 1.0f;
+    spot[0] = other[0] + dx / d * kBesideM;
+    spot[1] = other[1] + dy / d * kBesideM;
+    return true;
+}
+
+// SIX M: somebody or something stands on its spot (24-12-2026, seen on screen: a friend nudged into us and pushed back
+// out every frame, shaking). When nudging for kBlockedMs brought it no nearer it is left where it is, until its player
+// moves or it is itself moved.
+struct Blocked {
+    static constexpr uint32_t kBlockedMs = 500;
+    float pose[2] = {}, from = 0;
+    uint64_t since = 0;
+    bool on = false;
+
+    // Each frame it would be nudged, `err` from its spot. Returns whether to leave it.
+    bool step(const float at[3], float err, uint64_t now) {
+        const float mx = at[0] - pose[0], my = at[1] - pose[1];
+        if (!since || mx * mx + my * my > 0.01f || (on && std::fabs(err - from) > 0.15f)) {
+            pose[0] = at[0], pose[1] = at[1];
+            from = err;
+            since = now ? now : 1;
+            on = false;
+        } else if (!on && now - since >= kBlockedMs) {
+            on = err > from - 0.04f;
+            from = err;
+            since = now;
+        }
+        return on;
+    }
+};
 
 // stand_heading_deg: a standing copy's heading is touched only when it is more than `minDeg` off its target, and then
 // until it is within 1 degree (a heading set every frame for any tiny difference also kept TASK_JUMP from taking, jump

@@ -1532,8 +1532,7 @@ mod handover {
         for (seed, loss) in [(1, 0.0), (2, 0.10), (3, 0.10)] {
             let xs = [0.0, 5.0];
             let (mut w, ids, car) = setup(Conditions::bad(loss), seed, &xs);
-            w.core.cfg.jacking = true; // cars go from hand to hand
-            let (a, b) = (ids[0], ids[1]);
+                let (a, b) = (ids[0], ids[1]);
             let (ida, idb) = (w.id(a), w.id(b));
             w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
             assert_eq!(w.core.vehicle_owner(car), Some((ida, 0)));
@@ -1603,7 +1602,6 @@ mod handover {
         // for A's wheel, then says it sits there. The seat is refused as taken, and the car stays A's.
         let xs = [0.0, 3.0];
         let (mut w, ids, car) = setup(Conditions::PERFECT, 1, &xs);
-        w.core.cfg.jacking = true; // cars go from hand to hand
         let (a, b) = (ids[0], ids[1]);
         let (ida, idb) = (w.id(a), w.id(b));
         w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
@@ -1673,7 +1671,6 @@ mod handover {
         // sits at the wheel (and in a rear seat). The server believes neither; once B stands next to it, it does.
         let far = [0.0, 500.0];
         let (mut w, ids, car) = setup(Conditions::PERFECT, 1, &far);
-        w.core.cfg.jacking = true; // cars go from hand to hand
         let (a, b) = (ids[0], ids[1]);
         let (ida, idb) = (w.id(a), w.id(b));
         w.run(500, |w| tick(w, &ids, &far, car, 1.0, &[]));
@@ -1797,7 +1794,6 @@ mod handover {
     fn a_new_owner_that_sends_nothing_for_2_s_loses_the_car() {
         let xs = [0.0, 4.0, 30.0];
         let (mut w, ids, car) = setup(Conditions::PERFECT, 1, &xs);
-        w.core.cfg.jacking = true; // cars go from hand to hand
         let (a, b, c) = (ids[0], ids[1], ids[2]);
         let (ida, idb, idc) = (w.id(a), w.id(b), w.id(c));
         w.run(500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
@@ -2205,47 +2201,30 @@ mod handover {
     }
 
     #[test]
-    fn a_players_car_is_never_anothers_to_drive_unless_lent() {
+    fn the_wheel_is_its_drivers_while_they_sit_there_and_anyones_after() {
         let xs = [0.0, 4.0];
         let (mut w, ids, car) = setup(Conditions::PERFECT, 9, &xs);
         let (a, b) = (ids[0], ids[1]);
         let (ida, idb) = (w.id(a), w.id(b));
         w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(car, -1));
         w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
-        // A parks it and steps out: B may ride along, not drive, asked for or just said.
-        w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(0, 0));
-        w.cl[a].request_seat(car, -1, false);
-        w.run(1000, |w| tick(w, &ids, &xs, car, 1.0, &[]));
-        assert_eq!(w.core.seat_holder(car, -1), None);
+        // A drives: B gets a seat beside, never the wheel, asked for, pulled for or just said.
         w.cl[b].request_seat(car, -1, true);
-        w.run(500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
-        assert_eq!(w.cl[b].refused_seats, vec![(car, -1, ida, blob::SEAT_TAKEN)]);
-        w.cl[b].set_node(idb, NODE_VEHICLE, vehicle(car, -1));
-        w.run(500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
-        assert_eq!(w.core.seat_holder(car, -1), None);
+        w.cl[b].request_seat_jack(car, -1);
         w.cl[b].request_seat(car, 0, true);
         w.run(500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
-        assert_eq!(w.core.seat_holder(car, 0), Some(idb));
-        w.cl[b].request_seat(car, 0, false);
-        w.run(500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
-        // A sits beside: B may drive; the car stays A's.
-        w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(car, 0));
-        w.cl[b].set_node(idb, NODE_VEHICLE, vehicle(0, 0));
-        w.run(500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
         w.cl[b].set_node(idb, NODE_VEHICLE, vehicle(car, -1));
         w.run(500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
-        assert_eq!(w.core.seat_holder(car, -1), Some(idb), "{:?}", w.core.log);
-        w.cl[b].set_node(idb, NODE_VEHICLE, vehicle(0, 0));
+        assert_eq!(w.cl[b].refused_seats, vec![(car, -1, ida, blob::SEAT_TAKEN); 2]);
+        assert_eq!((w.core.seat_holder(car, -1), w.core.seat_holder(car, 0)), (Some(ida), Some(idb)));
+        assert!(w.cl[a].jacked.is_empty());
+        // A steps out: B may drive it, as any car.
         w.cl[a].set_node(ida, NODE_VEHICLE, vehicle(0, 0));
         w.run(500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
         w.cl[b].request_seat(car, -1, true);
         w.run(500, |w| tick(w, &ids, &xs, car, 1.0, &[]));
-        assert_eq!(w.cl[b].refused_seats.len(), 2, "still A's");
-        // A leaves the server: anyone's.
-        w.core.drop_player(ida, "left");
-        w.cl[b].request_seat(car, -1, true);
-        w.run(500, |w| tick(w, &[b], &xs[1..], car, 1.0, &[]));
-        assert_eq!(w.cl[b].refused_seats.len(), 2, "{:?}", w.core.log);
+        assert_eq!(w.core.seat_holder(car, -1), Some(idb), "{:?}", w.core.log);
+        assert_eq!(w.cl[b].refused_seats.len(), 2);
     }
 
     #[test]

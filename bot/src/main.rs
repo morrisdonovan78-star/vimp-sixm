@@ -54,6 +54,10 @@ struct Cfg {
     /// --fighter: stands where a fight puts it (battles:park, battles:round), is hurt by hits and dies of them.
     fighter: bool,
     delay: f32,
+    /// --lag, --jitter (ms), --loss (%): what each datagram of a bot has to come through.
+    lag: u32,
+    jitter: u32,
+    loss: u32,
     offset: [f32; 2],
     /// Replay mode: one bot that plays a client's recording (record=1, vimp-rec-<name>.csv), in a loop.
     replay: Option<String>,
@@ -131,6 +135,9 @@ fn parse_cfg(mut a: impl Iterator<Item = String>) -> Cfg {
         take: false,
         fighter: false,
         delay: 3.0,
+        lag: 0,
+        jitter: 0,
+        loss: 0,
         offset: [1.5, 0.0],
         replay: None,
         names: Vec::new(),
@@ -235,6 +242,9 @@ fn parse_cfg(mut a: impl Iterator<Item = String>) -> Cfg {
                 c.count = 1;
             }
             "--delay" => c.delay = v.parse().unwrap_or_else(|_| usage()),
+            "--lag" => c.lag = v.parse().unwrap_or_else(|_| usage()),
+            "--jitter" => c.jitter = v.parse().unwrap_or_else(|_| usage()),
+            "--loss" => c.loss = v.parse().unwrap_or_else(|_| usage()),
             "--offset" => {
                 let p: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
                 if p.len() != 2 {
@@ -506,6 +516,7 @@ fn scenario_args() -> Option<scenario::Scenario> {
         jitter: 0,
         loss: 0,
         truth: None,
+        ground: None,
     };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -523,6 +534,7 @@ fn scenario_args() -> Option<scenario::Scenario> {
             "--jitter" => s.jitter = v.parse().unwrap_or_else(|_| usage()),
             "--loss" => s.loss = v.parse().unwrap_or_else(|_| usage()),
             "--truth" => s.truth = Some(v),
+            "--ground" => s.ground = Some(v),
             "--car-model" => s.car_model = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),
             "--model" => s.ped_model = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),
             _ => usage(),
@@ -619,6 +631,11 @@ fn main() {
     let (mut fighter_hp, mut fighter_died) = (100i32, 0u64);
     let mut car_told = std::collections::HashMap::new();
     let mut ghost_gun: Option<u16> = None;
+    let mut late: Vec<(u64, usize, Vec<u8>)> = Vec::new();
+    let mut dice = 0x2545_F491u32;
+    // What the ghost does as it walks (its MOTION node, jumps and placings): said when its poses get there.
+    let mut ghost_motion: Option<u16> = None;
+    let mut ghost_does: std::collections::VecDeque<(u32, u8, Vec<u8>)> = std::collections::VecDeque::new();
     let (mut ball_gone, mut ball_asked) = (0u32, 0u32);
     let period = Duration::from_millis(1000 / SEND_HZ);
     let mut next_send = Instant::now();
@@ -688,7 +705,22 @@ fn main() {
                         b.cl.set_node(id, NODE_WEAPON, d);
                     }
                 }
-                for (net, _, event, mut data) in heard {
+                let late = (c.delay * 1000.0) as u32;
+                if let Some((v, mut d)) = b.cl.remotes.get(&g).and_then(|r| r.nodes.get(&vimp_proto::NODE_MOTION)).cloned() {
+                    if ghost_motion != Some(v) {
+                        ghost_motion = Some(v);
+                        let t = vimp_proto::read_motion_time(&d).or(b.cl.server_now(now)).unwrap_or(0).wrapping_add(late);
+                        if d.len() >= 9 {
+                            d[5..9].copy_from_slice(&t.to_le_bytes());
+                        }
+                        ghost_does.push_back((t, 0, d));
+                    }
+                }
+                for (net, t, event, mut data) in heard {
+                    if net == g && (event == EVENT_JUMP || event == vimp_proto::EVENT_TELEPORT) {
+                        ghost_does.push_back((t.wrapping_add(late), event, data));
+                        continue;
+                    }
                     // Someone takes the ghost's ball: they have it, and it is said so; it is followed no further.
                     if event == vimp_proto::EVENT_TAKE && data.len() == 6 && u16::from_le_bytes([data[0], data[1]]) == id {
                         let seq = u32::from_le_bytes(data[2..6].try_into().unwrap());
@@ -732,6 +764,15 @@ fn main() {
                         let v = f32::from_le_bytes(data[k..k + 4].try_into().unwrap()) + o;
                         data[k..k + 4].copy_from_slice(&v.to_le_bytes());
                     }
+                    b.cl.event(id, event, data, now);
+                }
+            }
+            while let (Some(id), Some(t)) = (b.cl.id, b.cl.server_now(now)) {
+                let Some(k) = ghost_does.iter().position(|e| t.wrapping_sub(e.0) < 1 << 31) else { break };
+                let (_, event, data) = ghost_does.remove(k).unwrap();
+                if event == 0 {
+                    b.cl.set_node(id, vimp_proto::NODE_MOTION, data);
+                } else {
                     b.cl.event(id, event, data, now);
                 }
             }
@@ -1087,9 +1128,23 @@ fn main() {
                 }
             }
             for d in b.cl.tick(now) {
-                let _ = b.sock.send_to(&d, c.server);
+                if c.lag + c.jitter + c.loss == 0 {
+                    let _ = b.sock.send_to(&d, c.server);
+                    continue;
+                }
+                dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                if (dice >> 16) % 100 >= c.loss {
+                    late.push((now + (c.lag + (dice >> 8) % (c.jitter + 1)) as u64, bi, d));
+                }
             }
         }
+        late.retain(|(at, bi, d)| {
+            if *at > now {
+                return true;
+            }
+            let _ = bots[*bi].sock.send_to(d, c.server);
+            false
+        });
         // A steady 20 a second: the next send is due a period after the last one was, not a period after this
         // round of work ended (that made it slower than 20 Hz, the slower the more bots).
         next_send += period;

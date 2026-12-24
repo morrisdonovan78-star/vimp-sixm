@@ -1747,7 +1747,7 @@ bool jackGuard(Ped me, uint64_t now) {
     if (in.valid())
         for (auto& [n, rm] : g_remotes)
             if (rm.kind == ENTITY_PLAYER && rm.spawned && rm.ped == in) who = n;
-    // Another player's car: we ride along, whoever sits where (no carjacking among players).
+    // Another player at the wheel: we ride along (no carjacking among players).
     if (!g_cfg.jackSync) {
         if (const uint16_t other = seat == -1 ? carOfOther(netOfVehicle(v)) : 0) who = other;
         if (!who) return false;

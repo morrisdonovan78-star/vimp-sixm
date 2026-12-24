@@ -155,6 +155,31 @@ static bool snapRules() {
         follow::State s;
         expect(stepAt(s, 9.0f, 4.0f, 1000).place, "9 m off was not placed at once");
     }
+    {
+        // Another level: under the platform its player stands on, over the ground he has dropped to, and a steep stair.
+        auto at = [&](float px, float pz, float cx, float cz, uint64_t ms, bool grounded, follow::State& s) {
+            follow::Target t{};
+            t.pos[0] = px, t.pos[2] = pz, t.gait = 1, t.vel[0] = 1.2f, t.grounded = grounded;
+            float cur[3] = {cx, 0, cz}, v[3] = {1.2f, 0, 0};
+            follow::Step last{};
+            for (uint64_t i = 0; i <= ms; i += 33) {
+                last = follow::step(follow::LEAD, k, s, t, cur, v, 50000 + s.levels * 10000 + i);
+                if (last.place) break;
+            }
+            return last;
+        };
+        follow::State a, b, c, d;
+        follow::Step o = at(1.0f, 8.7f, 0, 5.8f, 600, true, a);
+        expect(o.place && o.placePos[2] == 8.7f, "2.9 m under its player: not put up to him");
+        o = at(1.0f, 5.8f, 0, 8.7f, 600, true, b);
+        expect(o.place && o.placePos[2] == 8.7f && o.placePos[0] == 1.0f, "2.9 m over its player: not put past the edge at its own height");
+        o = at(1.0f, 5.8f, 1.0f, 8.7f, 600, true, b);
+        expect(o.place && o.placePos[2] == 5.8f, "still up there: not put down");
+        o = at(1.0f, 6.8f, 0, 5.8f, 900, true, c);
+        expect(!o.place, "placed on a stair that is only steep");
+        o = at(1.0f, 8.7f, 0, 5.8f, 900, false, d);
+        expect(!o.place, "placed while its player jumps or falls");
+    }
     std::printf("  snap rules: %s\n", ok ? "ok" : "FAILED");
     return ok;
 }
@@ -571,6 +596,31 @@ int main(int argc, char** argv) {
         float nan[3] = {NAN, 0, 5};
         fine = fine && !follow::standConverge(cur, nan, 0.016f, out) && !follow::standConverge(cur, pose, 0.0f, out);
         std::printf("  %s stand converge: slow, dead band, finite\n", fine ? "ok  " : "FAIL");
+        ok = ok && fine;
+    }
+    {
+        // Somebody stands on its spot: left where it is, not pushed for ever; it goes on once its player or it moves.
+        follow::Blocked b;
+        float pose[3] = {0, 0, 0};
+        uint64_t t = 1000;
+        bool free = true, left = true;
+        float err = 1.0f;
+        for (int i = 0; i < 60; ++i, t += 33, err -= 0.012f) free = free && !b.step(pose, err, t);  // coming nearer
+        b = {};
+        for (int i = 0; i < 30; ++i, t += 33) b.step(pose, 0.5f + 0.01f * (i % 2), t);
+        for (int i = 0; i < 90; ++i, t += 33) left = left && b.step(pose, 0.5f + 0.01f * (i % 2), t);
+        const bool moved = !b.step(pose, 0.8f, t += 33);
+        for (int i = 0; i < 30; ++i, t += 33) b.step(pose, 0.8f, t);
+        const bool on = b.on;
+        pose[0] = 0.3f;
+        const bool again = !b.step(pose, 0.8f, t += 33);
+        float me[3] = {10, 10, 0}, at[3] = {11.5f, 10, 0}, spot[3] = {10.1f, 10.2f, 0};
+        bool side = follow::beside(me, at, spot) && std::fabs(spot[0] - 10.6f) < 0.01f && std::fabs(spot[1] - 10.0f) < 0.01f;
+        side = side && !follow::beside(me, at, spot);  // beside is not inside: it stays put
+        float far[3] = {10.9f, 10, 0}, up[3] = {10, 10, 3}, on2[3] = {10, 10, 0}, same[3] = {10, 10, 0};
+        side = side && !follow::beside(me, at, far) && !follow::beside(me, at, up) && follow::beside(me, same, on2) && on2[0] > 10.5f;
+        const bool fine = free && left && moved && on && again && side;
+        std::printf("  %s a copy whose spot is taken stands still\n", fine ? "ok  " : "FAIL");
         ok = ok && fine;
     }
     {

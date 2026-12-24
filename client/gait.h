@@ -39,6 +39,20 @@ inline float horizon(float speedMps, bool runHorizon) {
 }
 inline float renewWhenLeft(float horizonM, bool runHorizon) { return runHorizon ? kRenewPart * horizonM : 4.0f; }
 
+// SIX M: the pace (move blend ratio) that makes a copy go at a speed, measured in build 1.0.2.1 on the player's own model
+// (24-12-2026, dev command "pace": eleven copies side by side, the speed each settled at). The guess before gave a copy
+// 5.7 m/s for 4.2 and the full sprint, 7.2 m/s, for every player over 4.8: it ran past a player who runs 5.0, 2.6 m past
+// where he stopped, and was 7 m behind once he had turned round.
+inline float paceOf(float mps) {
+    static constexpr float T[][2] = {{0.60f, 1.3f}, {0.80f, 1.6f}, {1.00f, 1.8f}, {1.30f, 2.2f}, {1.60f, 3.1f}, {1.80f, 4.4f},
+                                     {2.00f, 5.7f}, {2.20f, 6.1f}, {2.40f, 6.4f}, {2.60f, 6.6f}, {3.00f, 7.2f}};
+    if (!(mps > 0.05f)) return 0.0f;
+    if (mps <= T[0][1]) return std::fmax(0.3f, T[0][0] * mps / T[0][1]);
+    for (int i = 1; i < 11; ++i)
+        if (mps <= T[i][1]) return T[i - 1][0] + (T[i][0] - T[i - 1][0]) * (mps - T[i - 1][1]) / (T[i][1] - T[i - 1][1]);
+    return 3.0f;
+}
+
 // The pace (move blend ratio) for a sprint's copy: at least a sprint's, while its player still goes at one (one that
 // brakes from a sprint is sent as a sprint to the end: its copy ran on at full pace, 4-5 m past the spot).
 inline float pace(float fromSpeed, uint8_t g, float speedMps = 99.0f) {

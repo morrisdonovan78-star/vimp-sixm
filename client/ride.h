@@ -34,4 +34,14 @@ inline void step(Angles& s, const float want[3], float yawRate, float dt) {
     s.have = true;
 }
 
+// What to turn at (rad/s) to follow a heading that turns at `yawRate`, `off` rad away: the car keeps its springs and its
+// wheels, which writing its angles takes from it (24-12-2026: every frame, it sat 0.20 m too low on wheels that stood).
+constexpr float kTurnPull = 8.0f;  // of what is off, a second
+constexpr float kTurnMax = 4.0f;
+
+inline float turn(float off, float yawRate) {
+    if (!std::isfinite(yawRate) || std::fabs(yawRate) > 3.0f) yawRate = 0.0f;
+    return std::clamp(yawRate + std::remainder(off, 6.2831853f) * kTurnPull, -kTurnMax, kTurnMax);
+}
+
 }  // namespace ride

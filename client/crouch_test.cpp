@@ -157,7 +157,7 @@ int main() {
         check(c.step(false, true, false, 0, t += 300, true, false), "head known, not low yet: still crouched before the check");
         check(!c.step(false, true, false, 0, t += 700, true, false), "head never went low: dropped");
         check(c.dropped == 1, "dropped once");
-        check(c.step(false, true, false, 0, t += 16, true, true), "the head low counts on its own");
+        check(!c.step(false, true, false, 0, t += 16, true, true) && c.step(false, true, false, 0, t += 1200, true, true), "the head low for over a second counts on its own");
         check(c.taps == 5, "taps counted");
     }
     {
@@ -222,6 +222,56 @@ int main() {
         bool up = true;
         for (int i = 0; i < 10; ++i) up = frame(0.70f, false, true, 6.0f);
         check(!up, "sprinting with the head up again stands it up");
+    }
+    {
+        // 24-12-2026: 1.03 m read while the world loaded, 0.67 m ever after: not crouched.
+        Head h;
+        uint64_t t = 1000;
+        for (int i = 0; i < 300; ++i) h.step(1.03f, true, t += 33);
+        bool low = false;
+        for (int i = 0; i < 300; ++i) low |= h.step(0.67f, true, t += 33);
+        check(!low, "a height nobody stands at teaches nothing");
+        // And a wrong one within reason: low with no tap is how it stands, after a while.
+        h.reset();
+        for (int i = 0; i < 300; ++i) h.step(0.88f, true, t += 33);
+        bool on = false, late = false;
+        for (int i = 0; i < 300; ++i) {
+            on |= h.step(0.55f, true, t += 33);
+            h.confirm(false, 0.55f, t);
+            if (i > 150) late |= h.on;
+        }
+        check(on && !late, "low for 4 s with no tap is standing");
+        // With the button it stays crouched for as long as it likes, and stands up again.
+        h.reset();
+        for (int i = 0; i < 60; ++i) h.step(0.67f, true, t += 33);
+        bool held = true;
+        for (int i = 0; i < 600; ++i) {
+            h.step(0.30f, true, t += 33);
+            h.confirm(true, 0.30f, t);
+            if (i > 10) held &= h.on;
+        }
+        check(held && !h.step(0.67f, true, t += 33), "crouched by the button: for as long as it likes");
+    }
+    {
+        // Bumped into: 24-12-2026, 11:00:07. Low for 0.6 s, up, low again: never crouched.
+        Head h;
+        crouch::Toggle c;
+        uint64_t t = 1000;
+        auto frame = [&](float off) {
+            t += 33;
+            const bool low = h.step(off, true, t);
+            return c.step(false, true, false, 0, t, h.have && (h.upright || low), low);
+        };
+        for (int i = 0; i < 60; ++i) frame(0.67f);
+        bool any = false;
+        for (int k = 0; k < 4; ++k) {
+            for (int i = 0; i < 20; ++i) any |= frame(0.25f);
+            for (int i = 0; i < 4; ++i) any |= frame(0.60f);
+        }
+        check(!any, "a stumble is not a crouch");
+        bool late = false;
+        for (int i = 0; i < 60; ++i) late = frame(0.25f);
+        check(late, "low for good with no tap still counts");
     }
     std::printf("crouch_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

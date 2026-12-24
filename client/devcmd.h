@@ -206,7 +206,13 @@ inline void step(Ped me, uint64_t now) {
         std::sscanf(line.c_str(), "%*s %x %x %f %f %x %x %x", &g_anim.dict, &g_anim.clip, &g_anim.phase, &g_anim.rate, &g_anim.flags, &g_anim.task, &g_anim.filter);
         g_anim.until = now + 3000;
     }
+    else if (w == "ride") g_rideMode = static_cast<int>(a);  // 0 as released, 1 angles and height, 2 turned on its springs
+    else if (w == "trim") g_cfg.trimMaxM = a / 1000.0f;  // mm a step (trim_max_m)
+    else if (w == "feet") g_devFeet = a != 0;
+    else if (w == "setoff") g_setOff = static_cast<int>(a);
+    else if (w == "pace") g_devPaceAt = a != 0 ? now : 0;  // copies named P<pace x 100> walk off at that pace, speeds logged
     else if (w == "hold") g_devHold = a != 0;
+    else if (w == "shove") g_noBlocked = a != 0;  // 1: a copy whose spot is taken is pushed for ever, as released
     else if (w == "take" || w == "give" || w == "draw") {  // take: as a ball picked up; give, draw: its two halves
         unsigned h = 0;
         std::sscanf(line.c_str(), "%*s %x", &h);
