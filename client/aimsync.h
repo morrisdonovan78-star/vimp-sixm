@@ -65,10 +65,20 @@ bool weaponTask(Ped ped, uint32_t mode, const float at[3], int32_t durationMs, u
     }
 }
 
+bool steers(Ped p);
+// Walks to a thing (an unseen marker ahead of its player, moved every frame) while it aims at a point: 11 cells.
+bool walkAimTo(Ped ped, Entity mark, const float at[3], float blend) {
+    __try {
+        vh::invoke<void>(0x48C6231AFB8FE7CDull, ped, mark, vec(at[0], at[1], at[2]), blend, 0.5f, 0, 16, static_cast<Hash>(0));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 bool walkAimTask(Ped ped, const float goal[3], const float at[3], float blend) {
     if (!g_haveWalkAim) return false;
     __try {
-        // Cells 7 to 10: stop radius 0.5, then 0s (no firing), as ReVIved-MP's runner measured it.
+        // Cells 7 to 10: stop radius 0.5, then 0s (no firing), as ReVIved-MP's runner measured it. The second int is ORed
+        // into the task's switches (game+0x44E6030, task +0x280): 16 walks straight there (game+0x4B5CCD4), without it
+        // along a planned route, which it stood still for each time the goal had moved.
         vh::invoke<void>(kGoToWhileAiming, ped, vec(goal[0], goal[1], goal[2]), vec(at[0], at[1], at[2]), blend, 0.5f, 0, 0,
                          static_cast<Hash>(0), Entity{});
         return true;
@@ -171,6 +181,168 @@ bool shot(uint16_t id, Remote& rm, const float at[3], uint64_t now) {
     return true;
 }
 
+bool guardedThink(Ped p);
+// The block a ped's movement is kept in (game+0x4D9F7C0; +0x1540 the wanted way, +0x1550 the wanted blend ratio).
+uint64_t motionOf(Ped p) { return pedId(p) ? wsync::call1(0x4D9F7C0, pedId(p)) : 0; }
+bool writeStick(uint64_t m, float mbr, const float world[4], const float local[4], const float face[4]) {
+    __try {
+        // Only what is wanted, as a stick does. The way (+0x1318) and pace (+0x14A0) it has now are the game's: at a full
+        // stick turned about it brakes, turns its way and is back at full pace in 0.3 s. Written too, that turn was lost.
+        *reinterpret_cast<float*>(m + 0x14D0) = mbr;
+        // How fast each of them turns: a player's are 0.5 (a copy's went from 0.08 to 4).
+        for (uint32_t at : {0x1514u, 0x1534u, 0x1554u}) *reinterpret_cast<float*>(m + at) = 0.5f;
+        std::memcpy(reinterpret_cast<void*>(m + 0x1500), face, 16);
+        std::memcpy(reinterpret_cast<void*>(m + 0x1520), world, 16);
+        std::memcpy(reinterpret_cast<void*>(m + 0x1540), local, 16);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// Moves a person a little without ending its walk. SET_ENTITY_COORDS on a person is the game's plain move (set its matrix,
+// game+0x5270110) followed by a reset that stops its legs; this is the plain move alone, under the lock the native takes.
+// A place is kept as the metres inside a 32 m tile, with the tile's two numbers in the fourth value.
+const GameFn kSetMatrix = {0x5270110, {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x44, 0x89, 0xCD, 0x44, 0x89, 0xC3}, "set matrix"};
+bool shiftKnown() {
+    static const bool known = [] {
+        const bool k = carFnsReady() && headMatches(g_carBase, kSetMatrix);
+        logf("aim: moving a person without stopping it: %s", k ? "ready" : "not this game's code, off");
+        return k;
+    }();
+    return known;
+}
+void shiftRaw(uint64_t e, const float* to) {
+    if (!scriptLock()) return;
+    __try {
+        alignas(32) float mt[16];
+        std::memcpy(mt, reinterpret_cast<const void*>(e + 0x40), 64);
+        const float tx = std::floor(to[0] / 32.0f), ty = std::floor(to[1] / 32.0f);
+        const int16_t tile[2] = {static_cast<int16_t>(tx), static_cast<int16_t>(ty)};
+        mt[12] = to[0] - tx * 32.0f, mt[13] = to[1] - ty * 32.0f;
+        std::memcpy(&mt[15], tile, 4);
+        reinterpret_cast<void (*)(uint64_t, float*, bool, bool, bool)>(g_carBase + kSetMatrix.rva)(e, mt, true, true, false);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    scriptUnlock();
+}
+bool shift(Ped p, float x, float y) {
+    const uint64_t e = resolveEntity(&p);
+    if (!shiftKnown() || !plausiblePtr(e)) return false;
+    const float to[2] = {x, y};
+    shiftRaw(e, to);
+    return true;
+}
+// An aiming copy that moves is steered (this game's block found, and not switched off).
+bool steers(Ped p) { return g_aimSteer && plausiblePtr(motionOf(p)); }
+// The marker an aiming copy walks to: an unseen thing that touches nothing, 12 m ahead of its player. An order to a point
+// kept turning the copy back to where that point was (it is refilled every frame), this one is followed as it moves.
+bool marker(AimMark& k, const float pose[3]) {
+    if (k.thing.valid()) {
+        if (ENTITY::DOES_ENTITY_EXIST(k.thing)) return true;
+        k.thing = Entity{};
+    }
+    if (k.ticket > 0) {
+        const int st = scriptPropResult(k.ticket, &k.thing);
+        if (!st) return false;
+        k.ticket = 0;
+        if (st < 0) ++k.tries;  // the next model
+        if (st > 0) ENTITY::SET_ENTITY_VISIBLE(k.thing, FALSE);
+        return st > 0;
+    }
+    // Any small thing will do: the pool cue, then a basketball, a volleyball, a tennis racket. Not every one loads everywhere.
+    static constexpr uint64_t kModels[] = {cuemath::kCueModel, 0x70B94FF95D5EF213ull, 0xFDC1F0FEA0040BD2ull, 0x45B51F114EA5ED55ull};
+    if (!k.ticket && k.tries < static_cast<int>(std::size(kModels))) k.ticket = askStandIn(kModels[k.tries], pose);
+    return false;
+}
+void dropMarker(Remote& rm) {
+    if (rm.aimMark.thing.valid()) deleteProp(rm.aimMark.thing);
+    rm.aimMark.thing = Entity{};
+}
+// Steers an aiming copy as online games do. It walks by itself, with its player's stick: the way over the ground and a
+// player's pace (1 a walk, 2 a run). What is missing to its player's place is closed a little every frame (a fifth of a
+// second's worth, 2.5 m/s at most), and it has its player's speed, which the move takes from it: without it its legs
+// slowed down at every move. Measured strafing about every 1.5 s: 0.18 m off, 0.36 m at most (released: 3 m, up to 8).
+// Returns how fast its legs should play (moverate.h; 0: leave them).
+float steer(Remote& rm, const float cur[3], const float pose[3], const float vel[3], uint64_t now) {
+    const float dx = pose[0] - cur[0], dy = pose[1] - cur[1], gap = std::hypot(dx, dy);
+    const uint64_t m = motionOf(rm.ped);
+    if (!plausiblePtr(m) || !rm.aimState.walking) return 0.0f;
+    const auto t = std::chrono::steady_clock::now();
+    const float dt = std::clamp(std::chrono::duration<float>(t - rm.aimShiftAt).count(), 0.0f, 0.05f);
+    rm.aimShiftAt = t;
+    if (shiftKnown()) {
+        if (gap > 0.03f) {
+            const float part = gap > 2.0f ? 1.0f : std::fmin(gap * 5.0f, 2.5f) * dt / gap;
+            const Vector3 was = vh::invoke<Vector3>(0x27306B56B7FA2D4Eull, rm.ped, 0);  // GET_ENTITY_VELOCITY
+            shift(rm.ped, cur[0] + dx * part, cur[1] + dy * part);
+            vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(vel[0], vel[1], was.z));  // SET_ENTITY_VELOCITY
+        }
+    } else if (gap > 1.5f) {
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(pose[0], pose[1], cur[2]), FALSE, FALSE, FALSE, -1.0f);
+        rm.aimWalkAt = 0;  // that ended its walk: given again
+        return 0.0f;
+    }
+    // Its player's stick, from the newest speed that came (0.1 s before it is drawn: about what a turn takes to show in it).
+    const float* nv = rm.samples.empty() ? vel : rm.samples.back().second.vel;
+    const float nsp = std::hypot(nv[0], nv[1]);
+    if (nsp > 0.5f) rm.aimFastAt = now, rm.aimDir[0] = nv[0] / nsp, rm.aimDir[1] = nv[1] / nsp;
+    // A turn passes through a moment of no speed with the stick held all along: its pace is the most of the last 0.4 s.
+    if (nsp >= rm.aimPeak || now - rm.aimPeakAt > 400) rm.aimPeak = nsp, rm.aimPeakAt = now;
+    const float mbr = now - rm.aimFastAt >= 150 ? 0.0f : rm.aimPeak > 2.3f ? 2.0f : 1.0f;
+    const float way = std::atan2(-rm.aimDir[0], rm.aimDir[1]);
+    TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO(rm.ped, mbr);
+    if (marker(rm.aimMark, pose)) {
+        rm.aimWalkGoal[0] = pose[0] - std::sin(way) * 12.0f, rm.aimWalkGoal[1] = pose[1] + std::cos(way) * 12.0f;
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.aimMark.thing, vec(rm.aimWalkGoal[0], rm.aimWalkGoal[1], pose[2]), FALSE, FALSE, FALSE, 0.0f);
+    }
+    if (mbr > 0) {
+        const float rel = std::remainder(way - ENTITY::GET_ENTITY_HEADING(rm.ped), 6.2831853f);
+        const float to = std::atan2(-(rm.aimState.was[0] - cur[0]), rm.aimState.was[1] - cur[1]);
+        const float f[4] = {0, 0, std::sin(to / 2), std::cos(to / 2)};
+        const float w[4] = {0, 0, std::sin(way / 2), std::cos(way / 2)}, l[4] = {0, 0, std::sin(rel / 2), std::cos(rel / 2)};
+        writeStick(m, mbr, w, l, f);
+    }
+    return 1.0f;
+}
+
+// Dev only: what a person's movement block says, 20 times a second: the way it goes and is wanted, its paces, where it goes.
+void stepLog(const char* who, Ped p) {
+    const uint64_t m = motionOf(p);
+    if (!plausiblePtr(m)) return;
+    float a[4] = {}, b[8] = {}, d = 0, wq[4] = {}, lq[4] = {};
+    readBytes(static_cast<uintptr_t>(m) + 0x1310, a, sizeof a);
+    readBytes(static_cast<uintptr_t>(m) + 0x1490, b, sizeof b);
+    readBytes(static_cast<uintptr_t>(m) + 0x14D0, &d, 4);
+    readBytes(static_cast<uintptr_t>(m) + 0x1540, lq, 16);
+    const Vector3 v = vh::invoke<Vector3>(0x27306B56B7FA2D4Eull, p, 0);
+    const float h = ENTITY::GET_ENTITY_HEADING(p);
+    // Its speed to its left (+) or right (-), and forward.
+    const float left = -v.x * std::cos(h) - v.y * std::sin(h), fwd = -v.x * std::sin(h) + v.y * std::cos(h);
+    logf("step %s: goes left %+.1f fwd %+.1f | way now %+.2f wanted %+.2f | pace wanted %.2f now %.2f, legs %.2f | %.2f %.2f %.2f %.2f %.2f %.2f %.2f", who, left, fwd,
+         a[2], 2 * std::atan2(lq[2], lq[3]), d, b[4], b[0], a[0], a[1], a[3], b[1], b[2], b[3], b[5]);
+}
+
+// Dev only (devcmd.h aimgap): how far an aiming copy is from where its player is drawn, along its way and beside it.
+void gapLog(Remote& rm, const float cur[3], const float pose[3], const float vel[3], uint64_t now) {
+    static uint64_t next = 0;
+    static int n = 0;
+    static float sum = 0, most = 0;
+    const float dx = cur[0] - pose[0], dy = cur[1] - pose[1], g = std::hypot(dx, dy);
+    ++n, sum += g, most = std::fmax(most, g);
+    if (now < next) return;
+    next = now + 200;
+    const float sp = std::hypot(vel[0], vel[1]);
+    logf("aimgap: his %.1f m/s, copy legs %.1f | off %.2f m now (%+.2f along his way), %.2f typical, %.2f most", sp, legSpeed(rm), g,
+         sp > 0.1f ? (dx * vel[0] + dy * vel[1]) / sp : 0.0f, sum / n, most);
+    n = 0, sum = most = 0;
+}
+
+// A copy thinks seldom, and a reload ordered between two thoughts began 1.2 s late: it is made to think
+// (FORCE_PED_AI_AND_ANIMATION_UPDATE) every frame until the reload plays.
+bool guardedThink(Ped p) {
+    __try {
+        vh::invoke<void>(0xEDB7D5E5DDF7BC7Full, p, FALSE, FALSE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // One frame of a copy on foot, after follow.h's step `o` and before its orders are given. true: the copy has an aim
 // order, so the walk order and the stand order of this frame must not be given (they would bring the weapon down).
 bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], const float pose[3], uint64_t now, const float vel[3],
@@ -182,12 +354,15 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
     }
     // Its player reloads (vimp.cpp plays EVENT_RELOAD): a standing copy's aim orders wait for its reload (aim.h).
     if (rm.reloadPed != rm.ped || rm.dead) rm.reloadAt = 0;
+    bool walkReload = false, reloadPlays = false;
     if (rm.reloadAt) {
         const uint64_t since = now - rm.reloadAt;
         const bool standing = rm.aimState.on ? !rm.aimState.walking : rm.follow.standing;
         bool reloading = false;
+        static bool thinkBroken = false;
+        guardedReloading(rm.ped, reloading);
+        if (!reloading && since < aim::kReloadCheckMs && !thinkBroken) thinkBroken = !guardedThink(rm.ped);
         if (since >= aim::kReloadCheckMs) {
-            guardedReloading(rm.ped, reloading);
             if (rm.reloadTook < 0) {
                 rm.reloadTook = reloading ? 1 : 0;
                 if (often(++g_n.reloads))
@@ -196,13 +371,39 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
             }
         }
         if (aim::reloadHolds(since, standing, reloading)) return rm.aimState.on;
-        rm.reloadAt = 0;
+        walkReload = !standing && g_haveWalkAim && aim::reloadHolds(since, true, reloading);
+        reloadPlays = walkReload && reloading;
+        // It stopped in the middle of it: the rest of it standing, once.
+        if (walkReload && rm.aimState.walking && rm.follow.standing) {
+            rm.aimState = aim::State{};
+            rm.aimWalkAt = 0;
+            rm.reloadAt = now;
+            polishsync::guardedReload(rm.ped, arm::normalize(rm.weapon));
+            return true;
+        }
+        if (!walkReload) {
+            rm.reloadAt = 0;
+            polishsync::reloadDone(rm);
+        }
     }
     aim::Input in;
     aim::inputFrom(arm::normalize(rm.weapon) != 0, rm.aiming, rm.aimAt, rm.aimAtWhen, rm.shotAt, rm.shotAtWhen, in);
     float at[3] = {};
     bool want = aim::resolvedAt(in, rm.aimPrev, rm.aimPrevWhen, now, g_cfg.aimExtrapMs, at);
     bool moving = !rm.follow.standing && g_haveWalkAim;
+    const bool steered = steers(rm.ped);
+    if (steered) {  // a change of way passes through a moment of standing still: not a stop
+        if (!rm.follow.standing) rm.aimMovedAt = now;
+        moving = g_haveWalkAim && rm.aimMovedAt && now - rm.aimMovedAt < 500;
+        if (rm.aiming) marker(rm.aimMark, pose);  // asked for as it raises its gun, there when it walks
+    }
+    if (walkReload && !want) {  // gun up, the way it goes: so it reloads as it walks
+        const float v = std::hypot(vel[0], vel[1]);
+        if (v > aim::kRunStillMps) {
+            want = true;
+            at[0] = pose[0] + vel[0] / v * 20.0f, at[1] = pose[1] + vel[1] / v * 20.0f, at[2] = pose[2] + 0.4f;
+        }
+    }
     if (want && !moving && !g_haveWeaponTask) want = false;  // standing needs the weapon task
     if (rm.aimCheckAt && now >= rm.aimCheckAt) {
         // Did the order take? The gun task's type is on while a copy aims (ReVIved-MP's a92-07).
@@ -253,6 +454,18 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
         bool stuck = since > 300 && legSpeed(rm) < 0.3f;
         walkOrder = !rm.aimWalkAt || stuck || aim::runOrderDue(cls, rm.aimWalkClass, cosA, left < 5.0f, since) ||
                     (since > 700 && std::fabs(aimMbr - rm.aimWalkMbr) > 0.25f);
+        // A new order would end the reload it plays as it walks: only when its way turns.
+        if (reloadPlays && rm.aimState.on && rm.aimState.walking && cosA > 0.85f && left > 2.0f) return true;
+    }
+    if (steered && moving && want) {
+        // The way its player goes; from then on steer() moves the goal along with it.
+        const float ax = sp > 0.5f ? vel[0] : rm.aimDir[0], ay = sp > 0.5f ? vel[1] : rm.aimDir[1], al = std::fmax(std::hypot(ax, ay), 0.1f);
+        farGoal = true;
+        cls = 1;
+        aimMbr = 1.0f;
+        wgoal[0] = pose[0] + ax / al * 12.0f, wgoal[1] = pose[1] + ay / al * 12.0f, wgoal[2] = pose[2];
+        const float left = std::hypot(rm.aimWalkGoal[0] - cur[0], rm.aimWalkGoal[1] - cur[1]);
+        walkOrder = !rm.aimWalkAt || left < 5.0f || !rm.aimState.walking;
     }
     bool wasOn = rm.aimState.on;
     // A walking aim order is renewed for a 20 degree turn of the aim after 6 frames; a standing one for ~3 degrees after 300 ms.
@@ -286,8 +499,8 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
             blend = aimMbr;
             rm.aimWalkGoal[0] = wgoal[0];
             rm.aimWalkGoal[1] = wgoal[1];
-            rm.aimWalkDir[0] = vel[0] / sp;
-            rm.aimWalkDir[1] = vel[1] / sp;
+            rm.aimWalkDir[0] = sp > 0.01f ? vel[0] / sp : 0.0f;
+            rm.aimWalkDir[1] = sp > 0.01f ? vel[1] / sp : 0.0f;
             rm.aimWalkClass = cls;
             rm.aimWalkMbr = aimMbr;
             rm.aimWalkAt = now;
@@ -296,7 +509,9 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
             break;
         }
         bb(id, "aim-walk", goal, blend);
-        bool ok = walkAimTask(rm.ped, goal, at, blend);
+        bool toMark = steered && farGoal && marker(rm.aimMark, pose);
+        if (toMark) ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.aimMark.thing, vec(goal[0], goal[1], goal[2]), FALSE, FALSE, FALSE, 0.0f);
+        bool ok = toMark ? walkAimTo(rm.ped, rm.aimMark.thing, at, blend) : walkAimTask(rm.ped, goal, at, blend);
         ++rm.sync.aimOrders;
         if (!ok) {
             ++g_n.failed;

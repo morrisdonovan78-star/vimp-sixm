@@ -123,10 +123,36 @@ inline void forget(uint16_t net) {
     g.remoteProps.erase(net);
 }
 
-// A copy's reload: TASK_RELOAD_WEAPON only. 0.3.5-beta.8 emptied the copy's clip first with SET_AMMO_IN_CLIP
+// The rounds in the magazine of the weapon in a ped's hand, and the weapon's inventory id (16 bytes). SET_AMMO_IN_CLIP
+// (game+0x4A8E1C0, read 2026-12-24) takes ped, a pointer to that id and a count, and does nothing for an id it does not
+// find; so the id must first have given a count through _GET_AMMO_IN_CLIP_BY_INVENTORY_UID. false: none, or faulted.
+inline bool guardedClip(Ped p, uint8_t guid[32], int& rounds) {
+    __try {
+        for (int which = 0; which < 2; ++which) {
+            std::memset(guid, 0, 32);
+            if (!vh::invoke<BOOL>(0xA71ADD9A96D61DDEull, p, guid, 0, which ? TRUE : FALSE)) continue;
+            uint64_t some = 0;
+            for (int i = 0; i < 16; ++i) some |= guid[i];
+            alignas(16) int out[4] = {-1, 0, 0, 0};
+            if (some && vh::invoke<BOOL>(0x767F0AE99870FF7Aull, p, out, guid) && out[0] >= 0 && out[0] < 10000) {
+                rounds = out[0];
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+inline bool guardedSetClip(Ped p, const uint8_t guid[32], int n) {
+    __try {
+        return vh::invoke<BOOL>(0x29A34B68232D56CBull, p, guid, n) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// A copy's reload: its magazine emptied (a full one plays no reload), then TASK_RELOAD_WEAPON. 0.3.5-beta.8 emptied the copy's clip first with SET_AMMO_IN_CLIP
 // (#323), but that native takes no weapon hash in GTA VI: its handler faulted while holding a lock of the game's, and
 // the game froze. If the copy still has rounds in its clip the game may play no reload; that is the price.
 // `weapon` is the held weapon reloadsync matched; false: faulted.
+// MAKE_PED_RELOAD is no help: it only sets a flag a player's own weapon control reads (game+0x4AA6150; false for a copy).
 inline bool guardedReload(Ped copy, uint32_t weapon) {
     if (!weapon) return false;
     __try {
@@ -143,6 +169,15 @@ inline uint32_t canonicalReloadWeapon(Ped ped, uint32_t raw) {
     return wsync::itemOfInfo(wsync::inventoryOf(pedId(ped)), hash);
 }
 
+// The reload is over: a magazine nothing filled again is as it was.
+inline void reloadDone(Remote& rm) {
+    alignas(16) uint8_t guid[32] = {};
+    int rounds = -1;
+    if (rm.reloadRounds > 0 && rm.ped.valid() && ENTITY::DOES_ENTITY_EXIST(rm.ped) && guardedClip(rm.ped, guid, rounds) && rounds == 0)
+        guardedSetClip(rm.ped, guid, rm.reloadRounds);
+    rm.reloadRounds = 0;
+}
+
 inline bool playReload(uint16_t net, Remote& rm, const std::vector<uint8_t>& data, int late) {
     ++g.reloadsRx;
     const uint32_t raw = reloadsync::decode(data.data(), data.size());
@@ -154,11 +189,22 @@ inline bool playReload(uint16_t net, Remote& rm, const std::vector<uint8_t>& dat
         held = canonicalReloadWeapon(rm.ped, sample);
     }
     const bool matches = reloadsync::mayPlay(late, ready, wanted, held);
-    const bool applied = matches && guardedReload(rm.ped, held);
+    alignas(16) uint8_t guid[32] = {};
+    int rounds = -1, left = -1;
+    // A walking copy gets no task (its next walk order would end it): aimsync.h has it walk with its gun up, and the
+    // game's gun task reloads an empty magazine by itself.
+    const bool walking = !(rm.aimState.on ? !rm.aimState.walking : rm.follow.standing);
+    bool emptied = false;
+    if (matches && guardedClip(rm.ped, guid, rounds) && rounds > 0) {
+        emptied = guardedSetClip(rm.ped, guid, 0);
+        guardedClip(rm.ped, guid, left);
+    }
+    const bool applied = matches && (walking && emptied ? true : guardedReload(rm.ped, held));
+    rm.reloadRounds = emptied ? rounds : 0;
     if (matches && !applied) ++g.errors;
     if (g.reloadsRx <= 16 || !(g.reloadsRx & (g.reloadsRx - 1)))
-        logf("reload: player %u: native=%s event=0x%08X held=0x%08X late=%dms", net,
-             applied ? "submitted" : matches ? "unavailable" : "skipped", raw, held, late);
+        logf("reload: player %u: native=%s event=0x%08X held=0x%08X late=%dms, magazine %d -> %d%s%s", net,
+             applied ? "submitted" : matches ? "unavailable" : "skipped", raw, held, late, rounds, left, emptied ? "" : " (not emptied)", walking ? ", walking" : "");
     return applied;
 }
 

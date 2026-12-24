@@ -709,7 +709,8 @@ fn main() {
                 if let Some((v, d)) = b.cl.remotes.get(&g).and_then(|r| r.nodes.get(&NODE_WEAPON)).cloned() {
                     if ghost_gun != Some(v) {
                         ghost_gun = Some(v);
-                        b.cl.set_node(id, NODE_WEAPON, d);
+                        let t = b.cl.server_now(now).unwrap_or(0).wrapping_add((c.delay * 1000.0) as u32);
+                        ghost_does.push_back((t, 255, d));
                     }
                 }
                 let late = (c.delay * 1000.0) as u32;
@@ -725,6 +726,17 @@ fn main() {
                 }
                 for (net, t, event, mut data) in heard {
                     if net == g && (event == EVENT_JUMP || event == vimp_proto::EVENT_TELEPORT) {
+                        ghost_does.push_back((t.wrapping_add(late), event, data));
+                        continue;
+                    }
+                    // Its shots (beside where they went), reloads and blows, at their time.
+                    if net == g && (event == vimp_proto::EVENT_SHOOT || event == vimp_proto::EVENT_RELOAD || event == vimp_proto::EVENT_MELEE) {
+                        if event == vimp_proto::EVENT_SHOOT && data.len() >= 12 {
+                            for (i, o) in c.offset.iter().enumerate() {
+                                let v = f32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap()) + o;
+                                data[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
                         ghost_does.push_back((t.wrapping_add(late), event, data));
                         continue;
                     }
@@ -779,6 +791,8 @@ fn main() {
                 let (_, event, data) = ghost_does.remove(k).unwrap();
                 if event == 0 {
                     b.cl.set_node(id, vimp_proto::NODE_MOTION, data);
+                } else if event == 255 {
+                    b.cl.set_node(id, NODE_WEAPON, data);
                 } else {
                     b.cl.event(id, event, data, now);
                 }

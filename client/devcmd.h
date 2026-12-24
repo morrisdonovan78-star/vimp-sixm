@@ -220,6 +220,7 @@ inline void step(Ped me, uint64_t now) {
         g_anim.until = now + 3000;
     }
     else if (w == "ride") g_rideMode = static_cast<int>(a);  // 0 as released, 1 angles and height, 2 turned on its springs
+    else if (w == "stick") g_aimSteer = a != 0, g_aimGapLog = true;
     else if (w == "trim") g_cfg.trimMaxM = a / 1000.0f;  // mm a step (trim_max_m)
     else if (w == "feet") g_devFeet = a != 0;
     else if (w == "setoff") g_setOff = static_cast<int>(a);

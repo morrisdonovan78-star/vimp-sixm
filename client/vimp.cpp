@@ -29,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <chrono>
 #include <unordered_set>
 #include <vector>
 
@@ -1411,6 +1412,11 @@ struct SyncCounts {
 
 uint64_t g_playerOccurrences = 0;  // independent of clock granularity and reused network IDs
 
+// aimsync.h marker: an unseen thing of ours (the thing, its making, models the game would not make).
+struct AimMark {
+    Entity thing{};
+    int ticket = 0, tries = 0;
+};
 struct Remote {
     player_spawn::Stamp playerSpawn;
     std::optional<uint32_t> playerBaselineAt;
@@ -1504,12 +1510,20 @@ struct Remote {
     uint64_t lastShot = 0;
     Ped reloadPed{};          // only the copy that accepted the reload may hold its aim
     uint64_t reloadAt = 0;     // its player's reload was played on it then (aim.h reloadHolds; 0: none going)
+    int reloadRounds = 0;      // what its magazine held before it was emptied for that (0: not emptied)
     int8_t reloadTook = -1;    // 400 ms on: whether its copy reloads (the log)
     int shotsLogged = 0;
     float shotAt[3] = {};      // where its last shot went and when (aimsync.h: the copy keeps its weapon up at it)
     uint64_t shotAtWhen = 0;
     aim::State aimState;       // aim_sync: the aim order its ped has, for ped aimPed
     Ped aimPed;
+    uint64_t aimFastAt = 0;    // aimsync.h steer: when its player last moved at a walk or faster
+    float aimDir[2] = {1, 0};  // ... and its player's
+    std::chrono::steady_clock::time_point aimShiftAt{};
+    AimMark aimMark;  // aimsync.h: what it walks to while it aims
+    float aimPeak = 0;         // its player's most speed of the last 0.4 s
+    uint64_t aimPeakAt = 0;
+    uint64_t aimMovedAt = 0;   // aimsync.h: when its player last moved
     uint64_t aimCheckAt = 0;   // when to look whether the gun task took
     int jumpWay = -1;          // the way of the jump playing now
     float jumpSpeed = 0;
@@ -2577,6 +2591,8 @@ void onWantedNode(uint16_t net, const std::vector<uint8_t>& d);
 namespace polishsync {
 constexpr uint8_t EVENT_RELOAD = 8;
 bool playReload(uint16_t net, Remote& rm, const std::vector<uint8_t>& data, int late);
+void reloadDone(Remote& rm);
+bool guardedReload(Ped copy, uint32_t weapon);
 void reset();
 void forget(uint16_t net);
 void onEvent(uint16_t net, uint8_t ev, const std::vector<uint8_t>& d);
@@ -4263,8 +4279,10 @@ void dropBlip(Remote& rm) {
     rm.blipPed = Ped{};
 }
 
+namespace aimsync { void dropMarker(Remote& rm); }
 void deletePed(Remote& rm) {
     dropBlip(rm);
+    aimsync::dropMarker(rm);
     if (!rm.spawned) return;
     if (ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         ENTITY::SET_ENTITY_AS_MISSION_ENTITY(rm.ped, TRUE, TRUE);
@@ -5834,6 +5852,11 @@ namespace {
 #include "sports.h"
 #include "weaponsync.h"
 #include "outfitsync.h"
+bool g_aimSteer = true;  // aimsync.h steer (devcmd.h stick 0 switches it off)
+int scriptPropResult(int ticket, Entity* out);
+int askStandIn(uint64_t model, const float pos[3]);
+void deleteProp(Object o);
+bool g_aimGapLog = false;  // devcmd.h: gapLog
 #include "aimsync.h"
 #include "combatsync.h"
 #include "blipnames.h"
@@ -6581,6 +6604,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     // ahead). With its player's speed alone the copy walked aiming at 1.0-1.1 m/s against 1.4, fell 5 m behind in a
     // 25 m walk and was placed (synctest 19-12, aim lane, 30 placings). The orders themselves keep their class's blend.
     bool aimHolds = aimsync::frame(id, rm, o, curA, p.pos, now, p.vel, straightMbr);
+    if (aimHolds && g_aimSteer)
+        if (const float rate = aimsync::steer(rm, curA, p.pos, p.vel, now); rate > 0) moverate::set(rm.ped, rate);
+    if (static uint64_t stepAt = 0; g_aimGapLog && rm.aiming && now >= stepAt) stepAt = now + 50, aimsync::stepLog("me", PLAYER::PLAYER_PED_ID()), aimsync::stepLog("he", rm.ped);
+    if (g_aimGapLog && rm.aiming) aimsync::gapLog(rm, curA, p.pos, p.vel, now);
     // stop_ahead: its player's newest pose has stopped (drawn ~0.1 s later here): one go-straight order to that spot,
     // which the copy slows down for, and no other walk order until it stands or its player moves again.
     bool stopping = false;
