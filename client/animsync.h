@@ -1742,10 +1742,19 @@ bool jackGuard(Ped me, uint64_t now) {
         g_jack = JackTry{};  // our jack of this seat was refused after it: the old way now
     if (g_jack.veh == v && g_jack.seat == seat && now - g_jack.at < 5000) return false;  // this try is handled
     Entity in = pedInSeat(v, seat);
-    if (!in.valid() || in == me) return false;
+    if (in == me) return false;
     uint16_t who = 0;
-    for (auto& [n, rm] : g_remotes)
-        if (rm.kind == ENTITY_PLAYER && rm.spawned && rm.ped == in) who = n;
+    if (in.valid())
+        for (auto& [n, rm] : g_remotes)
+            if (rm.kind == ENTITY_PLAYER && rm.spawned && rm.ped == in) who = n;
+    // Another player's car: we ride along, whoever sits where (no carjacking among players).
+    if (!g_cfg.jackSync) {
+        if (const uint16_t other = seat == -1 ? carOfOther(netOfVehicle(v)) : 0) who = other;
+        if (!who) return false;
+        g_jack = JackTry{v, seat, now};
+        if (!passenger::rideInstead(me, v, who, now) && pedOrdersOk(me)) TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
+        return true;
+    }
     if (!who) return false;  // a ped of the game's: the game's own way
     g_jack = JackTry{v, seat, now};
     // jack_sync: the server is asked for the seat as a jack and the game pulls the copy out, as it does to anyone;

@@ -264,7 +264,7 @@ struct Settings {
     bool carControlsSend = true;             // ours read and sent (off only if reading them is too slow)
     std::string pad;                         // pad=: which controller this game sees (pads.h); empty: all
     bool jackGuard = true;                   // jack_guard=0: our ped may pull another player out of a seat
-    bool jackSync = true;                    // jack_sync=0: the jack guard sends us to a free seat (the old way)
+    bool jackSync = false;                   // jack_sync=0: the jack guard sends us to a free seat (the old way)
     int jackedLeave = 0;                     // jacked_leave: TASK_LEAVE_VEHICLE's flags when another player takes our seat
     // Ported from other projects (pendingguard.h).
     int pendingGuard = 1;                    // pending_guard: 0 off, 1 on, 2 (watch) look and log only
@@ -1169,7 +1169,7 @@ void loadSettings() {
     }
     g_cfg.pad = iniString("pad", "");
     g_cfg.jackGuard = iniString("jack_guard", "1") != "0";
-    g_cfg.jackSync = iniString("jack_sync", "1") != "0";
+    g_cfg.jackSync = iniString("jack_sync", "0") != "0";
     g_cfg.jackedLeave = std::atoi(iniString("jacked_leave", "0").c_str());
     {
         std::string pg = iniString("pending_guard", "1");
@@ -1564,6 +1564,9 @@ struct Remote {
     uint64_t carAirSince = 0;             // car_air: off its wheels since (0: on them)
     int carBoat = -1;                     // car_air: its model is a boat (-1 not asked)
     int carAirN = 0;                      // frames its height followed its pose (for the log)
+    Entity through;  // the car that stood where ours was made: passed through until apart
+    oneworld::Glide glide;
+    float glidePrev[2] = {};
     bool carPlaced = false;
     ride::Angles ride;      // its angles while we sit in it (ride.h)
     uint32_t hitSeen = 0;   // the newest pose looked at for a hit (blend.h isHit)
@@ -2224,8 +2227,34 @@ bool g_srvPushes = false;    // ... and said it takes KIND_PUSH (a car no one dr
 struct VehInfo {
     uint16_t owner = 0, epoch = 0;   // owner 0: the server keeps it, still
     std::map<int8_t, uint16_t> seats;  // seat -> player
+    uint16_t whose = 0;                // the player who last drove it, as the server keeps it (Core::drives)
+    uint64_t toldAt = 0;               // ... when the server said so itself, refusing us its wheel
 };
 std::map<uint16_t, VehInfo> g_vehInfo;
+// `who` drives `net`: theirs from now on, the one before no one's.
+void drivesCar(uint16_t net, uint16_t who) {
+    if (!who) return;
+    VehInfo& vi = g_vehInfo[net];
+    if (vi.whose == who || (vi.whose && (vi.whose == static_cast<uint16_t>(g_myId) || g_remotes.count(vi.whose)))) return;
+    for (auto& [n, v] : g_vehInfo)
+        if (v.whose == who) v.whose = 0;
+    vi.whose = who;
+}
+// Another player's car, which we never drive (no carjacking among players): that player, or 0. Not while they sit in
+// another seat of it: who moves over lets us drive.
+uint16_t carOfOther(uint16_t net) {
+    auto f = g_vehInfo.find(net);
+    if (!net || f == g_vehInfo.end()) return 0;
+    const VehInfo& vi = f->second;
+    const uint16_t me = static_cast<uint16_t>(g_myId);
+    if (auto d = vi.seats.find(static_cast<int8_t>(-1)); d != vi.seats.end() && d->second && d->second != me) return d->second;
+    if (!vi.whose || vi.whose == me) return 0;
+    for (auto& [s, who] : vi.seats)
+        if (s >= 0 && who == vi.whose) return 0;
+    if (!g_remotes.count(vi.whose) && nowMs() - vi.toldAt > 10000) return 0;  // out of sight: the server knows
+    return vi.whose;
+}
+namespace passenger { bool rideInstead(Ped me, Vehicle v, uint16_t who, uint64_t now); }
 struct SeatAsk {
     uint16_t net = 0;
     int8_t seat = 0;
@@ -2485,6 +2514,12 @@ void onSeat(uint16_t net, int8_t seat, uint16_t player, uint8_t result, uint64_t
         const char* why = result == 1 ? "taken" : result == 2 ? "too far from it" : "no such vehicle";
         logf("seat: seat %d of vehicle %u refused: %s%s", seat, net, why,
              player ? (" (by #" + std::to_string(player) + ")").c_str() : "");
+        if (seat == -1 && result == 1 && player) {  // its driver, or whose car it is
+            for (auto& [n, v] : g_vehInfo)
+                if (v.whose == player) v.whose = 0;
+            g_vehInfo[net].whose = player;
+            g_vehInfo[net].toldAt = now;
+        }
         if (net == g_seatAsk.net && seat == g_seatAsk.seat) {
             g_seatAsk.refused = true;
             g_seatAsk.refusedAt = now;
@@ -2498,6 +2533,7 @@ void onSeat(uint16_t net, int8_t seat, uint16_t player, uint8_t result, uint64_t
                     mv.modelSent = false;
                     claimAnew(l);
                 }
+        if (seat == -1 && result == 1) return;  // seatStep: beside them instead, and says so
         char b[96];
         snprintf(b, sizeof b, "that seat is %s", why);
         kit::chatNote("seat", b, kit::kSun);
@@ -2505,6 +2541,7 @@ void onSeat(uint16_t net, int8_t seat, uint16_t player, uint8_t result, uint64_t
     }
     VehInfo& vi = g_vehInfo[net];
     if (player) vi.seats[seat] = player;
+    if (player && seat == -1) drivesCar(net, player);
     else vi.seats.erase(seat);
     logf("seat: vehicle %u seat %d: %s", net, seat, player ? ("#" + std::to_string(player)).c_str() : "free");
 }
@@ -2781,6 +2818,8 @@ void seatStep(Ped me, uint64_t now) {
             noteEnterStop("seatStep: the server refused the seat, we get out");
             logf("seat: refused after we sat down: getting out of vehicle %u", g_seatAsk.net);
         } else {
+            const uint16_t who = g_seatAsk.seat == -1 ? carOfOther(g_seatAsk.net) : 0;
+            if (who && asked.valid() && passenger::rideInstead(me, asked, who, now)) return;
             TASK::CLEAR_PED_TASKS(me, FALSE, FALSE);
             noteEnterStop("seatStep: the server refused the seat");
             logf("seat: refused: we stop getting into vehicle %u", g_seatAsk.net);
@@ -4383,6 +4422,7 @@ void setState(uint16_t id, Remote& rm, const std::string& st, uint64_t now) {
 // (two tries of 12 s each, 15:07 on 2026-12-10, with us 0.9 m away; ViceHook gives up after 300 ticks and our
 // script stands still meanwhile). Its own driver does not count.
 footprint::Body bodyOf(const float at[3], float heading, uint64_t model);
+Entity g_spotTakenBy;  // the car spotTaken last found there
 const char* spotTaken(uint16_t id, const float at[3], float heading) {
     auto near3 = [&](const Vector3& c) {
         float dx = c.x - at[0], dy = c.y - at[1], dz = c.z - at[2];
@@ -4396,7 +4436,10 @@ const char* spotTaken(uint16_t id, const float at[3], float heading) {
     // One of our own cars: after we joined again (a new session), the server may still hold our car under its old
     // id (kept, or handed to someone near) while we claim it anew; a copy of the old one would be made inside it.
     for (auto& [l, mv] : g_myVehicles)
-        if (ENTITY::DOES_ENTITY_EXIST(mv.veh) && near3(ENTITY::GET_ENTITY_COORDS(mv.veh, FALSE))) return "our own car is there";
+        if (ENTITY::DOES_ENTITY_EXIST(mv.veh) && near3(ENTITY::GET_ENTITY_COORDS(mv.veh, FALSE))) {
+            g_spotTakenBy = mv.veh;
+            return "our own car is there";
+        }
     for (auto& [oid, o] : g_remotes) {
         if (oid == id || !o.spawned || !ENTITY::DOES_ENTITY_EXIST(o.ped)) continue;
         if (o.kind == ENTITY_PLAYER && o.vehNet == id) continue;
@@ -4409,7 +4452,10 @@ const char* spotTaken(uint16_t id, const float at[3], float heading) {
                 return "another car is there";
             continue;
         }
-        if (near3(ENTITY::GET_ENTITY_COORDS(o.ped, FALSE))) return o.kind == ENTITY_VEHICLE ? "another car is there" : "a player stands there";
+        if (near3(ENTITY::GET_ENTITY_COORDS(o.ped, FALSE))) {
+            g_spotTakenBy = o.kind == ENTITY_VEHICLE ? o.ped : Entity{};
+            return o.kind == ENTITY_VEHICLE ? "another car is there" : "a player stands there";
+        }
     }
     return nullptr;
 }
@@ -4696,7 +4742,14 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
             // there": its owner's copy) and only came when its owner got in. A remote player's copy at the spot: the
             // car is made 4 m above it (out of the spot) and put at its pose on its first frame, where its body
             // pushes the copy aside. Our own ped, or a car, at the spot: still waited for.
-            if (std::strcmp(why, "a player stands there") != 0) {
+            // SIX M: a player sits in it, and another car stands on the spot: they were not seen at all until one of the
+            // two left. After a second it is made the same way, and the two pass through each other while they touch.
+            const bool car = std::strcmp(why, "our own car is there") == 0 || std::strcmp(why, "another car is there") == 0;
+            bool someone = false;
+            for (auto& [pid, pr] : g_remotes) someone = someone || (pr.kind == ENTITY_PLAYER && !pr.left && pr.vehNet == id);
+            const bool through = car && !shared && someone && rm.state.rfind("waiting", 0) == 0 && now - rm.stateSince >= 1000;
+            if (through) rm.through = g_spotTakenBy;
+            if (std::strcmp(why, "a player stands there") != 0 && !through) {
                 setState(id, rm, std::string("waiting: ") + why, now);
                 rm.nextSpawnTry = now + 1000;
                 return true;
@@ -4708,7 +4761,7 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
                 rm.nextSpawnTry = now + 1000;
                 return true;
             }
-            logf("vehicle %u: a player's copy stands where it goes: made 4 m above, then put in place", id);
+            logf("vehicle %u: %s stands where it goes: made 4 m above, then put in place", id, through ? "another car" : "a player's copy");
         }
         uint64_t model = rm.model;
         if (!newcars::room("a player's car copy")) {
@@ -4925,6 +4978,35 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     float poseSpeed = std::sqrt(p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]);
 
     bool snap = !rm.carPlaced || errH > g_cfg.carSnap || std::fabs(dz) > 3.0f;
+    if (rm.through.valid()) {  // made where another car stood (trySpawnVehicle)
+        bool touch = ENTITY::DOES_ENTITY_EXIST(rm.through) && rm.through != rm.ped;
+        if (touch) {
+            const Vector3 o = ENTITY::GET_ENTITY_COORDS(rm.through, FALSE);
+            touch = std::hypot(o.x - p.pos[0], o.y - p.pos[1]) < 6.0f;
+        }
+        if (touch) {
+            vh::invoke<void>(0x7DDC3C721FC840F9ull, rm.ped, rm.through, TRUE);  // SET_ENTITY_NO_COLLISION_ENTITY, this frame
+            vh::invoke<void>(0x7DDC3C721FC840F9ull, rm.through, rm.ped, TRUE);
+        } else rm.through = Entity{};
+    }
+    // SIX M: far off and asleep: along its path every frame (oneworld::Glide).
+    {
+        const Vector3 my = ENTITY::GET_ENTITY_COORDS(PLAYER::PLAYER_PED_ID(), FALSE);
+        const float away = std::hypot(p.pos[0] - my.x, p.pos[1] - my.y);
+        const float went = std::hypot(cur.x - rm.glidePrev[0], cur.y - rm.glidePrev[1]);
+        const float dt = rm.carPrevT && now > rm.carPrevT ? static_cast<float>(now - rm.carPrevT) / 1000.0f : 0.0f;
+        const float at[3] = {-dx, -dy, -dz};
+        const bool was = rm.glide.on;
+        if (!isBoat && !snap && rm.glide.step(away, poseSpeed, went, dt, at)) {
+            cur = vec(p.pos[0] + rm.glide.off[0], p.pos[1] + rm.glide.off[1], p.pos[2] + rm.glide.off[2]);
+            if (poseSpeed > 0.3f || errH > 0.3f) ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, cur, FALSE, FALSE, FALSE, -1.0f);
+            dx = p.pos[0] - cur.x, dy = p.pos[1] - cur.y, dz = p.pos[2] - cur.z;
+            err = std::sqrt(dx * dx + dy * dy + dz * dz), errH = std::sqrt(dx * dx + dy * dy);
+            rm.stuck.since = 0;
+        }
+        if (rm.glide.on != was) logf("car %u: %.0f m away: %s", id, away, was ? "its own physics again" : "asleep here: taken along its path");
+        rm.glidePrev[0] = cur.x, rm.glidePrev[1] = cur.y;
+    }
     // SIX M: something here is in its way: not pushed through it, but put past it when there is room.
     const bool stuck = !snap && !isBoat && rm.stuck.step(errH, poseSpeed, now);
     if (stuck && carPlaceFree(id, rm, p.pos)) snap = true;
@@ -5073,7 +5155,7 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     // SIX M: a copy that stands takes no velocity (its standing wheels hold it): it stayed where it was while its driver
     // backed up, and was put at its place every 4.5 m, three times in a row (synctest 23-12, car lane: 1.7 m off on
     // average, 7.9 at most). Woken and pushed off with its wheels turning until it goes: 0.2 m, 0.44 at most, never put.
-    if (!still && poseSpeed > 0.3f) {
+    if (!still && poseSpeed > 0.3f && !rm.glide.on) {
         const float own = haveOwnVel ? std::hypot(ownVel.x, ownVel.y) : 0.0f;
         if (own < 0.3f * poseSpeed) {
             const BOOL asleep = vh::invoke<BOOL>(0x5F09479E79B97520ull, rm.ped);  // IS_ENTITY_STATIC

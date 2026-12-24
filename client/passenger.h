@@ -31,6 +31,7 @@
 namespace passenger {
 
 constexpr float kReachM = 7.0f;
+inline bool inFront();
 
 // How G gets us in (the dev bench, paxtest.h, tries others): the game's walk and animation (TASK_ENTER_VEHICLE with
 // these flags, speed and timeout) or a warp into the seat (SET_PED_INTO_VEHICLE); waitDriver: a driver the server
@@ -38,7 +39,7 @@ constexpr float kReachM = 7.0f;
 struct EnterOpts {
     bool warp = false;
     int flags = 1;
-    float speed = 1.0f;
+    float speed = 2.0f;  // SIX M: at a jog, as the game's own way in (1: a stroll round the car, 6 s)
     int timeoutMs = 10000;
     bool waitDriver = false;
     // A car moving faster than this (m/s) is put into at once, not walked to (-1: never). 12-15 bench in VODKA, the bot's
@@ -57,6 +58,7 @@ struct State {
     paxleave::Leave leave;  // getting out, while leavingUntil is ahead of us
     bool sat = false, flagSet = false, saidOurs = false, saidKept = false;
     int putBack = 0, driversSeated = 0;
+    bool armed = false;  // the way-out button was let go since we set off: the press that gets us in is no order to get out
     int jackStops = 0;  // the guard: times we started pulling the driver out from our seat and were put back
     // enter_lock_door: the driver's door locked here while we get in past a player at the wheel, and how it was.
     Vehicle lockedCar;
@@ -157,7 +159,7 @@ uint16_t driverOther(Vehicle v) {
 
 // The seat we send in our VEHICLE node (sendStage2): while we ride by G, never the wheel another player holds.
 int reportSeat(Vehicle v, int seat) {
-    if (!g_cfg.passengerStay || seat != -1 || !g.car.valid() || v != g.car || g.seat < 0 || !driverOther(v)) return seat;
+    if (!g_cfg.passengerStay || seat != -1 || !g.car.valid() || v != g.car || g.seat < 0 || !(driverOther(v) || (!g_cfg.jackSync && carOfOther(netOfVehicle(v))))) return seat;
     if (!g.saidKept) {
         g.saidKept = true;
         logf("passenger: the game has us at the wheel #%u holds: seat %d sent, not the wheel", driverOther(v), g.seat);
@@ -207,8 +209,10 @@ Ped driverCopy(Vehicle v) {
     return r->second.ped;
 }
 
+void clearExclusive();
 void setExclusive(Vehicle v, Ped copy, uint64_t now) {
     bool same = g_exclusiveCar == v && g_exclusiveCopy == copy;
+    if (g_exclusiveCar.valid() && g_exclusiveCar != v) clearExclusive();
     __try {
         vh::invoke<void>(0xC46B9C49394640EDull, v, copy, 0);  // SET_VEHICLE_EXCLUSIVE_DRIVER
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -353,6 +357,14 @@ void cancelEnter(Ped me, const char* why) {
     logf("passenger: cancelled getting into vehicle %u (%s)", net, why);
 }
 
+// The way-out button, pressed after it was let go once since we set off for the seat.
+bool exitPressed(uint64_t now) {
+    static const Hash kExit = static_cast<Hash>(joaatName("INPUT_VEH_EXIT")), kIn = static_cast<Hash>(joaatName("INPUT_ENTER"));
+    const bool down = PAD::IS_CONTROL_PRESSED(0, kExit) || PAD::IS_CONTROL_JUST_PRESSED(0, kExit);
+    if (!down && !PAD::IS_CONTROL_PRESSED(0, kIn) && now - g.since > 400) g.armed = true;
+    return down && g.armed;
+}
+
 // passenger_stay: while we sit in the car we got in by G, in the seat we asked for.
 void stay(Ped me, uint64_t now) {
     // enter_lock_door: the door back as it was once we sit, give up, or after 12 s.
@@ -392,10 +404,18 @@ void stay(Ped me, uint64_t now) {
                 return;
             }
         }
-        static const Hash kExitInput = static_cast<Hash>(joaatName("INPUT_VEH_EXIT"));
-        if (!g.sat && exists && gameInFront() && !ui::g_typing && !ui::g_menuOpen &&
-            (PAD::IS_CONTROL_JUST_PRESSED(0, kExitInput) || PAD::IS_CONTROL_PRESSED(0, kExitInput))) {
+        if (!g.sat && exists && exitPressed(now) && gameInFront() && !ui::g_typing && !ui::g_menuOpen) {
             cancelEnter(me, "exit control");
+            return;
+        }
+        // The stick pushed on the way there: we changed our mind, as in the game's own way in.
+        static const Hash kLR = static_cast<Hash>(joaatName("INPUT_MOVE_LR")), kUD = static_cast<Hash>(joaatName("INPUT_MOVE_UD"));
+        static uint64_t pushedAt = 0;
+        if (g.sat || now - g.since < 500 || !inFront() || ui::g_typing || std::hypot(PAD::GET_CONTROL_NORMAL(0, kLR), PAD::GET_CONTROL_NORMAL(0, kUD)) < 0.6f) pushedAt = 0;
+        else if (!pushedAt) pushedAt = now;
+        else if (now - pushedAt > 250 && !vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE).valid()) {  // GET_VEHICLE_PED_IS_USING: not at the door yet
+            pushedAt = 0;
+            cancelEnter(me, "walked off");
             return;
         }
         // Not in it yet (still getting in, 12 s at most), or out of it: done.
@@ -414,9 +434,7 @@ void stay(Ped me, uint64_t now) {
         g.sat = true;
         logf("passenger: sitting in vehicle %u, seat %d", netOfVehicle(g.car), g.seat);
     }
-    static const Hash kExitInput = static_cast<Hash>(joaatName("INPUT_VEH_EXIT"));
-    if (g.seat >= 0 && g.leavingUntil <= now && gameInFront() && !ui::g_typing && !ui::g_menuOpen &&
-        (PAD::IS_CONTROL_JUST_PRESSED(0, kExitInput) || PAD::IS_CONTROL_PRESSED(0, kExitInput))) {
+    if (g.seat >= 0 && g.leavingUntil <= now && exitPressed(now) && gameInFront() && !ui::g_typing && !ui::g_menuOpen) {
         beginLeave(now, "exit control", false);
     }
     if (g.leavingUntil > now) return leaveStep(me, now);
@@ -425,8 +443,9 @@ void stay(Ped me, uint64_t now) {
     guard(me, now);
     uint16_t driver = driverOther(g.car);
     if (pedInSeat(g.car, -1) == me && pedInSeat(g.car, g.seat) != me) {
-        if (!seatFree(g.car, g.seat) || g.putBack >= 5) {
-            if (!driver) {
+        const bool theirs = !g_cfg.jackSync && carOfOther(netOfVehicle(g.car));
+        if (!seatFree(g.car, g.seat) || (g.putBack >= 5 && !theirs)) {
+            if (!driver && !theirs) {
                 logf("passenger: vehicle %u has no driver: the game put us at the wheel, we drive (%d put back before)", netOfVehicle(g.car),
                      g.putBack);
                 g.seat = -1;
@@ -478,6 +497,7 @@ void issue(Ped me, Vehicle v, int seat, const EnterOpts& o, uint64_t now) {
     g.car = v;
     g.seat = seat;
     g.since = now;
+    g.armed = false;
     g.leavingUntil = 0;
     g.leave = paxleave::Leave{};
     g.sat = false;
@@ -597,8 +617,119 @@ bool padHeld(Ped me, uint64_t now) {
     return !why;
 }
 
+// Another player's car: we get in beside them, or not at all.
+bool rideInstead(Ped me, Vehicle v, uint16_t who, uint64_t now) {
+    auto r = g_remotes.find(who);
+    const std::string name = r != g_remotes.end() && !r->second.name.empty() ? r->second.name : "#" + std::to_string(who);
+    std::string why;
+    const int seat = freeSeat(v, why);
+    if (seat < 0) {
+        noteEnterStop("another player's car, and it is full");
+        logf("passenger: vehicle %u is %s's: we do not get in (%s)", netOfVehicle(v), name.c_str(), why.c_str());
+        kit::chatNote("seat", "that is " + name + "'s car and it is full", kit::kSun);
+        return false;
+    }
+    if (g.car.valid() && g.car == v && !g.sat && now - g.since < 1200) return true;  // on our way there already
+    setFlag(me, true);
+    logf("passenger: vehicle %u is %s's: seat %d, not the wheel", netOfVehicle(v), name.c_str(), seat);
+    issue(me, v, seat, EnterOpts{}, now);
+    return true;
+}
+
+// The wheel of the other players' car nearest us is kept for them, on foot by it or riding in it, whatever key gets us
+// in: the game pulls no one out of a car whose only driver they are. And a pull that starts anyway, from any door, is
+// ended in the same frame: we sit beside them, they stay at the wheel.
+constexpr float kKeepM = 12.0f;
+// The enter button by their car is ours, not the game's: the game's own way in goes for the wheel from either side and
+// pulls them out, or does nothing when it may not. Told by the pad's Y and the F key (a disabled control reads as up).
+constexpr float kDoorM = 5.0f;
+bool nearestIsTheirs(Vehicle v, float d2, const Vector3& at) {
+    if (population::g.posAt < 0) return true;
+    uintptr_t best = 0;
+    for (uintptr_t p : poolEntries(2)) {
+        float x = 0, y = 0, z = 0;
+        if (!population::entityPos(p, x, y, z)) continue;
+        const float e2 = (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z);
+        if (e2 < d2 - 0.25f) d2 = e2, best = p;
+    }
+    Entity ref;
+    return !best || !clearworld::refOf(best, ref) || !ENTITY::DOES_ENTITY_EXIST(ref) || ref == v;
+}
+void ourDoor(Ped me, Vehicle v, uint16_t who, uint64_t now) {
+    static const Hash kEnter = static_cast<Hash>(joaatName("INPUT_ENTER"));
+    using PadFn = BOOL (*)(VhPad*);
+    static const PadFn pads = reinterpret_cast<PadFn>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "getPadState"));
+    static bool was = true;
+    VhPad p{};
+    const bool may = inFront() && !nui::focused() && !ui::g_typing && !ui::g_menuOpen;
+    const bool down = may && ((pads && pads(&p) && (p.buttons & 0x8000)) || (gameInFront() && (GetAsyncKeyState('F') & 0x8000)));
+    const bool pressed = down && !was;
+    was = down;
+    for (int group = 0; group < 3; ++group) PAD::DISABLE_CONTROL_ACTION(group, kEnter, TRUE);
+    if (!pressed || (g.car.valid() && !g.sat && now - g.since < 1200)) return;  // later: once more from where we stand
+    logf("passenger: enter pressed by vehicle %u", netOfVehicle(v));
+    rideInstead(me, v, who, now);
+}
+int g_pullsStopped = 0;
+void keepTheirs(Ped me, uint64_t now) {
+    if (g_cfg.jackSync) return;
+    static uint64_t looked = 0;
+    static Vehicle theirs;
+    static uint16_t whose = 0;
+    static bool atDoor = false;
+    if (now - looked > 200) {
+        looked = now;
+        theirs = Vehicle{};
+        whose = 0;
+        const Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+        float best = kKeepM * kKeepM;
+        auto look = [&](uint16_t n, Vehicle v) {
+            const uint16_t who = carOfOther(n);
+            if (!who || !ENTITY::DOES_ENTITY_EXIST(v)) return;
+            const Vector3 c = ENTITY::GET_ENTITY_COORDS(v, FALSE);
+            const float d2 = (c.x - at.x) * (c.x - at.x) + (c.y - at.y) * (c.y - at.y) + (c.z - at.z) * (c.z - at.z);
+            if (d2 < best) best = d2, theirs = v, whose = who;
+        };
+        for (auto& [n, r] : g_remotes)
+            if (r.kind == ENTITY_VEHICLE && r.spawned) look(n, r.ped);
+        for (auto& [l, mv] : g_myVehicles)  // they got out: our game keeps it now, it is still theirs
+            if (mv.net) look(mv.net, mv.veh);
+        atDoor = theirs.valid() && best < kDoorM * kDoorM && nearestIsTheirs(theirs, best, at);
+    }
+    if (atDoor && theirs.valid() && ENTITY::DOES_ENTITY_EXIST(theirs) && !ENTITY::IS_ENTITY_DEAD(me) &&
+        !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE))
+        ourDoor(me, theirs, whose, now);
+    if (theirs.valid() && ENTITY::DOES_ENTITY_EXIST(theirs)) {
+        auto r = g_remotes.find(whose);
+        const bool here = r != g_remotes.end() && r->second.spawned && ENTITY::DOES_ENTITY_EXIST(r->second.ped);
+        if (here && (g_exclusiveCar != theirs || g_exclusiveCopy != r->second.ped || now - g_exclusiveAt >= 500))
+            setExclusive(theirs, r->second.ped, now);
+    }
+    if (!vh::invoke<bool>(0xE2049E25B51B006Eull, me)) return;  // IS_PED_JACKING
+    const Entity victim = vh::invoke<Entity>(0x6042CBD2AB795862ull, me);  // GET_JACK_TARGET
+    for (auto& [n, r] : g_remotes) {
+        if (r.kind != ENTITY_PLAYER || !r.spawned || r.ped != victim) continue;
+        const Vehicle v = r.vehNet ? vehicleFor(r.vehNet) : theirs;
+        TASK::CLEAR_PED_TASKS_IMMEDIATELY(me, FALSE, FALSE);
+        ++g_pullsStopped;
+        std::string why;
+        int seat = -3;
+        if (v.valid() && ENTITY::DOES_ENTITY_EXIST(v)) {
+            if (r.vehNet && !pedInSeat(v, r.seat).valid()) vh::invoke<void>(0x61E3F9C208A4F29Dull, r.ped, v, r.seat);
+            seat = g.car == v && g.seat >= 0 && seatFree(v, g.seat) ? g.seat : freeSeat(v, why);
+            EnterOpts o;
+            o.warp = true;
+            if (seat >= 0) issue(me, v, seat, o, now);
+        }
+        logf("passenger: we were pulling %s out of vehicle %u: stopped, %s (%d so far)", r.name.c_str(), r.vehNet,
+             seat >= 0 ? ("seated in seat " + std::to_string(seat)).c_str() : "left standing by it", g_pullsStopped);
+        return;
+    }
+}
+
 void step(Ped me, uint64_t now) {
     if (!me.valid()) return;
+    keepTheirs(me, now);
     if (g_exclusiveCar.valid() && now - g_exclusiveAt > kExclusiveStaleMs) clearExclusive();  // nothing refreshed it
     seatDriver(now);
     pendingStep(me, now);

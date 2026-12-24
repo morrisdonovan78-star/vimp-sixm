@@ -372,6 +372,22 @@ int main() {
         const Q half = mix(fromEuler({0, 0, 0}), fromEuler({1.5f, 0, 0}), 0.5f);
         check(std::fabs(angle(half, fromEuler({0.75f, 0, 0}))) < 0.01f, "loose: half way between two turns");
     }
+    {
+        using oneworld::Glide;
+        const float none[3] = {}, back[3] = {-3, 1, 2.4f};
+        Glide g;
+        check(!g.step(140, 20, 0, 0.03f, none) && g.step(140, 20, 0, 0.03f, back), "far car: asleep two frames running, it is taken along");
+        check(g.off[0] == -3 && g.off[2] == 1, "far car: from where it is");
+        for (int i = 0; i < 40; ++i) g.step(150, 20, 0.6f, 0.03f, none);
+        check(g.on && std::fabs(g.off[0]) < 0.1f, "far car: and eased to its path");
+        check(!g.step(120, 20, 0.6f, 0.03f, none), "far car: nearer, its own physics again");
+        check(!g.step(130, 20, 0.6f, 0.03f, none) && !g.step(130, 20, 0.5f, 0.03f, none), "far car: one that goes is left alone");
+        check(g.step(144, 20, 0.6f, 0.03f, none), "far car: past where the game puts it to sleep, at once");
+        Glide n;
+        check(!n.step(40, 20, 0, 0.03f, none) && !n.step(40, 20, 0, 0.03f, none), "near car: never");
+        Glide p;
+        check(!p.step(150, 0, 0, 0.03f, none) && !p.step(150, 0.5f, 0, 0.03f, none) && !p.step(150, 0, 0, 0.03f, none), "far car: parked, left alone");
+    }
     std::printf(g_failed ? "oneworld_test: %d FAILED\n" : "oneworld_test: all ok\n", g_failed);
     return g_failed ? 1 : 0;
 }

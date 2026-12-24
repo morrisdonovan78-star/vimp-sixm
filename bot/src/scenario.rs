@@ -32,6 +32,11 @@ pub struct Scenario {
     pub wait_s: u64,
     /// Its car comes this many ms after it was driven, as over the internet.
     pub lag: u32,
+    /// Each datagram takes up to this many ms more, each another; and this share of them (percent) is lost.
+    pub jitter: u32,
+    pub loss: u32,
+    /// Where it really was goes to this file: ms, x, y, heading, speed.
+    pub truth: Option<String>,
 }
 
 /// The pitch and roll sent, 4 s each, in a loop.
@@ -57,6 +62,9 @@ pub fn drive_pose_at(c: [f32; 3], path: &str, t: f32, speed: f32) -> Pose {
         let v = if run >= end { 0.0 } else { speed * (t / ramp).min(1.0) };
         let (run, d) = (run.min(end), [-h.sin(), h.cos()]);
         return Pose { pos: [c[0] + d[0] * run, c[1] + d[1] * run, c[2]], heading: h, vel: [d[0] * v, d[1] * v, 0.0], flags: F_VEHICLE, rot: [0.0; 2], spin: None };
+    }
+    if path == "town" {
+        return town_pose(c, t);
     }
     if path == "north" {
         // 25 m north, 2 s still, back in reverse, 2 s still: something to stand on that keeps its heading. Speeds up and
@@ -91,10 +99,46 @@ pub fn drive_pose_at(c: [f32; 3], path: &str, t: f32, speed: f32) -> Pose {
     Pose { pos, heading, vel, flags: F_VEHICLE, rot, spin: None }
 }
 
+/// `--path town`: driving as people drive: off the line, a weave, brakes, a tight bend, off again, a full stop, back in
+/// reverse. Each part: seconds, m/s more a second, and how it bends (1/m).
+const TOWN: [(f32, f32, f32); 12] = [
+    (3.0, 7.0, 0.0), (1.0, 0.0, 0.0), (0.7, 0.0, 0.02), (1.4, 0.0, -0.02), (0.7, 0.0, 0.02), (1.6, -8.0, 0.0),
+    (2.3, 0.0, 0.085), (2.0, 6.0, 0.0), (2.25, -9.0, 0.0), (1.0, 0.0, 0.0), (1.5, -4.0, 0.05), (1.5, 4.0, 0.05),
+];
+fn town_pose(c: [f32; 3], t: f32) -> Pose {
+    let (mut x, mut y, mut h, mut v, mut left) = (c[0], c[1], 2.40f32, 0.0f32, t);
+    'all: for (dur, more, bend) in TOWN {
+        let mut done = 0.0;
+        while done < dur {
+            if left <= 0.0 {
+                break 'all;
+            }
+            let dt = 0.005f32.min(left);
+            v += more * dt;
+            if more < 0.0 && bend == 0.0 {
+                v = v.max(0.0); // brakes do not drive it back
+            }
+            h += v * bend * dt;
+            x -= h.sin() * v * dt;
+            y += h.cos() * v * dt;
+            done += dt;
+            left -= dt;
+        }
+    }
+    if left > 0.0 {
+        v = 0.0;
+    }
+    Pose { pos: [x, y, c[2]], heading: h, vel: [-h.sin() * v, h.cos() * v, 0.0], flags: F_VEHICLE, rot: [0.0; 2], spin: None }
+}
+
 struct Net {
     sock: UdpSocket,
     server: SocketAddr,
     buf: [u8; 1500],
+    jitter: u32,
+    loss: u32,
+    seed: u32,
+    late: Vec<(u64, Vec<u8>)>,
 }
 
 impl Net {
@@ -103,8 +147,25 @@ impl Net {
             cl.on_datagram(&self.buf[..n], now);
         }
         for d in cl.tick(now) {
-            let _ = self.sock.send_to(&d, self.server);
+            if self.jitter == 0 && self.loss == 0 {
+                let _ = self.sock.send_to(&d, self.server);
+                continue;
+            }
+            if self.dice() % 100 >= self.loss {
+                let more = self.dice() % (self.jitter + 1);
+                self.late.push((now + more as u64, d));
+            }
         }
+        for (_, d) in self.late.iter().filter(|l| l.0 <= now) {
+            let _ = self.sock.send_to(d, self.server);
+        }
+        self.late.retain(|l| l.0 > now);
+    }
+    fn dice(&mut self) -> u32 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 17;
+        self.seed ^= self.seed << 5;
+        self.seed >> 4
     }
 }
 
@@ -129,7 +190,7 @@ fn new_client(name: &str) -> Client {
 pub fn run(s: Scenario) -> i32 {
     let sock = UdpSocket::bind("0.0.0.0:0").expect("socket");
     sock.set_nonblocking(true).expect("nonblocking");
-    let mut net = Net { sock, server: s.server, buf: [0u8; 1500] };
+    let mut net = Net { sock, server: s.server, buf: [0u8; 1500], jitter: s.jitter, loss: s.loss, seed: 0x2545_F491, late: Vec::new() };
     let start = Instant::now();
     let ms = || start.elapsed().as_millis() as u64;
     let say = |m: String| println!("scenario: {:.1} s {m}", start.elapsed().as_secs_f32());
@@ -222,6 +283,7 @@ pub fn run(s: Scenario) -> i32 {
     let mut last_rot = usize::MAX;
     let mut stood = Vec::new();
     let mut stood_at = 0;
+    let mut truth = String::new();
     say(format!("driving {} s along a {}", s.drive_s, s.path));
     while !until(s.drive_s, t0, ms()) {
         let now = ms();
@@ -252,10 +314,18 @@ pub fn run(s: Scenario) -> i32 {
             last_rot = k;
             say(format!("rot sent p/r {:.3}/{:.3} (heading {:.3})", p.rot[0], p.rot[1], p.heading));
         }
+        if s.truth.is_some() {
+            use std::fmt::Write;
+            let v = p.vel[0] * -p.heading.sin() + p.vel[1] * p.heading.cos();
+            let _ = writeln!(truth, "{},{:.3},{:.3},{:.4},{:.2}", (t * 1000.0) as u64, p.pos[0], p.pos[1], p.heading, v);
+        }
         cl.send_vehicle_move(car, p, now - s.lag as u64);
         cl.send_move(me, Pose { flags: F_VEHICLE, rot: [0.0; 2], ..p }, now - s.lag as u64);
         net.pump(&mut cl, now);
         std::thread::sleep(step);
+    }
+    if let Some(f) = &s.truth {
+        let _ = std::fs::write(f, &truth);
     }
     let owner = cl.owners.get(&car).map(|o| o.0).unwrap_or(me);  // told only when it changes: ours until then
     say(format!("drove; car {car}'s owner #{owner}, its wheel held by {:?} as the server says", cl.seats.get(&(car, -1))));

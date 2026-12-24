@@ -42,6 +42,35 @@ template <typename Players> float makeShare(const float mine[3], const Players& 
 // it is no longer pushed: it waits, and is put at its car's place as soon as that place is free here.
 constexpr float kStuckM = 2.5f;
 constexpr uint64_t kStuckMs = 350;
+// A friend's car far away: past some 146 m the game puts a car's physics to sleep and no velocity moves it, so it stood
+// 0.6 s and was thrown 12 m on, again and again (24-12-2026). One that does not go is taken along its path every frame,
+// until we are nearer than where that began.
+struct Glide {
+    static constexpr float kNear = 60.0f, kBack = 12.0f, kEase = 0.3f, kSleeps = 143.0f;
+    bool on = false;
+    int held = 0;
+    float from = 0, off[3] = {};
+    // away: from us; speed: its driver's; moved: how far it went here since the last frame; at: where it is from its pose.
+    bool step(float away, float speed, float moved, float dt, const float at[3]) {
+        if (on) {
+            for (int i = 0; i < 2; ++i) off[i] *= std::max(0.0f, 1.0f - dt / kEase);
+            if (away < kNear || away < from - kBack) on = false, held = 0;
+            return on;
+        }
+        if (away < kNear || speed < 1.5f || dt <= 0.0f) {
+            held = 0;
+            return false;
+        }
+        held = moved < 0.15f * speed * dt ? held + 1 : 0;
+        if (held < 2 && away < kSleeps) return false;
+        on = true;
+        from = away;
+        for (int i = 0; i < 3; ++i) off[i] = at[i];
+        off[2] = std::clamp(off[2], -1.0f, 1.0f);
+        return true;
+    }
+};
+
 struct Stuck {
     uint64_t since = 0;
     bool step(float behind, float speed, uint64_t now) {

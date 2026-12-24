@@ -275,7 +275,7 @@ impl Default for Config {
             spawn: None,
             password: None,
             pvp: pvp::Rule::default(),
-            jacking: true,
+            jacking: false,
             weapon_drops: true,
             client_logs: false,
             integrity: integrity::Lists::default(),
@@ -709,6 +709,8 @@ struct Entity {
     /// Who sits where: seat (-1 the driver) -> (player, since when, said by its VEHICLE node rather than only
     /// asked for).
     seats: BTreeMap<i8, (u16, u64, bool)>,
+    /// Whose car it is: the player who last drove it (0: no one's). With vimp_jacking off no one else gets its wheel.
+    whose: u16,
     /// Seats taken by a jack: seat -> (the player pulled out, until when its VEHICLE node naming that seat is not
     /// taken as sitting there again; JACK_HOLD_MS).
     jacked: BTreeMap<i8, (u16, u64)>,
@@ -736,6 +738,7 @@ impl Entity {
             last_hand_at: None,
             skipped: Vec::new(),
             seats: BTreeMap::new(),
+            whose: 0,
             jacked: BTreeMap::new(),
             kept_since: None,
             bucket: entities::DEFAULT_BUCKET,
@@ -3710,6 +3713,7 @@ impl Core {
             self.seat_news(net, s, p);
         }
         if vnet != 0 && seat == -1 {
+            self.drives(vnet, id);
             self.driver_takes(vnet, id);
         }
         for net in left_driving {
@@ -3729,6 +3733,7 @@ impl Core {
         let held = self.entities.get(&vnet).and_then(|e| e.seats.get(&seat)).and_then(|&(h, since, said)| {
             (h != id && self.players.contains_key(&h) && (said || now.saturating_sub(since) < SEAT_HOLD_MS)).then_some(h)
         });
+        let held = held.or_else(|| if seat == -1 { self.car_of_other(vnet, id) } else { None });
         let Some(h) = held else { return false };
         let (who, holder) = (self.who(id), self.who(h));
         self.log.push(format!("vehicle {vnet}: {who} says it sits in seat {seat}, held by {holder}: ignored"));
@@ -3744,6 +3749,28 @@ impl Core {
             return Some(false); // another world: it does not see the vehicle
         }
         Some((me[0] - vp[0]).powi(2) + (me[1] - vp[1]).powi(2) + (me[2] - vp[2]).powi(2) <= SEAT_REACH * SEAT_REACH)
+    }
+
+    /// Whose car `net` is, when that is another player who may keep `id` from its wheel: on the server, and not sitting in
+    /// another seat of it (who moves over lets the other drive).
+    fn car_of_other(&self, net: u16, id: u16) -> Option<u16> {
+        let e = self.entities.get(&net).filter(|e| e.kind == ENTITY_VEHICLE)?;
+        let w = e.whose;
+        let theirs = !self.cfg.jacking && w != 0 && w != id && self.players.contains_key(&w);
+        (theirs && !e.seats.iter().any(|(&s, h)| s >= 0 && h.0 == w)).then_some(w)
+    }
+
+    /// `id` drives `net`: its car from now on, and the one it drove before no one's. A car lent (its player sits beside)
+    /// stays that player's.
+    fn drives(&mut self, net: u16, id: u16) {
+        let Some(e) = self.entities.get(&net).filter(|e| e.kind == ENTITY_VEHICLE) else { return };
+        if e.whose == id || e.whose != 0 && self.players.contains_key(&e.whose) {
+            return;
+        }
+        for e in self.entities.values_mut().filter(|e| e.whose == id) {
+            e.whose = 0;
+        }
+        self.entities.get_mut(&net).unwrap().whose = id;
     }
 
     /// `id` sits at the wheel of `net`: it drives it now, if it takes vehicles and the owner is not an older
@@ -3875,6 +3902,9 @@ impl Core {
             if h != id && self.players.contains_key(&h) && (said || now.saturating_sub(since) < SEAT_HOLD_MS) {
                 return refuse(self, blob::SEAT_TAKEN, h);
             }
+        }
+        if let Some(w) = if seat == -1 { self.car_of_other(net, id) } else { None } {
+            return refuse(self, blob::SEAT_TAKEN, w);
         }
         self.entities.get_mut(&net).unwrap().seats.insert(seat, (id, now, false));
         self.seat_news(net, seat, id);
