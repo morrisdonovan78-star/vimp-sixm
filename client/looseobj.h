@@ -228,7 +228,7 @@ void step(Ped me, uint64_t now) {
                 if (!model || isDoor(model)) continue;
                 Obj o;
                 o.model = model;
-                o.ignore = model == cuemath::kCueObject || model == cuemath::kCueInHand;
+                o.ignore = model == cuemath::kCueObject || model == cuemath::kCueInHand || model == workoutmath::kBar || model == workoutmath::kBarSeen;
                 o.home = o.last = v;
                 o.madeAt = now;
                 for (auto& t : g_theirs)  // the game makes a new object where an old one was in its memory: it is not put yet

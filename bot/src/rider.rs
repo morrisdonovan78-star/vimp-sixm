@@ -140,6 +140,7 @@ pub fn run(r: Rider) -> i32 {
     let (mut rolled, mut roll_at) = (false, 0u64);
     let mut stroke = 9u8;
     let mut echoed: Vec<u8> = Vec::new();
+    let mut trained: Vec<u8> = Vec::new();
     let mut activity = Vec::new();
     let (mut finish, mut go, mut raced) = (None::<[f32; 2]>, None::<u64>, 0u64);
     let (mut burning, mut fire_at) = (0usize, None::<[f32; 3]>);
@@ -343,9 +344,19 @@ pub fn run(r: Rider) -> i32 {
                     cl.set_node(me, NODE_CUE, said.clone());
                     echoed = said;
                 }
+                const NODE_WORKOUT: u8 = 29; // the client's workoutmath.h
+                let sport = cl.remotes.get(&pid).and_then(|q| q.nodes.get(&NODE_WORKOUT)).map(|(_, d)| d.clone()).unwrap_or_else(|| vec![0]);
+                if sport != trained {
+                    if sport.first() != trained.first() || sport.get(1) != trained.get(1) {
+                        say(format!("trains: {sport:?}"));
+                    }
+                    cl.set_node(me, NODE_WORKOUT, sport.clone());
+                    trained = sport;
+                }
                 if now >= next_node {
                     next_node = now + 1000;
-                    cl.set_node(me, vimp_proto::NODE_WEAPON, vimp_proto::weapon(0x25DC_BACC, false));
+                    let held = if std::env::var_os("VIMP_NO_CUE").is_some() { 0 } else { 0x25DC_BACC };
+                    cl.set_node(me, vimp_proto::NODE_WEAPON, vimp_proto::weapon(held, false));
                 }
                 continue;
             }

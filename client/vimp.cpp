@@ -73,6 +73,7 @@
 #include "standmath.h"
 #include "firemath.h"
 #include "cuemath.h"
+#include "workoutmath.h"
 #include "loosemath.h"
 #include "oneworld.h"
 #include "headcheck.h"
@@ -499,6 +500,12 @@ void onNode(uint16_t from, const std::vector<uint8_t>& d);
 void step(uint64_t now);
 void hello();
 }  // namespace cuesync
+namespace workout {  // workout.h, after cuesync.h
+void ours(Ped me, uint64_t now);
+void onNode(uint16_t from, const std::vector<uint8_t>& d);
+void step();
+void hello();
+}  // namespace workout
 namespace lookat {  // lookat.h, after gearsync.h
 bool onNode(uint16_t from, uint8_t node, const std::vector<uint8_t>& d);
 void hello();
@@ -2923,6 +2930,10 @@ void onItem(const Item& it, uint64_t now) {
             cuesync::onNode(it.net, it.data);
             break;
         }
+        if (it.node == workoutmath::NODE_WORKOUT) {
+            workout::onNode(it.net, it.data);
+            break;
+        }
         if (it.node == standmath::NODE_STAND) {
             standon::onNode(it.net, it.data);
             break;
@@ -3487,6 +3498,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             standon::hello();
             firesync::hello();
             cuesync::hello();
+            workout::hello();
             gearsync::hello();
             lookat::hello();
             grimesync::hello();
@@ -5803,6 +5815,8 @@ void playSeatedEvents(uint16_t id, Remote& rm, uint64_t now) {
     }
 }
 
+namespace workout { bool drives(uint16_t id, Remote& rm, const Pose& p, uint64_t now); }
+
 void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.kind == ENTITY_VEHICLE) {
         carControlsRemote(id, rm, now);
@@ -5870,6 +5884,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         playSeatedEvents(id, rm, now);
         return;
     }
+    if (workout::drives(id, rm, p, now)) return;  // at a bench or a bar: held there, in its player's pose
     if (rm.standId) standon::settle(id, rm, p, now);
     Vector3 cur = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
     if (now - rm.lastReport >= 5000) {
@@ -8275,6 +8290,7 @@ void sendStage2(Ped me, uint64_t now) {
         aiming = g_ownAim.step(vh::invoke<BOOL>(0xB41E31626C906982ull, player) != 0 || gearsync::binocularsUp(me, weapon), now);
     else g_ownAim.drop();
     if (cuesync::ours(me, static_cast<uint32_t>(weapon), aiming, now)) aiming = false;  // a pool shot is told as one (NODE_CUE)
+    workout::ours(me, now);
     // While aiming, the aim point goes too (21 bytes), 10 times a second (vimp_aim_hz; 5 before #320, when a
     // fast sweep was seen in steps of 200 ms): the copy turns to face it.
     static double nextAim = 0;
@@ -9424,6 +9440,7 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared) {
 #include "carry.h"
 #include "gearsync.h"
 #include "cuesync.h"
+#include "workout.h"
 #include "lookat.h"
 #include "grimesync.h"
 #include "standon.h"
@@ -9901,6 +9918,7 @@ void tickBody() {
     passtime::lap("standon::step");
     gearsync::step(me, g_heldItem, now);
     cuesync::step(now);
+    workout::step();
     passtime::lap("gearsync::step");
     lookat::step(me, now);
     passtime::lap("lookat::step");

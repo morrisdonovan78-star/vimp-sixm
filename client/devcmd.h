@@ -106,7 +106,10 @@ inline void every(Ped me, float m) {
         for (size_t i = 0; i < all.size(); ++i) {
             float x, y, z;
             if (!population::entityPos(all[i], x, y, z) || std::hypot(x - at.x, y - at.y) > m || ++n > 60) continue;
-            logf("dev: kind %d no. %zu model 0x%08X at %.2f,%.2f,%.2f", type, i, objsync::modelAt(all[i]), x, y, z);
+            looseobj::V low, turn{};
+            looseobj::Q q;
+            if (looseobj::poseOf(all[i], low, q)) turn = loosemath::toEuler(q);
+            logf("dev: kind %d no. %zu model 0x%08X at %.2f,%.2f,%.2f turned %.3f", type, i, objsync::modelAt(all[i]), x, y, z, turn.z);
         }
     }
 }

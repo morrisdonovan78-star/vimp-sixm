@@ -3,6 +3,7 @@
 #include "standmath.h"
 #include "firemath.h"
 #include "cuemath.h"
+#include "workoutmath.h"
 #include "loosemath.h"
 #include "oneworld.h"
 #include "vehstate.h"
@@ -115,6 +116,49 @@ int main() {
         check(std::fabs(a.at - 0.2f) < 0.001f, "the copy's arm draws back");
         for (int i = 0; i < 3; ++i) a.step(STRIKES, 0.2f, 0.033f);
         check(std::fabs(a.at - kFollowM) < 0.001f, "and strikes in a tenth of a second");
+    }
+    {
+        using namespace workoutmath;
+        const Kind &bench = *kind(1), &pull = *kind(2), &dips = *kind(3);
+        const auto near_ = [](float a, float b, float d) { return std::fabs(a - b) <= d; };
+        check(!kind(0) && !kind(4) && bench.clips[0].part == WORK && pull.clips[0].part == WORK && dips.clips[0].part == WORK, "three machines, the lifting clip first");
+        check(near_(phaseOf(pull, 0.563f), 0.2f, 0.03f) && phaseOf(pull, 0.183f) == 1 && phaseOf(pull, 0.6f) == 0 && near_(phaseOf(pull, 0.373f), 0.6f, 0.01f), "a pull-up: up as the arms bend");
+        check(near_(phaseOf(bench, 0.572f), 0.88f, 0.03f) && phaseOf(bench, 0.29f) == 0 && near_(phaseOf(bench, 0.369f), 0.3f, 0.02f), "a bench press: up as the arms stretch");
+        check(near_(bodyAt(pull, 0.6f), 0.64f, 0.001f) && near_(bodyAt(pull, 1), 0.90f, 0.001f) && near_(bodyAt(pull, 0), 0.31f, 0.001f), "where the hips are on the bar");
+        const Body up{0.55f, 0.99f, -0.13f, 0.05f}, hang{0.563f, 0.766f, 1.02f, 0.08f}, top{0.183f, 0.877f, 0.46f, 0.65f}, bars{0.31f, 0.98f, 0.16f, 0.05f};
+        check(stands(up) && !stands(hang) && !stands(bars), "who stands and who trains");
+        Own o;
+        check(o.step(0, -1, 0, up, 0).kind == 0, "nothing while he stands");
+        check(o.step(2, 6, 0.1f, up, 100).kind == 0, "an end alone begins nothing");
+        Shown s = o.step(2, 1, 0.5f, up, 200);
+        check(s.kind == 2 && s.clip == 1 && s.phase == 0.5f, "he jumps up to the bar");
+        s = o.step(2, -1, 0, hang, 1000);
+        check(s.kind == 2 && s.clip == kWork && s.phase < 0.25f && near_(s.lift, -0.3f, 0.06f), "he hangs on it, lower than the clip");
+        s = o.step(2, -1, 0, top, 2000);
+        check(s.phase == 1 && near_(s.lift, -0.25f, 0.03f), "his chin over it");
+        s = o.step(2, 6, 0.3f, hang, 3000);
+        check(s.clip == 6 && o.leaving, "he lets go");
+        check(o.step(2, -1, 0, up, 3100).kind == 2 && o.step(2, -1, 0, up, 3400).kind == 0, "and is done");
+        o.step(3, 1, 0.78f, bars, 5000);
+        s = o.step(3, -1, 0, bars, 5200);
+        check(s.kind == 3 && s.clip == 1 && s.phase == 1 && o.step(3, -1, 0, bars, 9000).kind == 3, "hands on the dip bars, however long");
+        o.step(3, -1, 0, up, 9100);
+        check(o.at.kind == 3 && o.step(3, -1, 0, up, 10400).kind == 0, "walked off without an end: done after a second");
+        Shown r;
+        check(read(write({2, 0, 0.42f, -0.24f}), r) && r.kind == 2 && r.clip == 0 && near_(r.phase, 0.42f, 0.003f) && near_(r.lift, -0.24f, 0.001f), "written and read");
+        check(read(write({}), r) && r.kind == 0 && write({}).size() == 1, "no training, written and read");
+        check(!read({}, r) && !read({4, 0, 0, 0}, r) && !read({1, 12, 0, 0}, r) && !read({1, 0, 9}, r), "a broken one is not read");
+        check(barInHands(1, kWork) && barInHands(1, 3) && !barInHands(1, 1) && !barInHands(1, 7) && !barInHands(2, kWork), "when the bar is in his hands");
+        Sent t;
+        check(!t.due({}, 9) && t.due({1, 1, 0, 0}, 9), "said when it begins");
+        t = {{1, 0, 0.5f, 0}, 1000};
+        check(!t.due({1, 0, 0.6f, 0}, 1040) && t.due({1, 0, 0.6f, 0}, 1050) && !t.due({1, 0, 0.502f, 0}, 5000) && t.due({}, 1001), "20 times a second at most, the end at once");
+        for (float real : {0.83f, 3.4f}) {  // the copy catches up and does not swing about it, whatever the clip's length
+            float at = 0, most = 0, rate = 0;
+            for (int i = 0; i < 14; ++i) rate = rateTo(0.8f, at, real < 1 ? 0.83f : 1.5f, rate), at += rate * 0.09f / real, most = std::fmax(most, at);
+            check(near_(at, 0.8f, 0.03f) && most < 0.82f, "the copy gets where its player is");
+            check(rateTo(0.8f, 0.75f, 0.83f, 0) == 0 && rateTo(0.8f, 0.75f, 0.83f, 1) > 0 && rateTo(0.8f, 0.70f, 0.83f, 0) > 0, "and lies still there");
+        }
     }
     {
         using namespace firemath;
