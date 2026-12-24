@@ -1032,6 +1032,21 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
     // slide). Given again when it starts or stops moving and every 1.5 s; the normal idle or walk once it stands up.
     // Which states crouch a copy in this build is told by its head, 700 ms after the first: MotionState_Crouch_* first,
     // then MotionState_Stealth_*; if neither lowers it, TASK_DUCK while still, as before ("duck:" in the log).
+    // SIX M (24-12-2026): the game's own stance (stance.h), kept through walking, aiming, shooting and reloading.
+    if (g_cfg.duckSync && stance::asked(rm.ped) >= 0) {
+        const int want = ducking && m <= anim::M_SPRINT ? 1 : 0, has = stance::asked(rm.ped);
+        // Asked for every frame, as the game does for a player: an order given to a copy asks for standing, and the mark
+        // that keeps it down (set with it) is there for the frame.
+        if ((has != want || want) && (has == 0 || has == 1) && pedOrdersOk(rm.ped)) {
+            // Down, and an order just asked it to rise (a reload does): put back at once, or it stays half up.
+            stance::set(rm.ped, want, want && !has && stance::of(rm.ped) == 1);
+            const bool news = static_cast<int>(rm.crouchState) != want;
+            rm.crouchState = static_cast<uint32_t>(want);
+            static int lines = 0;
+            if (news && ++lines <= 40) logf("duck: player %u (%s) %s%s", id, rm.name.c_str(), want ? "crouches" : "stands up", lines == 40 ? " (last such line)" : "");
+        }
+        return false;
+    }
     if (g_cfg.duckSync && g_crouchWay < 2) {
         if (rm.stance == 2) {  // the old way had it (a stance before the check gave up on it)
             clearTo(0, "stands up (crouched motion from here)");

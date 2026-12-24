@@ -400,8 +400,11 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
     bool moving = !rm.follow.standing && g_haveWalkAim;
     const bool steered = steers(rm.ped);
     if (steered) {  // a change of way passes through a moment of standing still: not a stop
-        if (!rm.follow.standing) rm.aimMovedAt = now;
+        // Off as its player goes: the follow says so later, and a shot's pose held its feet for up to a second.
+        const float* nv = rm.samples.empty() ? vel : rm.samples.back().second.vel;
+        if (!rm.follow.standing || std::hypot(nv[0], nv[1]) > 0.5f) rm.aimMovedAt = now;
         moving = g_haveWalkAim && rm.aimMovedAt && now - rm.aimMovedAt < 500;
+        if (moving && !rm.aimState.walking) rm.aimState.fired = 0;
         if (rm.aiming) marker(rm.aimMark, pose);  // asked for as it raises its gun, there when it walks
     }
     if (walkReload && !want) {  // gun up, the way it goes: so it reloads as it walks

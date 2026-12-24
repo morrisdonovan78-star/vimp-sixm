@@ -4032,6 +4032,16 @@ void crouchProbe(Ped me, bool onFoot, float drop, uint64_t now) {
 // How we tell we crouch: the crouch button's taps turn it on and off, and the head's drop below standing (duck_drop_m)
 // checks it (crouch.h). Without a head bone the button alone tells it. Every change of the head's drop past 0.15 m
 // and of the result goes to the log ("crouch: ...").
+// Down behind something (SIX M 24-12-2026): this game's cover is not task 413 but 26 (config flag 13: not aiming out of it),
+// with the head 0.7 m down. No tap of the crouch button, and lower than a crouch: friends saw us stand in the open.
+bool guardedCoverLow(Ped me) {
+    __try {
+        return TASK::GET_IS_TASK_ACTIVE(me, 26) && PED::GET_PED_CONFIG_FLAG(me, 13) && !PED::IS_PED_RAGDOLL(me);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+namespace stance { int of(Ped p); int asked(Ped p); void set(Ped p, int to, bool atOnce); uint32_t motion(Ped p, uint32_t up); }  // stance.h
+
 uint8_t duckWatch(Ped me, uint8_t f, uint64_t now) {
     static crouch::Head head;
     static crouch::Toggle toggle;
@@ -4072,7 +4082,10 @@ uint8_t duckWatch(Ped me, uint8_t f, uint64_t now) {
                 logf("crouch: low for %d ms with no tap of the button: that is how it stands (%.2f m)", static_cast<int>(crouch::kNoTapMs), off);
             }
         }
+        // The game's own word, when this build has it (stance.h).
+        if (const int st = stance::of(me); st >= 0) by = onFoot && st == 1;
         g_duckOnByInput = by;
+        if (!by && onFoot && haveHead && head.have && drop > 0.35f && guardedCoverLow(me)) by = true;
         if (onFoot && by) f |= F_DUCK;
         static int droppedSaid = 0;
         if (toggle.dropped != droppedSaid) {
@@ -5858,6 +5871,7 @@ int askStandIn(uint64_t model, const float pos[3]);
 void deleteProp(Object o);
 bool g_aimGapLog = false;  // devcmd.h: gapLog
 #include "aimsync.h"
+#include "stance.h"
 #include "combatsync.h"
 #include "blipnames.h"
 #include "moverate.h"
@@ -6189,7 +6203,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
                 } else if (rm.jumpGame) {
                     vh::invoke<void>(0xD55E176AFBCE32A7ull, rm.ped);
                 } else {
-                    vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, 0xD827C3DBu, FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE
+                    vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE
                     rm.delayedJumpAt = now + 1;
                 }
             } else {
@@ -6240,7 +6254,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         if (rm.jumpGame) {
             vh::invoke<void>(0xD55E176AFBCE32A7ull, rm.ped);  // jump way 24: the game's own jump task (above)
         } else {
-            vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, 0xD827C3DBu, FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE walk
+            vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE walk
             rm.delayedJumpAt = now + 1;
         }
     } else if (rm.delayedJumpAt && now >= rm.delayedJumpAt) {
@@ -6340,7 +6354,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             ++rm.jumpRetries;
             ++g_jumpRetries;
             TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
-            vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, 0xD827C3DBu, FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE walk
+            vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE walk
             rm.delayedJumpAt = now + 1;
         }
         if (rm.jumpWay == 23 && rm.jumpSpeed < 0.5f && !rm.jumpFollowing && rm.jumpAnim) {
@@ -6349,7 +6363,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
                 rm.jumpLanded = true;
                 rm.jumpLandedAt = now;
                 TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
-                vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, 0x9072A713u, FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE idle
+                vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0x9072A713u), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE idle
                 // Left with no task: TASK_STAND_STILL would block the next TASK_JUMP.
                 // It stands now: no second stand order (CLEAR_PED_TASKS + TASK_STAND_STILL) once the hold ends. Given
                 // under 0.7 s before the next jump, that jump played no animation (jumptest 16-12, 3 of 5 after walks).
@@ -6815,7 +6829,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
                 ENTITY::SET_ENTITY_HEADING(rm.ped, p.heading);
                 goStraightCells(rm.ped, rm.psTarget[0], rm.psTarget[1], p.pos[2], run ? 3.0f : 1.0f, -1, 0.0f, 40000.0f);
                 rm.psAt = now;
-                vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, run ? 0xFFF7E7A4u : 0xD827C3DBu, FALSE, 0, FALSE);  // MotionState_Run, _Walk
+                vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, run ? 0xFFF7E7A4u : 0xD827C3DBu), FALSE, 0, FALSE);  // MotionState_Run, _Walk
             }
         }
     } else {
