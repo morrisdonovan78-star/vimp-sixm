@@ -36,6 +36,10 @@ pub const EXPLOSION_REACH_M: f32 = 400.0;
 /// A player's explosions a second, and the burst (a car bomb chain, a minigun of grenades).
 pub const EXPLOSION_RATE: f64 = 8.0;
 pub const EXPLOSION_BURST: f64 = 16.0;
+/// SIX M: a player's EVENT_FLIGHT messages a second, and the burst (each thrown thing says where it is 20 times a second,
+/// eight at most, and once more at a bounce).
+pub const FLIGHT_RATE: f64 = 180.0;
+pub const FLIGHT_BURST: f64 = 240.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeMode {

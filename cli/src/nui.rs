@@ -523,8 +523,74 @@ enum Ev {
     /// In-game mode: the game's keys and mouse (nui_surface.rs).
     Input(Vec<crate::nui_surface::InputEvent>),
     RootReady,
+    /// SIX M: the phone's page shows (Some) or puts away (None) its web window (PhoneWeb).
+    Web(Option<WebPlace>),
+    /// What a page in it said: `back`, `close`, `keep`.
+    WebSaid(String),
     Tick,
     Quit(String),
+}
+
+// ---- SIX M: snakepot.com in the in-game phone ----------------------------------------------------------------
+// The site cannot be an iframe of the phone's page: its wallet's own frame (auth.privy.io) only loads when every page
+// around it is one of the site's own addresses, so a stake could never be signed there. It is a second WebView2, at the
+// top of its own, drawn over the phone's screen in the same window (so the capture has it), with storage of its own that
+// no server's page can reach. It shows snakepot.com and nothing else; any other link goes to Windows.
+/// The one resource whose page may ask for it.
+const WEB_RESOURCE: &str = "vimp-phone";
+const WEB_SITE: &str = "https://snakepot.com";
+/// Put away, it is kept this long (a stake still confirming, the player looks back), then closed. A page that says
+/// `keep` (a stake or a battle is going on) holds it open.
+const WEB_KEEP: Duration = Duration::from_secs(120);
+
+/// Where on the phone (CSS pixels of the root page), and the address.
+#[derive(Debug, Clone, PartialEq)]
+struct WebPlace {
+    url: String,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+struct PhoneWeb {
+    view: wry::WebView,
+    place: WebPlace,
+    shown: bool,
+    hidden_at: std::time::Instant,
+    keep: bool,
+}
+
+/// The site's address, or on the PC of who works on it a local copy (VIMP_PHONE_SITE=http://localhost:<port>).
+fn web_site() -> String {
+    match std::env::var("VIMP_PHONE_SITE") {
+        Ok(v) if v.strip_prefix("http://localhost:").is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) => v,
+        _ => WEB_SITE.to_string(),
+    }
+}
+
+/// Whether an address is a page of the site: its origin exactly, then nothing, a path, a query or a fragment.
+fn web_allowed(site: &str, url: &str) -> bool {
+    url.len() <= 2048
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && url.strip_prefix(site).is_some_and(|r| r.is_empty() || r.starts_with(['/', '?', '#']))
+}
+
+impl WebPlace {
+    fn bounds(&self, scale: f64, on: bool) -> wry::Rect {
+        let px = |v: f64| (v * scale).round();
+        // Put away, it goes off the window instead of being hidden: a hidden page's timers stop, and with them a stake
+        // that is being confirmed.
+        let x = if on { px(self.x) as i32 } else { -20_000 };
+        wry::Rect {
+            position: PhysicalPosition::new(x, px(self.y) as i32).into(),
+            size: PhysicalSize::new(px(self.w).max(1.0) as u32, px(self.h).max(1.0) as u32).into(),
+        }
+    }
+    fn holds(&self, scale: f64, x: i32, y: i32) -> bool {
+        let (x, y) = (x as f64 / scale, y as f64 / scale);
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
 }
 
 /// Pre-prepared, zero-copy file store keyed by lowercased resource name (O(1) case-insensitive lookup).
@@ -801,6 +867,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut focus_dirty = false;
     let mut pages: HashSet<String> = HashSet::new();
     let mut personal_pages: HashSet<String> = HashSet::new();
+    let mut phone_web: Option<PhoneWeb> = None;
+    let mut phone_ctx = WebContext::new(std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("ViMP").join("phone-web")));
+    let mut web_translator = crate::nui_surface::Translator::new(unsafe { GetDoubleClickTime() } as u64);
+    let event_proxy = event_loop.create_proxy();
 
     fn sync_focus_styles(window: &tao::window::Window, st: &FocusState) {
         let wants_act = st.wants_activation();
@@ -922,7 +992,31 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             Ev::Input(events) => {
                 let now = started.elapsed().as_millis() as u64;
-                for c in translator.translate(&events, scale, now) {
+                let mut rest = events;
+                // The phone's web window has the keys while it shows, and the mouse where it is.
+                if let Some(pw) = phone_web.as_ref().filter(|p| p.shown) {
+                    let sc = if scale > 0.0 { scale } else { 1.0 };
+                    let (ox, oy) = ((pw.place.x * sc).round() as i32, (pw.place.y * sc).round() as i32);
+                    let mut there = Vec::new();
+                    let mut here = Vec::new();
+                    for mut e in rest {
+                        let key = matches!(e.kind, crate::nui_surface::EV_KEY_DOWN | crate::nui_surface::EV_KEY_UP | crate::nui_surface::EV_CHAR);
+                        if key {
+                            there.push(e);
+                        } else if pw.place.holds(sc, e.x, e.y) {
+                            e.x -= ox;
+                            e.y -= oy;
+                            there.push(e);
+                        } else {
+                            here.push(e);
+                        }
+                    }
+                    for c in web_translator.translate(&there, scale, now) {
+                        cdp(&pw.view, c.method, &c.params);
+                    }
+                    rest = here;
+                }
+                for c in translator.translate(&rest, scale, now) {
                     cdp(&webview, c.method, &c.params);
                 }
             }
@@ -935,7 +1029,97 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 let msg = format!("ready (flushed {n} queued)");
                 send(&writer, FROM_LOG, &[b"root", msg.as_bytes()]);
             }
+            Ev::Web(place) => {
+                let sc = if scale > 0.0 { scale } else { window.scale_factor() };
+                match place {
+                    None => {
+                        if let Some(pw) = phone_web.as_mut().filter(|p| p.shown) {
+                            pw.shown = false;
+                            pw.hidden_at = std::time::Instant::now();
+                            let _ = pw.view.set_bounds(pw.place.bounds(sc, false));
+                            let _ = webview.focus();
+                        }
+                    }
+                    Some(place) => {
+                        if let Some(pw) = phone_web.as_mut() {
+                            if pw.place.url != place.url {
+                                let _ = pw.view.load_url(&place.url);
+                            }
+                            pw.place = place;
+                            pw.shown = true;
+                            let _ = pw.view.set_bounds(pw.place.bounds(sc, true));
+                        } else {
+                            let (said, site) = (event_proxy.clone(), web_site());
+                            let ipc_site = site.clone();
+                            let b = WebViewBuilder::new_with_web_context(&mut phone_ctx)
+                                .with_initialization_script_for_main_only(include_str!("nui_web.js"), true)
+                                .with_background_color((11, 11, 16, 255))
+                                .with_bounds(place.bounds(sc, true))
+                                .with_ipc_handler(move |req: Request<String>| {
+                                    if web_allowed(&ipc_site, &req.uri().to_string()) {
+                                        let _ = said.send_event(Ev::WebSaid(req.into_body()));
+                                    }
+                                })
+                                .with_new_window_req_handler(|url, _| {
+                                    open_external(&url);
+                                    wry::NewWindowResponse::Deny
+                                })
+                                .with_navigation_handler(move |url| {
+                                    if url == "about:blank" || web_allowed(&site, &url) {
+                                        return true;
+                                    }
+                                    open_external(&url);
+                                    false
+                                })
+                                .with_download_started_handler(|_, _| false)
+                                .with_devtools(false)
+                                .with_url(&place.url);
+                            let b = {
+                                use wry::WebViewBuilderExtWindows;
+                                b.with_additional_browser_args(
+                                    "--disable-features=msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows \
+                                     --disable-renderer-backgrounding --disable-background-timer-throttling",
+                                )
+                            };
+                            match b.build_as_child(&window) {
+                                Ok(view) => {
+                                    game_like(&view);
+                                    if scale > 0.0 {
+                                        set_page_scale(&view, scale);
+                                    }
+                                    if surface_on.get() {
+                                        cdp(&view, "Emulation.setFocusEmulationEnabled", r#"{"enabled":true}"#);
+                                    }
+                                    let _ = view.set_bounds(place.bounds(sc, true));
+                                    send(&writer, FROM_LOG, &[b"phone web", b"open"]);
+                                    phone_web = Some(PhoneWeb { view, place, shown: true, hidden_at: std::time::Instant::now(), keep: false });
+                                }
+                                Err(e) => send(&writer, FROM_LOG, &[b"phone web", format!("cannot open: {e}").as_bytes()]),
+                            }
+                        }
+                    }
+                }
+            }
+            Ev::WebSaid(raw) => {
+                let kind = match json_string_field(&raw, "t").as_deref() {
+                    Some("back") => "webback",
+                    Some("close") => "webclose",
+                    Some("keep") => {
+                        if let Some(pw) = phone_web.as_mut() {
+                            pw.keep = json_string_field(&raw, "on").as_deref() == Some("1");
+                        }
+                        return;
+                    }
+                    _ => return,
+                };
+                post_root_msg(&webview, &RootMsg::with_raw_data("msg", "res", WEB_RESOURCE, &format!(r#"{{"kind":"{kind}"}}"#)));
+            }
             Ev::Tick => {
+                // The phone's web window: closed a while after it was put away, and with the phone's own page.
+                if phone_web.as_ref().is_some_and(|p| !pages.contains(WEB_RESOURCE) || (!p.shown && !p.keep && p.hidden_at.elapsed() >= WEB_KEEP)) {
+                    phone_web = None;
+                    send(&writer, FROM_LOG, &[b"phone web", b"closed"]);
+                }
                 // Which window is the game's is asked again once a second (or right away if the current
                 // handle disappeared, e.g. fullscreen/borderless toggle): the one vimp.asi passed can be
                 // another window of the game (larp's monitor-sized backdrop), or the game can remake its own.
@@ -1017,6 +1201,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     if (want - scale).abs() > 0.001 {
                         scale = want;
                         set_page_scale(&webview, scale);
+                        if let Some(pw) = &phone_web {
+                            set_page_scale(&pw.view, scale);
+                            let _ = pw.view.set_bounds(pw.place.bounds(scale, pw.shown));
+                        }
                     }
                     if any_page && capture.is_none() && !capture_failed {
                         let w = writer.clone();
@@ -1390,6 +1578,11 @@ fn handle_ipc(calls: &Arc<Mutex<TcpStream>>, proxy: &tao::event_loop::EventLoopP
         Some(IpcMsg::OpenUrl { url }) => {
             open_external(&url);
         }
+        Some(IpcMsg::Web { res, place }) => {
+            if res == WEB_RESOURCE {
+                let _ = proxy.send_event(Ev::Web(place));
+            }
+        }
         Some(IpcMsg::Log { res, msg, stack }) => {
             if !valid_resource_name(&res) {
                 return;
@@ -1407,11 +1600,13 @@ fn handle_ipc(calls: &Arc<Mutex<TcpStream>>, proxy: &tao::event_loop::EventLoopP
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum IpcMsg {
     RootReady,
     Call { id: String, res: String, name: String, body: String },
     OpenUrl { url: String },
+    /// `place` None: put away.
+    Web { res: String, place: Option<WebPlace> },
     Log { res: String, msg: String, stack: Option<String> },
 }
 
@@ -1427,6 +1622,20 @@ fn parse_ipc(raw: &str) -> Option<IpcMsg> {
             body: json_string_field(raw, "body").unwrap_or_else(|| "{}".to_string()),
         }),
         "open_url" => Some(IpcMsg::OpenUrl { url: json_string_field(raw, "url")? }),
+        "web" => {
+            let res = json_string_field(raw, "res")?;
+            let url = json_string_field(raw, "url").unwrap_or_default();
+            if url.is_empty() {
+                return Some(IpcMsg::Web { res, place: None });
+            }
+            let n = |k: &str| json_string_field(raw, k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && (0.0..10_000.0).contains(v));
+            let place = WebPlace { url, x: n("x")?, y: n("y")?, w: n("w")?, h: n("h")? };
+            // Never a sliver someone could press without seeing what it is.
+            if place.w < 240.0 || place.h < 300.0 || !web_allowed(&web_site(), &place.url) {
+                return None;
+            }
+            Some(IpcMsg::Web { res, place: Some(place) })
+        }
         "log" => Some(IpcMsg::Log {
             res: json_string_field(raw, "res")?,
             msg: json_string_field(raw, "msg")?,
@@ -2170,6 +2379,9 @@ window.addEventListener('message',e=>{const d=e.data;if(!d||typeof d!=='object')
   window.ipc.postMessage(JSON.stringify({t:'call',id:ipcId,res:target,name,body}));
  }else if(d.__vimpOpenUrl===1&&typeof d.url==='string'){
   window.ipc.postMessage(JSON.stringify({t:'open_url',url:d.url}));
+ }else if(d.__vimpWeb===1){
+  const n=v=>String(Number(v)||0);
+  window.ipc.postMessage(JSON.stringify({t:'web',res:owner.res,url:typeof d.url==='string'?d.url:'',x:n(d.x),y:n(d.y),w:n(d.w),h:n(d.h)}));
  }else if(d.__vimpLog===1&&typeof d.msg==='string'){
   const m={t:'log',res:owner.res,msg:d.msg.slice(0,512)};if(typeof d.stack==='string')m.stack=d.stack.slice(0,2048);
   window.ipc.postMessage(JSON.stringify(m));
@@ -2204,6 +2416,7 @@ window.ipc.postMessage(JSON.stringify({t:'root_ready'}));
 const SHIM: &str = r#"(function(){var R=__RES__,RL=R.toLowerCase(),P=window.parent,RO='http://nui.localhost',pend={},seq=1;
 window.GetParentResourceName=function(){return R};
 window.invokeNative=function(t,a){if(t==='openUrl'&&typeof a==='string')P.postMessage({__vimpOpenUrl:1,url:a},RO)};
+if(RL==='vimp-phone')window.sixmWeb=function(u,r){P.postMessage(u?{__vimpWeb:1,url:String(u),x:r.x,y:r.y,w:r.width,h:r.height}:{__vimpWeb:1},RO)};
 window.addEventListener('message',function(e){
  if(e.origin==='null'||e.origin==='http://personal.localhost'){e.stopImmediatePropagation();return}
  if(e.source===P&&e.origin===RO&&e.data&&e.data.__vimpReply===1){
@@ -2286,6 +2499,29 @@ if(window.CSSStyleDeclaration){
 
 #[cfg(test)]
 mod tests {
+    /// SIX M: the phone's web window shows the site alone, asked for by the phone alone, and never as a sliver.
+    #[test]
+    fn the_phones_web_window_is_the_site_only() {
+        use super::*;
+        for ok in ["https://snakepot.com", "https://snakepot.com/phone?invite=ob-1&k=2", "https://snakepot.com#x"] {
+            assert!(web_allowed(WEB_SITE, ok), "{ok}");
+        }
+        for no in ["https://snakepot.com.evil.io/", "https://snakepot.com@evil.io/", "http://snakepot.com/", "https://evil.io/https://snakepot.com", "https://snakepot.community/", "javascript:1", "https://snakepot.com/ x"] {
+            assert!(!web_allowed(WEB_SITE, no), "{no}");
+        }
+        let ask = |url: &str, w: &str| parse_ipc(&format!(r#"{{"t":"web","res":"vimp-phone","url":"{url}","x":"10","y":"20","w":"{w}","h":"700"}}"#));
+        assert_eq!(
+            ask("https://snakepot.com/phone", "390"),
+            Some(IpcMsg::Web { res: "vimp-phone".into(), place: Some(WebPlace { url: "https://snakepot.com/phone".into(), x: 10.0, y: 20.0, w: 390.0, h: 700.0 }) })
+        );
+        assert_eq!(ask("https://evil.io/", "390"), None);
+        assert_eq!(ask("https://snakepot.com/phone", "3"), None);
+        assert_eq!(ask("https://snakepot.com/phone", "NaN"), None);
+        assert_eq!(ask("", "390"), Some(IpcMsg::Web { res: "vimp-phone".into(), place: None }));
+        let p = WebPlace { url: String::new(), x: 100.0, y: 50.0, w: 300.0, h: 600.0 };
+        assert!(p.holds(1.5, 150, 75) && p.holds(1.5, 599, 974) && !p.holds(1.5, 149, 75) && !p.holds(1.5, 600, 100));
+    }
+
     use super::*;
 
     #[test]

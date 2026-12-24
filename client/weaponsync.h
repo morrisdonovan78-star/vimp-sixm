@@ -202,13 +202,13 @@ int giveInternal(const Ped& p, uint32_t item, int32_t ammo) {
     return result;
 }
 
-// giveInternal with the rounds, then -1 and 0 while the request is refused (an item with no ammo). >0: given.
+// giveInternal with the rounds, then -1 and 0 while it is refused (an item with no ammo: a ball). >0: given.
 int giveInternalAny(const Ped& p, uint32_t item, int* asked) {
     int r = -100;
     for (int i = 0; i < 3; ++i) {
         r = giveInternal(p, item, static_cast<int32_t>(arm::kGiveAmmo[i]));
         if (asked) *asked = i;
-        if (r != -11) break;
+        if (r > 0 || r == -20 || r == -100) break;
     }
     if (r > 0) ++g_internalGiven;
     else if (r != -100) ++g_internalFailed;
@@ -398,6 +398,7 @@ uint32_t itemOfInfo(uint64_t inv, uint32_t info) {
 uint32_t heldItem(Ped p, bool* mapped = nullptr) {
     uint32_t held = arm::normalize(currentWeapon(p));
     if (mapped) *mapped = false;
+    if (!held) held = sports::inHand(p);
     if (!held || g_on != 1 || weaponExists(held)) return held;
     uint32_t item = itemOfInfo(inventoryOf(pedId(p)), held);
     if (!item) return held;

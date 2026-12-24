@@ -94,6 +94,21 @@ int guardedAddRounds(Ped me, uint32_t item, int rounds) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
+// The rounds of a weapon we have, set to exactly this many. False: nothing set.
+bool guardedSetRounds(Ped me, uint32_t item, int rounds) {
+    __try {
+        const uint32_t type = vh::invoke<uint32_t>(0x70CEED7D1368EFE5ull, item);  // _GET_AMMO_RECOMMENDED_TYPE_FOR_WEAPON
+        if (!type || rounds < 0 || rounds > 9999) return false;
+        vh::invoke<void>(0xEE189281A02E1E0Full, me, type, rounds, 0u);  // SET_PED_AMMO_BY_TYPE
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool hasWeapon(Ped me, uint32_t item) {
+    __try {
+        return vh::invoke<BOOL>(kHasPedGotWeapon, me, item, 0, FALSE) != 0;  // HAS_PED_GOT_WEAPON
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // Our ped gets the weapon: the inventory's own add (what GiveWeaponToPed uses), then the game's give steps.
 void give(const Ground& g) {
     Ped me = PLAYER::PLAYER_PED_ID();

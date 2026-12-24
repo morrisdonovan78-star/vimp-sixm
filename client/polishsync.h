@@ -16,6 +16,8 @@ constexpr uint8_t NODE_AIRCRAFT = 18;
 constexpr uint8_t NODE_VEH_DAMAGE = 19;
 constexpr uint8_t NODE_PED_PROPS = 20;
 constexpr uint8_t EVENT_PROJECTILE = 9;
+constexpr uint8_t EVENT_TAKE = 12;    // SIX M: someone takes a thrown ball (throwsync::encodeTake)
+constexpr uint8_t EVENT_FLIGHT = 11;  // SIX M: where a thrown thing is now (throwsync::Where)
 
 // Verified ViceHook native hashes (sdk/inc/natives.h).
 constexpr uint64_t kIsPedReloading = 0x739BA6AEDB4EFF39ull;         // IS_PED_RELOADING
@@ -64,11 +66,26 @@ struct State {
 struct Thrown {
     uint16_t net = 0;
     throwsync::Flight f;
+    throwsync::Track track;
+    uint64_t askedAt = 0;
     int ticket = 0;     // its stand-in asked for (askStandIn); 0 once it came
     Object obj{};
     bool done = false;  // ended: removed as soon as its stand-in is there
 };
 std::vector<Thrown> g_thrown;
+struct Ours {  // a thrown thing of ours that still exists
+    uint64_t firstAt = 0;    // when it left the hand
+    int askedBy = -1;        // the player it is being handed to: the game lets go of a deleted thing at the end of the frame
+    uint64_t askedAt = 0;
+    Entity e{};
+    uint32_t seq = 0;
+    uint64_t model = 0;
+    float az = -9.8f;
+    throwsync::Teller tell;
+};
+std::vector<Ours> g_ours;
+int g_endSaid = 0;
+uint32_t g_seq = 0, g_whereTx = 0, g_whereRx = 0;
 throwsync::Measure g_measure;
 Entity g_measured{}, g_lastLaunched{};
 bool g_launchBroken = false, g_noModelSaid = false;
@@ -85,6 +102,7 @@ void endThrown(bool all, uint16_t net = 0);
 
 inline void reset() {
     endThrown(true);
+    g_ours.clear();
     g_measure.on = false;
     g.wasReloading = g.wasDriveby = g.wasInjured = false;
     g.reloadSource = Ped{};
@@ -144,7 +162,70 @@ inline bool playReload(uint16_t net, Remote& rm, const std::vector<uint8_t>& dat
     return applied;
 }
 
+// Free to take a ball: alive, on foot, none in hand. at: the middle of the body.
+inline bool freeHands(Ped me, float at[3]) {
+    if (!me.valid() || ENTITY::IS_ENTITY_DEAD(me) || PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE) || sports::inHand(me)) return false;
+    const Vector3 c = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    at[0] = c.x, at[1] = c.y, at[2] = c.z;
+    return true;
+}
+inline bool takeBall(uint32_t item) {
+    Ped me = PLAYER::PLAYER_PED_ID();
+    const sports::Thing* what = sports::ofItem(item);
+    if (!what || !what->thrown || !me.valid() || ENTITY::IS_ENTITY_DEAD(me)) return false;
+    const int r = wsync::giveInternalAny(me, item, nullptr);
+    guardedSetWeapon(me, item);
+    return r > 0;
+}
+
 inline void onEvent(uint16_t net, uint8_t ev, const std::vector<uint8_t>& d) {
+    if (ev == EVENT_TAKE) {
+        uint16_t thrower = 0;
+        uint32_t seq = 0;
+        if (!throwsync::decodeTake(d, thrower, seq) || static_cast<int>(thrower) != g_myId) return;
+        for (auto it = g_ours.begin(); it != g_ours.end(); ++it) {
+            if (it->seq != seq) continue;
+            const sports::Thing* what = sports::ofModel(it->model);
+            if (!what || !what->thrown) return;  // a grenade is nobody's to take
+            if (it->askedBy >= 0) return;        // the first to ask gets it
+            it->askedBy = net;
+            it->askedAt = nowMs();
+            deleteProp(it->e);                   // whereSend says whose it is once it is really gone
+            return;
+        }
+        return;  // someone else was first, or it is gone: they were told
+    }
+    if (ev == EVENT_FLIGHT) {
+        throwsync::Where w;
+        if (!throwsync::decodeWhere(d, w)) return;
+        if ((w.flags & throwsync::kTaken) && static_cast<int>(w.model & 0xFFFF) == g_myId) {
+            const uint32_t item = static_cast<uint32_t>(w.model >> 16);
+            const bool ok = takeBall(item);
+            logf("throw: we took player %u's #%u: 0x%08X in hand%s", net, w.seq, item, ok ? "" : " (the game refused it)");
+        }
+        ++g_whereRx;
+        const uint64_t now = nowMs();
+        int live = 0;
+        for (auto& t : g_thrown) {
+            live += t.done ? 0 : 1;
+            if (t.net == net && t.f.l.seq == w.seq) {
+                t.track.hear(w, now);
+                return;
+            }
+        }
+        // Thrown before we came near (or its launch was not shown): shown from here on.
+        if ((w.flags & throwsync::kGone) || live >= throwsync::kMaxFlights) return;
+        Thrown t;
+        t.net = net;
+        t.f.l.model = w.model;
+        t.f.l.seq = w.seq;
+        std::memcpy(t.f.l.pos, w.pos, sizeof w.pos);
+        t.f.start = now;
+        t.track.hear(w, now);
+        t.ticket = askStandIn(w.model, w.pos);
+        if (t.ticket) g_thrown.push_back(t);
+        return;
+    }
     if (ev == EVENT_PROJECTILE && d.size() >= throwsync::kOldSize) {
         ++g.projRx;
         throwsync::Launch l;
@@ -153,7 +234,11 @@ inline void onEvent(uint16_t net, uint8_t ev, const std::vector<uint8_t>& d) {
             return;
         }
         int live = 0;
-        for (auto& t : g_thrown) live += t.done ? 0 : 1;
+        for (auto& t : g_thrown) {
+            live += t.done ? 0 : 1;
+            // Its first Where came before its launch (that one waits 150 ms for the fall): it is on show already.
+            if (l.seq && t.net == net && t.f.l.seq == l.seq) return;
+        }
         Thrown t;
         t.net = net;
         t.f.l = l;
@@ -354,12 +439,79 @@ inline void onBoom(const std::vector<uint8_t>& d) {
 
 // Ours: a projectile we launched is read now and kMeasureMs later, then sent (throwsync.h). Every frame: the game
 // finds it only in the frame after its launch.
+inline bool guardedRot(Entity e, Vector3& r) {
+    __try { r = vh::invoke<Vector3>(0x3CD34B701F635079ull, e, 2); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }  // GET_ENTITY_ROTATION
+}
+// Where each thrown thing of ours is, for as long as it exists (throwsync.h, Where).
+inline void whereSend(uint64_t now) {
+    for (auto it = g_ours.begin(); it != g_ours.end();) {
+        Ours& o = *it;
+        throwsync::Where w;
+        w.seq = o.seq;
+        w.model = o.model;
+        w.ms = static_cast<uint32_t>(now);
+        Vector3 v{}, r{};
+        const bool here = ENTITY::DOES_ENTITY_EXIST(o.e) && guardedSpeedVec(o.e, v);
+        if (!here) {
+            const sports::Thing* what = o.askedBy >= 0 ? sports::ofModel(o.model) : nullptr;
+            const bool mine = what && o.askedBy == g_myId;
+            w.flags = throwsync::kGone;
+            if (what && !mine) {
+                w.model = throwsync::takenBy(what->item, static_cast<uint16_t>(o.askedBy));
+                w.flags |= throwsync::kTaken;
+            }
+            pushEvent(EVENT_FLIGHT, throwsync::encodeWhere(w), now);
+            if (mine) logf("throw: our own #%u picked up again%s", o.seq, takeBall(what->item) ? "" : " (the game refused it)");
+            else if (what) logf("throw: player %d took our #%u", o.askedBy, o.seq);
+            else logf("throw: ours #%u is gone here (picked up, gone off or taken away): told", o.seq);
+            it = g_ours.erase(it);
+            continue;
+        }
+        // Our own ball: the game has no way to pick it up again, so it is taken like a friend's, by reaching it.
+        if (!o.firstAt) o.firstAt = now;
+        if (o.askedBy < 0 && now > o.firstAt + 1200 && now > o.askedAt + 2000) {
+            const sports::Thing* what = sports::ofModel(o.model);
+            float at[3];
+            if (what && what->thrown && freeHands(PLAYER::PLAYER_PED_ID(), at)) {
+                const Vector3 c = ENTITY::GET_ENTITY_COORDS(o.e, FALSE);
+                const float b[3] = {c.x, c.y, c.z};
+                if (sports::inReach(at, b)) {
+                    o.askedBy = g_myId;
+                    o.askedAt = now;
+                    deleteProp(o.e);
+                }
+            }
+        }
+        if (o.askedBy >= 0 && now > o.askedAt + 1000) {
+            logf("throw: player %d asks for our #%u, which the game does not let go: it stays ours", o.askedBy, o.seq);
+            o.askedBy = -1;
+        }
+        w.vel[0] = v.x, w.vel[1] = v.y, w.vel[2] = v.z;
+        if (g_cfg.carProbe) {
+            Vector3 p = ENTITY::GET_ENTITY_COORDS(o.e, FALSE);
+            logf("ball: ours %u %llu %.3f %.3f %.3f", o.seq, (unsigned long long)now, p.x, p.y, p.z);
+        }
+        if (o.tell.due(w.vel, o.az, now)) {
+            Vector3 p = ENTITY::GET_ENTITY_COORDS(o.e, FALSE);
+            w.pos[0] = p.x, w.pos[1] = p.y, w.pos[2] = p.z;
+            if (guardedRot(o.e, r)) w.rot[0] = r.x, w.rot[1] = r.y, w.rot[2] = r.z;
+            if (o.tell.rested) w.flags = throwsync::kResting;
+            pushEvent(EVENT_FLIGHT, throwsync::encodeWhere(w), now);
+            ++g_whereTx;
+        }
+        ++it;
+    }
+}
+
 inline void throwSend(Ped me, uint64_t now) {
     if (g_launchBroken) return;
+    whereSend(now);
     if (g_measure.due(now)) {
         Vector3 v{};
         bool alive = ENTITY::DOES_ENTITY_EXIST(g_measured) && guardedSpeedVec(g_measured, v);
         throwsync::Launch l = g_measure.finish(alive, v.z, now);
+        for (auto& o : g_ours)
+            if (o.seq == l.seq && l.az < 0) o.az = l.az;
         pushEvent(EVENT_PROJECTILE, throwsync::encode(l), g_measure.at);
         ++g.projTx;
         if (g.projTx <= 8 || (g.projTx & (g.projTx - 1)) == 0)
@@ -389,11 +541,19 @@ inline void throwSend(Ped me, uint64_t now) {
     l.vel[1] = v.y;
     l.vel[2] = v.z;
     l.model = modelKeyOf(e);
+    if (const sports::Thing* what = sports::ofModel(l.model)) l.weapon = what->item;  // read after the throw it is our fists
     if (!l.model) {
         if (!g_noModelSaid) logf("throw: a projectile of ours with no model read: not sent");
         g_noModelSaid = true;
         return;
     }
+    l.seq = ++g_seq;
+    Ours o;
+    o.e = e;
+    o.seq = l.seq;
+    o.model = l.model;
+    if (g_ours.size() >= static_cast<size_t>(throwsync::kMaxFlights)) g_ours.erase(g_ours.begin());
+    g_ours.push_back(o);
     g_measure.start(l, now);
     g_measured = e;
 }
@@ -428,12 +588,34 @@ inline void throwStep(uint64_t now) {
                          g_thrownShown);
             }
         }
-        if (t.done || t.f.expired(now) || !t.obj.valid() || !ENTITY::DOES_ENTITY_EXIST(t.obj)) {
+        const bool told = t.track.any();
+        if (t.done || (told || t.track.gone ? t.track.ended(now) : t.f.expired(now)) || !t.obj.valid() || !ENTITY::DOES_ENTITY_EXIST(t.obj)) {
+            if (g_endSaid++ < 40)
+                logf("throw: player %u's #%u taken away: %s%s%s%s", t.net, t.f.l.seq, t.done ? "done " : "", t.track.gone ? "its thrower's is gone " : "",
+                     told && t.track.ended(now) ? "told nothing " : "", t.obj.valid() && ENTITY::DOES_ENTITY_EXIST(t.obj) ? "" : "THE GAME REMOVED IT");
             deleteProp(t.obj);
             it = g_thrown.erase(it);
             continue;
         }
-        float p[3], v[3];
+        float p[3], v[3], rot[3];
+        if (told && t.track.where(now, p, rot)) {
+            // A ball within reach is taken by walking to it or getting in its way, as a pass is caught. Not in its first
+            // moment (it leaves its thrower's hand), and not with one in hand already.
+            const sports::Thing* what = sports::ofModel(t.f.l.model);
+            if (what && what->thrown && now > t.f.start + 500 && (!t.askedAt || now > t.askedAt + 1000)) {
+                float at[3];
+                if (freeHands(PLAYER::PLAYER_PED_ID(), at) && sports::inReach(at, p)) {
+                    t.askedAt = now;
+                    pushEvent(EVENT_TAKE, throwsync::encodeTake(t.net, t.f.l.seq), now);
+                    logf("throw: player %u's #%u is within our reach: asked for", t.net, t.f.l.seq);
+                }
+            }
+            ENTITY::SET_ENTITY_COORDS_NO_OFFSET(t.obj, vec(p[0], p[1], p[2]), FALSE, FALSE, FALSE, -1.0f);
+            ENTITY::SET_ENTITY_ROTATION(t.obj, vec(rot[0], rot[1], rot[2]), 2, TRUE);
+            if (g_cfg.carProbe) logf("ball: theirs %u %llu %.3f %.3f %.3f", t.f.l.seq, (unsigned long long)now, p[0], p[1], p[2]);
+            ++it;
+            continue;
+        }
         t.f.where(now, p);
         if (!t.f.resting) {
             float gz = 0;

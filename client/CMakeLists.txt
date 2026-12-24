@@ -255,6 +255,10 @@ target_compile_options(crouch_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(throwsync_test throwsync_test.cpp)
 target_compile_options(throwsync_test PRIVATE /W4 /EHsc /utf-8)
 
+# simclock_test: poses stamped at the physics' moment (simclock.h), no game.
+add_executable(simclock_test simclock_test.cpp)
+target_compile_options(simclock_test PRIVATE /W4 /EHsc /utf-8)
+
 # npcowner_test: whose game makes the people where two players meet (npcowner.h), no game.
 add_executable(npcowner_test npcowner_test.cpp)
 target_compile_options(npcowner_test PRIVATE /W4 /EHsc /utf-8)

@@ -106,6 +106,103 @@ int main() {
         facing(v2, pitch, heading);
         check(near(heading, 1.5708f) && near(pitch, 0.7854f), "to -x and up: heading 90 degrees left, pitch 45");
     }
+    {   // SIX M: where a thrown thing really goes (Where, Teller, Track)
+        Launch l;
+        l.model = 1;
+        l.seq = 7;
+        Launch r;
+        check(encode(l).size() == kSeqSize && decode(encode(l), r) && r.seq == 7, "a launch with its number");
+        l.seq = 0;
+        check(encode(l).size() == kSize && decode(encode(l), r) && r.seq == 0, "a launch without: as before");
+        Where w;
+        w.seq = 3;
+        w.ms = 5000;
+        w.model = 9;
+        w.pos[1] = -4;
+        w.vel[2] = 2;
+        w.rot[0] = 1;
+        w.flags = kResting;
+        Where q;
+        check(encodeWhere(w).size() == kWhereSize && decodeWhere(encodeWhere(w), q) && q.seq == 3 && q.ms == 5000 && q.model == 9 &&
+                  near(q.pos[1], -4) && near(q.vel[2], 2) && near(q.rot[0], 1) && q.flags == kResting, "where it is: read back");
+        w.pos[0] = std::nanf("");
+        check(!decodeWhere(encodeWhere(w), q), "where it is: not a number is not taken");
+    }
+    {
+        uint16_t who = 0;
+        uint32_t seq = 0;
+        check(decodeTake(encodeTake(513, 70000), who, seq) && who == 513 && seq == 70000, "asking for a ball: read back");
+        check(!decodeTake({1, 2, 3}, who, seq) && !decodeTake(encodeTake(1, 0), who, seq), "asking for nothing: not taken");
+        const uint64_t by = takenBy(0x665A20B5u, 513);
+        check((by & 0xFFFF) == 513 && static_cast<uint32_t>(by >> 16) == 0x665A20B5u, "who has it, and what");
+    }
+    {
+        Teller t;
+        float v[3] = {4, 0, 3};
+        check(t.due(v, -9.8f, 1000), "said at once");
+        v[2] = 3 - 0.098f;
+        check(!t.due(v, -9.8f, 1010), "falling as it should: not said again yet");
+        v[2] = 3 - 0.49f;
+        check(t.due(v, -9.8f, 1050), "every 50 ms");
+        v[2] = 2.4f;
+        check(!t.due(v, -9.8f, 1060), "10 ms on");
+        v[2] = -2;
+        v[0] = -4;
+        check(t.due(v, -9.8f, 1070), "a bounce off the board: said at once");
+        float still[3] = {0, 0, 0};
+        check(t.due(still, -9.8f, 1200) && t.rested, "come to rest: said");
+        check(!t.due(still, -9.8f, 2000), "lying still: rarely");
+        check(t.due(still, -9.8f, 1200 + kSayRestMs), "but it goes on being said");
+    }
+    {   // A ball that drops from 3 m, bounces and rises: the other game shows the bounce, not a ball through the floor.
+        Track k;
+        Teller t;
+        float worst = 0, lowest = 9;
+        float z = 3, vz = 0;
+        std::vector<std::pair<uint64_t, float>> truth;
+        const uint64_t lag = 60, skew = 777000;
+        std::vector<std::pair<uint64_t, Where>> wire;
+        for (uint64_t ms = 1000; ms < 3500; ms += 10) {
+            vz += -9.8f * 0.01f;
+            z += vz * 0.01f;
+            if (z < 0.12f) {
+                z = 0.12f;
+                vz = -vz * 0.75f;
+            }
+            truth.push_back({ms, z});
+            float v[3] = {0, 0, vz};
+            if (t.due(v, -9.8f, ms)) {
+                Where w;
+                w.seq = 1;
+                w.model = 1;
+                w.ms = static_cast<uint32_t>(ms);
+                w.pos[2] = z;
+                w.vel[2] = vz;
+                wire.push_back({ms + lag + (ms / 10 % 3) * 10, w});
+            }
+        }
+        size_t next = 0;
+        int shown = 0;
+        for (uint64_t ms = 1000; ms < 3400; ms += 10) {
+            while (next < wire.size() && wire[next].first <= ms) k.hear(wire[next].second, skew + wire[next].first), ++next;
+            float p[3], rot[3];
+            if (!k.where(skew + ms, p, rot)) continue;
+            ++shown;
+            lowest = std::fmin(lowest, p[2]);
+            const int64_t at = static_cast<int64_t>(ms) - static_cast<int64_t>(lag + kBehindMs);
+            for (auto& [m, h] : truth)
+                if (static_cast<int64_t>(m) == at) worst = std::fmax(worst, std::fabs(h - p[2]));
+        }
+        std::printf("  bounce: %d frames shown, %.3f m off at worst, lowest %.3f m, %zu messages\n", shown, worst, lowest, wire.size());
+        check(shown > 200 && worst < 0.10f, "a bouncing ball is within 10 cm of the thrower's all the way");
+        check(lowest > 0.05f, "and never through the floor");
+        check(!k.ended(skew + 3400) && k.ended(skew + 3500 + kSilentMs + 200), "told nothing for long: taken away");
+        check(!k.ended(k.heardAt - 1), "heard after this frame's clock was read: not silence");
+        Where g;
+        g.flags = kGone;
+        k.hear(g, skew + 3500);
+        check(k.ended(skew + 3500), "picked up by its thrower: gone here too");
+    }
     std::printf("throwsync_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

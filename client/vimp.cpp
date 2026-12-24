@@ -56,6 +56,7 @@
 #include "chatcmd.h"
 #include "anim.h"
 #include "jitter.h"
+#include "simclock.h"
 #include "gamewindow.h"
 #include "ui_kit.h"
 #include "concore.h"
@@ -1629,7 +1630,7 @@ struct MyVehicle {
     bool modelSent = false;
     uint64_t lastNear = 0;
     float prev[3] = {0, 0, 0};
-    uint64_t prevT = 0, rotSaid = 0;
+    uint64_t prevT = 0, prevWall = 0, rotSaid = 0;
     uint16_t epoch = 0;   // the server's count of hand-overs (KIND_OWNER): our MOVEs of it carry it
     bool handed = false;  // the server handed it to us (it was someone else's copy)
     float prevAng[3] = {0, 0, 0};  // pitch, roll, heading at prevT: its spin is measured from them
@@ -1772,7 +1773,27 @@ uint64_t nowMs() {
 }
 // The shared clock as we draw and stamp with it (jitter.h ClockSlew: g_clock's estimate, reached a little at a time).
 jitter::ClockSlew g_shownClock;
-uint32_t sharedNow(uint64_t now) { return g_shownClock.have ? g_shownClock.serverNow(now) : g_clock.serverNow(now); }
+// `now` as everybody counts it, for when a message came; and the moment our game's physics is at (simclock.h), for
+// what we send and what we draw: the same clock for both, so a car beside ours keeps its place beside ours.
+simclock::Clock g_sim;
+uint32_t sharedWall(uint64_t now) { return g_shownClock.have ? g_shownClock.serverNow(now) : g_clock.serverNow(now); }
+uint32_t sharedNow(uint64_t now) { return sharedWall(g_sim.at(now)); }
+bool guardedStep(float& s, int& frame) {
+    __try {
+        s = vh::invoke<float>(0xEB31C3C7A18DFDD6ull);    // GET_FRAME_TIME
+        frame = vh::invoke<int>(0x030EFF3E882056A7ull);  // GET_FRAME_COUNT
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void simPass(uint64_t now) {
+    static bool broken = false;
+    static int last = 0;
+    float s = 0;
+    int frame = 0;
+    if (!broken && !guardedStep(s, frame)) broken = true;
+    g_sim.pass(now, broken ? 0.0 : s * 1000.0, last && frame > last ? frame - last : 1);
+    last = frame;
+}
 // How late each sender's newest poses come, by the player whose game drives the entity (its car shares it).
 std::map<uint16_t, jitter::Lateness> g_lateness;
 // How long after the pass before this one began (ms): poses read after a pause of ours waited for us (delay_stall_ms).
@@ -3030,7 +3051,7 @@ void onItem(const Item& it, uint64_t now) {
         // EVENT_PROJECTILE (S30) at once. EVENT_RELOAD (S22) goes on its player's timeline like a shot, so its copy
         // reloads after the last shots it is shown firing (played at once, it came before them, and their fire tasks
         // ended it). With no remote entry, do not carry transient reload into a later life.
-        if (it.event == 9) {
+        if (it.event == 9 || it.event == 11 || it.event == 12) {
             polishsync::onEvent(it.net, it.event, it.data);
             break;
         }
@@ -3324,7 +3345,7 @@ void applySnapshotEntries(const std::vector<wire::QuantEntry>& entries, uint64_t
             newer[newerN++] = net;
     }
     if (g_clock.have && !jitter::ownStall(g_passGap, jitterParams())) {
-        uint32_t sn = sharedNow(now);
+        uint32_t sn = sharedWall(now);
         jitter::Params k = jitterParams();
         for (int i = 0; i < newerN; ++i) {
             auto f = g_remotes.find(newer[i]);
@@ -5666,6 +5687,7 @@ namespace {
 #include "boom.h"
 #include "worldsync.h"
 #include "vehsync.h"
+#include "sports.h"
 #include "weaponsync.h"
 #include "outfitsync.h"
 #include "aimsync.h"
@@ -7956,6 +7978,23 @@ void feedMirrorVehicle(uint16_t local, uint64_t model, Pose p, uint64_t now) {
 
 // 20 times a second: which vehicle we are in and our vehicles' poses, our weapon and aim, shots,
 // health. Nodes go when they change; events when they happen. The mirror gets the same.
+bool guardedSpeedVec(Vehicle v, Vector3& out);
+// car_probe: how far off our car's stamps are, by the clock and by the physics' moment: the time its way should have
+// taken at its speed against the time between the two stamps.
+void carClock(uint64_t wall, uint64_t sim, uint64_t wall0, uint64_t sim0, float metres, float speed) {
+    static double a = 0, b = 0, am = 0, bm = 0;
+    static int n = 0;
+    static uint64_t said = 0;
+    if (!g_cfg.carProbe || speed < 15 || !wall0) return;
+    const double took = metres / speed * 1000, x = std::fabs(took - double(wall - wall0)), y = std::fabs(took - double(sim - sim0));
+    if (x > 400 || y > 400) return;
+    a += x, b += y, am = std::fmax(am, x), bm = std::fmax(bm, y), ++n;
+    if (wall - said < 3000) return;
+    said = wall;
+    logf("car clock: %d passes at speed: stamps off by %.1f ms (worst %.0f) with the clock, %.1f ms (worst %.0f) with the physics' moment",
+         n, a / n, am, b / n, bm);
+    a = b = am = bm = 0, n = 0;
+}
 void sendStage2(Ped me, uint64_t now) {
     bool connected = g_myId >= 0;
     auto mirrorIt = g_remotes.find(kMirrorId);
@@ -8107,10 +8146,21 @@ void sendStage2(Ped me, uint64_t now) {
                  vh::invoke<BOOL>(0xD69AB11FF2A2EE6Aull, mv.veh) != 0);
         }
         float ang[3] = {vp.rot[0], vp.rot[1], vp.heading};
-        if (mv.prevT && now > mv.prevT) {
-            float dt = static_cast<float>(now - mv.prevT) / 1000.0f;
+        const uint64_t simT = g_sim.at(now);
+        if (mv.prevT && simT > mv.prevT) {
+            float dt = static_cast<float>(simT - mv.prevT) / 1000.0f;
             for (int k = 0; k < 3; ++k) vp.vel[k] = (vp.pos[k] - mv.prev[k]) / dt;
             if (vp.vel[0] * vp.vel[0] + vp.vel[1] * vp.vel[1] > 200.f * 200.f) vp.vel[0] = vp.vel[1] = vp.vel[2] = 0;
+            // The physics' own speed is exact at this moment; the measured one is the mean since the last pass, and goes
+            // where the game has none for it (a car carried or placed by a script).
+            Vector3 pv{};
+            if (guardedSpeedVec(mv.veh, pv)) {
+                const float d[3] = {pv.x - vp.vel[0], pv.y - vp.vel[1], pv.z - vp.vel[2]};
+                const float far2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                const float len = std::sqrt(vp.vel[0] * vp.vel[0] + vp.vel[1] * vp.vel[1] + vp.vel[2] * vp.vel[2]);
+                carClock(now, simT, mv.prevWall, mv.prevT, len * dt, std::sqrt(pv.x * pv.x + pv.y * pv.y + pv.z * pv.z));
+                if (std::isfinite(far2) && far2 < (3 + 0.35f * len) * (3 + 0.35f * len)) vp.vel[0] = pv.x, vp.vel[1] = pv.y, vp.vel[2] = pv.z;
+            }
             // Its spin: how fast pitch, roll and heading turned since the last pass (rad/s), the short way round, as
             // its velocity is measured. A turn of over 15 rad/s (2.4 a second) is the car being put somewhere, not a
             // spin: none is sent then.
@@ -8126,7 +8176,8 @@ void sendStage2(Ped me, uint64_t now) {
         std::memcpy(mv.prev, vp.pos, sizeof mv.prev);
         std::memcpy(mv.prevAng, ang, sizeof mv.prevAng);
         mv.haveAng = true;
-        mv.prevT = now;
+        mv.prevT = simT;
+        mv.prevWall = now;
         if (inVeh && mv.veh == vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE)) vp.flags = F_VEHICLE;
         if (connected && mv.net) {
             if (!mv.modelSent) {
@@ -8167,8 +8218,10 @@ void sendStage2(Ped me, uint64_t now) {
     }
     bool weaponConfirmed = false;
     uint32_t observedWeapon = 0;
-    if (weaponAlive && readCurrentWeapon(me, observedWeapon)) {
-        const uint64_t candidate = wsync::sendable(me, observedWeapon);
+    const bool weaponRead = weaponAlive && readCurrentWeapon(me, observedWeapon) && observedWeapon;
+    const uint32_t ball = weaponAlive && !weaponRead ? sports::inHand(me) : 0;  // the game calls a ball "nothing"
+    if (weaponRead || ball || (weaponAlive && readCurrentWeapon(me, observedWeapon))) {
+        const uint64_t candidate = ball ? ball : wsync::sendable(me, observedWeapon);
         ownWeapon.step(candidate, now);
         if (ownWeapon.out == candidate) {
             weaponConfirmed = true;
@@ -9752,6 +9805,7 @@ void tick() {
 void tickBody() {
     passtime::begins();
     uint64_t now = nowMs();
+    simPass(now);
     ui::prepareFrame(now);
     passtime::lap("ui::prepareFrame");
     scripts::beginDrawFrame();
@@ -9957,15 +10011,16 @@ void tickBody() {
         p.pos[2] = at.z;
         p.heading = ENTITY::GET_ENTITY_HEADING(me);
         // From the newest pose sent at least VEL_SPAN_MS ago (at 20 Hz the last one, 50 ms, as before), else the oldest.
+        const uint64_t at0 = g_sim.at(now);
         const SentAt* from = nullptr;
         for (size_t i = g_sentPosN; i-- > 0;) {
-            if (g_sentPos[i].t >= now) continue;
+            if (g_sentPos[i].t >= at0) continue;
             from = &g_sentPos[i];
-            if (now - g_sentPos[i].t >= VEL_SPAN_MS) break;
+            if (at0 - g_sentPos[i].t >= VEL_SPAN_MS) break;
         }
-        if (from && now - from->t > 1000) from = nullptr;  // a pause: no speed from that far back
+        if (from && at0 - from->t > 1000) from = nullptr;  // a pause: no speed from that far back
         if (from) {
-            float dt = static_cast<float>(now - from->t) / 1000.0f;
+            float dt = static_cast<float>(at0 - from->t) / 1000.0f;
             for (int k = 0; k < 3; ++k) p.vel[k] = (p.pos[k] - from->pos[k]) / dt;
             float s2 = p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1];
             if (s2 > 100.0f * 100.0f) p.vel[0] = p.vel[1] = p.vel[2] = 0;  // a teleport, not a speed
@@ -9974,7 +10029,7 @@ void tickBody() {
             std::memmove(g_sentPos, g_sentPos + 1, sizeof g_sentPos - sizeof g_sentPos[0]);
             g_sentPosN--;
         }
-        g_sentPos[g_sentPosN].t = now;
+        g_sentPos[g_sentPosN].t = at0;
         std::memcpy(g_sentPos[g_sentPosN].pos, p.pos, sizeof p.pos);
         g_sentPosN++;
         p.flags = duckWatch(me, stateFlags(me), now);
@@ -10382,8 +10437,20 @@ void scriptMain() {
             if (!me.valid() || ped.a != me.a || ped.b != me.b || !wsync::on()) return -2;
             if (!wsync::weaponExists(item)) return -1;
             uint64_t inv = wsync::inventoryOf(pedId(me));
+            // The inventory refuses one we already have, and some it does not take that way (a basketball). Had: its
+            // rounds are set to what was asked, so a second round of a fight starts as full as the first. Not had: the
+            // game's own give steps, as for the copies.
+            const char* how = "asked";
             bool ok = inv && wsync::addWeaponItem(inv, item, ammo);
-            logf("weapon: a resource gave us 0x%08X with %u rounds: %s", item, ammo, ok ? "asked" : inv ? "refused" : "no inventory");
+            if (!ok && drops::hasWeapon(me, item)) {
+                ok = true;
+                how = drops::guardedSetRounds(me, item, static_cast<int>(ammo)) ? "had already: its rounds set" : "had already";
+            } else if (!ok) {
+                int asked = 0, r = wsync::giveInternalAny(me, item, &asked);
+                ok = r > 0;
+                how = ok ? "given by the game's give steps" : wsync::internalWhy(r);
+            }
+            logf("weapon: a resource gave us 0x%08X with %u rounds: %s", item, ammo, how);
             return ok ? 1 : 0;
         };
         // SetPlayerOutfit: our own ped, dressed with the function that dresses the copies (outfit_metaped.h). What we

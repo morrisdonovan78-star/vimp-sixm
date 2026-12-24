@@ -441,6 +441,8 @@ struct Player {
     world: bool,
     /// Its EXPLOSION events, rate limited (`world`).
     explosions: combat::Bucket,
+    /// SIX M: its FLIGHT events, rate limited (`world`).
+    flights: combat::Bucket,
     /// Its KIND_STATE writes, rate limited (STATE_RATE).
     state_writes: combat::Bucket,
     /// It said it shares the game's own people (HELLO_NPCS) and was answered: it may claim ENTITY_PED entities.
@@ -2368,6 +2370,7 @@ impl Core {
                 drops: false,
                 world: false,
                 explosions: combat::Bucket::new(world::EXPLOSION_BURST),
+                flights: combat::Bucket::new(world::FLIGHT_BURST),
                 state_writes: combat::Bucket::new(STATE_BURST),
                 npcs: false,
                 bucket: entities::DEFAULT_BUCKET,
@@ -2516,6 +2519,13 @@ impl Core {
                         let fair = self.players.get_mut(&id).is_some_and(|p| p.explosions.take(now, world::EXPLOSION_RATE, world::EXPLOSION_BURST));
                         let Some((at, _, _)) = vimp_proto::read_explosion(&data) else { return };
                         if net != id || !fair || !self.explosions.take(now, at, from) {
+                            return;
+                        }
+                    }
+                    if event == vimp_proto::EVENT_FLIGHT || event == vimp_proto::EVENT_TAKE {
+                        let now = self.now;
+                        let fair = self.players.get_mut(&id).is_some_and(|p| p.flights.take(now, world::FLIGHT_RATE, world::FLIGHT_BURST));
+                        if net != id || !fair || data.len() != if event == vimp_proto::EVENT_TAKE { vimp_proto::TAKE_LEN } else { vimp_proto::FLIGHT_LEN } {
                             return;
                         }
                     }

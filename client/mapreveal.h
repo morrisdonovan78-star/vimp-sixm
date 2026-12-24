@@ -18,7 +18,7 @@
 // 2. map_reveal (0 by default: off; 1: on). The game uncovers its map volume by volume: every volume loaded is in one
 //    open-addressing table (capacity, a power of two, at +0xAB5D228; the 16-byte entries at +0xAB5D230, the
 //    volume's id at +0, 0: empty). After _SET_MINIMAP_FOW_SHOULD_UPDATE(1, map) (0x0815AC2C9CD55EF4) each id is
-//    given to 0xD914996C71387FF6(id, map), map 0x36548962. 512 entries a frame (no hitch), 2 s after the screen
+//    given to 0xD914996C71387FF6(id, map), map 0x36548962. Half a millisecond a frame (no hitch), 2 s after the screen
 //    is up, and again every 5 minutes for volumes loaded since.
 //
 // A server switches both on for everyone, with nothing to change in vimp.ini: vimp_big_map_key (a key) and
@@ -47,7 +47,8 @@ constexpr uint32_t kTableAt = 0xAB5D230u;
 constexpr uint32_t kMap = 0x36548962u;
 constexpr uint64_t kRevealVolume = 0xD914996C71387FF6ull;  // (volume id, map)
 constexpr uint64_t kShouldUpdate = 0x0815AC2C9CD55EF4ull;  // _SET_MINIMAP_FOW_SHOULD_UPDATE(bool, map)
-constexpr uint32_t kPerPass = 512;
+constexpr uint32_t kPerPass = 512;       // entries a frame at most
+constexpr double kPassMs = 0.5;          // and this long: 512 took 15 to 21 ms on a frame, a hitch (measured 2026-12-23)
 
 // The first bytes of each function called, as build 1.0.2.1 has them (docs/ENGINE-ADDRESSES.md).
 struct Site {
@@ -283,7 +284,12 @@ void revealStep(Ped me, uint64_t now) {
         }
     }
     uint32_t end = g.next + kPerPass < g.cap ? g.next + kPerPass : g.cap;
+    LARGE_INTEGER freq, from, at;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&from);
     for (; g.next < end; ++g.next) {
+        QueryPerformanceCounter(&at);
+        if ((at.QuadPart - from.QuadPart) * 1000.0 / freq.QuadPart > kPassMs) break;
         uint32_t id = 0;
         if (!idAt(g.table, g.next, id) || (id && !reveal(id))) {
             g.revealBroken = true;

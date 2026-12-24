@@ -231,6 +231,13 @@ pub const EVENT_RELOAD: u8 = 8;
 pub const EVENT_PROJECTILE: u8 = 9;
 /// A player was put somewhere else (a script, a respawn, a loading screen): f32 x, y, z, where (client/blend.h).
 pub const EVENT_TELEPORT: u8 = 10;
+/// SIX M: where a thrown thing is now: u32 seq, u32 the thrower's ms, u64 model, f32 x3 pos, vel, rot, u8 flags (1 at rest,
+/// 2 gone). Sent by its thrower 20 times a second while it moves; relayed to whoever sees the thrower.
+pub const EVENT_FLIGHT: u8 = 11;
+pub const FLIGHT_LEN: usize = 53;
+/// SIX M: a player takes a thrown ball: u16 its thrower, u32 seq. The thrower's game answers with FLIGHT, flags 2 | 4.
+pub const EVENT_TAKE: u8 = 12;
+pub const TAKE_LEN: usize = 6;
 
 // MOTION node: one exclusive state (the pose flags stay as they were).
 pub const MOTION_IDLE: u8 = 0;

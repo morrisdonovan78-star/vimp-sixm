@@ -45,6 +45,14 @@ pub fn drive_pose_at(c: [f32; 3], path: &str, t: f32, speed: f32) -> Pose {
     if path == "park" {
         return Pose { pos: c, heading: 0.0, vel: [0.0; 3], flags: F_VEHICLE, rot: [0.0; 2], spin: None };
     }
+    if path == "far" {
+        // Straight on over the airfield (heading 2.40): 3 s to get to the speed, then at it, then standing after 500 m.
+        let (h, ramp) = (2.40f32, 3.0f32);
+        let run = if t < ramp { speed * t * t / (2.0 * ramp) } else { speed * (t - ramp / 2.0) };
+        let v = if run >= 500.0 { 0.0 } else { speed * (t / ramp).min(1.0) };
+        let (run, d) = (run.min(500.0), [-h.sin(), h.cos()]);
+        return Pose { pos: [c[0] + d[0] * run, c[1] + d[1] * run, c[2]], heading: h, vel: [d[0] * v, d[1] * v, 0.0], flags: F_VEHICLE, rot: [0.0; 2], spin: None };
+    }
     if path == "north" {
         // 25 m north, 2 s still, back in reverse, 2 s still: something to stand on that keeps its heading. Speeds up and
         // slows down over 2 s, as a car does.
@@ -213,7 +221,20 @@ pub fn run(s: Scenario) -> i32 {
     while !until(s.drive_s, t0, ms()) {
         let now = ms();
         let t = (now - t0) as f32 / 1000.0;
-        let p = drive_pose_at(c, &s.path, t, s.speed);
+        let mut p = drive_pose_at(c, if s.path == "echo" { "park" } else { &s.path }, t, s.speed);
+        if s.path == "echo" {
+            // The player's own car again, 0.7 s behind in its tracks: real driving over real ground (5 m beside it while it stands).
+            let theirs = cl.remotes.get(&pid).and_then(|r| r.nodes.get(&NODE_VEHICLE)).and_then(|n| vimp_proto::read_vehicle(&n.1));
+            let at = cl.server_now(now).map(|t| t.wrapping_sub(700));
+            let q = theirs.filter(|v| v.0 != 0).and_then(|v| cl.remotes.get(&v.0)).zip(at).and_then(|(r, t)| r.timeline.at(t));
+            if let Some(q) = q {
+                p = q;
+                let beside = if p.vel[0].hypot(p.vel[1]) < 6.0 { 5.0 } else { 0.0 };
+                p.pos[0] += beside * p.heading.cos();
+                p.pos[1] += beside * p.heading.sin();
+                p.flags = F_VEHICLE;
+            }
+        }
         if let Some((_, d)) = cl.remotes.get(&pid).and_then(|r| r.nodes.get(&crate::rider::NODE_STAND)) {
             if *d != stood && now >= stood_at {
                 stood = d.clone();

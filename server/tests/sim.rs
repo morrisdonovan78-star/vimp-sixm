@@ -3765,6 +3765,76 @@ fn an_explosion_reaches_the_others_once() {
     assert_eq!((w.core.explosions.told, w.core.explosions.same, w.core.explosions.refused), (1, 1, 1));
 }
 
+/// SIX M: where a thrown ball is reaches the others in order; one with the wrong size, or for someone else, does not, and
+/// a flood is cut.
+#[test]
+fn a_thrown_ball_is_followed_by_the_others() {
+    use vimp_proto::{EVENT_FLIGHT, FLIGHT_LEN};
+    let mut w = World::new(Conditions::bad(0.10), 33);
+    let a = w.add("Ana");
+    let b = w.add("Bea");
+    let walk = |w: &mut World| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(5.0));
+    };
+    w.run(1500, walk);
+    let (ida, idb) = (w.id(a), w.id(b));
+    let say = |w: &mut World, net: u16, n: u32, len: usize| {
+        let mut d = vec![0u8; len];
+        d[..4].copy_from_slice(&n.to_le_bytes());
+        let l = w.local(a);
+        w.cl[a].event(net, EVENT_FLIGHT, d, l);
+    };
+    for n in 1..=40 {
+        say(&mut w, ida, n, FLIGHT_LEN);
+        w.run(50, walk);
+    }
+    say(&mut w, ida, 1000, FLIGHT_LEN - 1);
+    say(&mut w, idb, 1001, FLIGHT_LEN);
+    w.run(3000, walk);
+    let got = |w: &World| -> Vec<u32> {
+        w.cl[b].events.iter().filter(|e| e.2 == EVENT_FLIGHT && e.0 == ida).map(|e| u32::from_le_bytes(e.3[..4].try_into().unwrap())).collect()
+    };
+    assert_eq!(got(&w), (1..=40).collect::<Vec<_>>());
+    for n in 0..2000 {
+        say(&mut w, ida, 5000 + n, FLIGHT_LEN);
+    }
+    w.run(8000, walk);
+    let flood = got(&w).len() - 40;
+    assert!((200..1999).contains(&flood), "a flood is cut: {flood} of 2000 passed");
+}
+
+/// A ball someone reaches for: the asking arrives at the others once, as the asker's own; a wrong size or another
+/// player's name on it goes nowhere.
+#[test]
+fn asking_for_a_ball_reaches_its_thrower() {
+    use vimp_proto::{EVENT_TAKE, TAKE_LEN};
+    let mut w = World::new(Conditions::bad(0.10), 34);
+    let a = w.add("Ana");
+    let b = w.add("Bea");
+    let walk = |w: &mut World| {
+        w.walk(a, at(0.0));
+        w.walk(b, at(5.0));
+    };
+    w.run(1500, walk);
+    let (ida, idb) = (w.id(a), w.id(b));
+    let mut ask = |w: &mut World, net: u16, seq: u32, len: usize| {
+        let mut d = ida.to_le_bytes().to_vec();
+        d.extend_from_slice(&seq.to_le_bytes());
+        d.resize(len, 0);
+        let l = w.local(b);
+        w.cl[b].event(net, EVENT_TAKE, d, l);
+    };
+    ask(&mut w, idb, 7, TAKE_LEN);
+    ask(&mut w, idb, 8, TAKE_LEN + 1);
+    ask(&mut w, ida, 9, TAKE_LEN);
+    w.run(3000, walk);
+    let got: Vec<_> = w.cl[a].events.iter().filter(|e| e.2 == EVENT_TAKE).map(|e| (e.0, e.3.clone())).collect();
+    let mut want = ida.to_le_bytes().to_vec();
+    want.extend_from_slice(&7u32.to_le_bytes());
+    assert_eq!(got, vec![(idb, want)]);
+}
+
 /// A game that says HELLO_WORLD is told the server's clock and weather at once, and again on each change.
 #[test]
 fn games_are_told_the_servers_clock_and_weather() {

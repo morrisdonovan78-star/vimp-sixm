@@ -649,13 +649,14 @@ inline void step(Ped me, uint64_t now) {
         Vector3 r = vh::invoke<Vector3>(0x3CD34B701F635079ull, sv.ref, 2);  // GET_ENTITY_ROTATION
         p.rot[0] = r.x;
         p.rot[1] = r.y;
-        if (sv.kind == TRAFFIC_DRIVEN && sv.prevT && now > sv.prevT && now - sv.prevT < 500) {
-            const float dt = static_cast<float>(now - sv.prevT) / 1000.0f;
+        const uint64_t simT = g_sim.at(now);  // simclock.h
+        if (sv.kind == TRAFFIC_DRIVEN && sv.prevT && simT > sv.prevT && simT - sv.prevT < 500) {
+            const float dt = static_cast<float>(simT - sv.prevT) / 1000.0f;
             for (int k = 0; k < 3; ++k) p.vel[k] = (p.pos[k] - sv.prev[k]) / dt;
             if (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] > 100.f * 100.f) p.vel[0] = p.vel[1] = p.vel[2] = 0;
         }
         std::memcpy(sv.prev, p.pos, sizeof sv.prev);
-        sv.prevT = now;
+        sv.prevT = simT;
         Writer w(MOVE);
         w.put<uint16_t>(sv.net);
         w.put<uint32_t>(++g_seq);

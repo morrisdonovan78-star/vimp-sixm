@@ -704,13 +704,14 @@ void step(Ped me, uint64_t now) {
         p.pos[1] = c.y;
         p.pos[2] = c.z;
         p.heading = ENTITY::GET_ENTITY_HEADING(m.ref);
-        if (m.prevT && now > m.prevT) {
-            float dt = static_cast<float>(now - m.prevT) / 1000.0f;
+        const uint64_t simT = g_sim.at(now);  // simclock.h
+        if (m.prevT && simT > m.prevT) {
+            float dt = static_cast<float>(simT - m.prevT) / 1000.0f;
             for (int k = 0; k < 3; ++k) p.vel[k] = (p.pos[k] - m.prev[k]) / dt;
             if (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] > 50.f * 50.f) p.vel[0] = p.vel[1] = p.vel[2] = 0;  // a jump in place
         }
         std::memcpy(m.prev, p.pos, sizeof m.prev);
-        m.prevT = now;
+        m.prevT = simT;
         p.flags = stateFlags(m.ref);
         // S9: detect NPC reaction state (knockdown / fleeing) and send NODE_NPC_REACT when changed.
         uint8_t rk = REACT_NONE;

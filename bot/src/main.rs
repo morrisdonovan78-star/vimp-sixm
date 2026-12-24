@@ -49,6 +49,10 @@ struct Cfg {
     seconds: Option<u64>,
     /// Ghost mode: replay this player's poses `delay` seconds later.
     ghost: Option<String>,
+    /// --take: the ghost takes the other's ball once it lies still.
+    take: bool,
+    /// --fighter: stands where a fight puts it (battles:park, battles:round), is hurt by hits and dies of them.
+    fighter: bool,
     delay: f32,
     offset: [f32; 2],
     /// Replay mode: one bot that plays a client's recording (record=1, vimp-rec-<name>.csv), in a loop.
@@ -124,6 +128,8 @@ fn parse_cfg(mut a: impl Iterator<Item = String>) -> Cfg {
         wander: false,
         seconds: None,
         ghost: None,
+        take: false,
+        fighter: false,
         delay: 3.0,
         offset: [1.5, 0.0],
         replay: None,
@@ -149,6 +155,14 @@ fn parse_cfg(mut a: impl Iterator<Item = String>) -> Cfg {
     while let Some(k) = a.next() {
         if k == "--showcase" {
             c.showcase = true;
+            continue;
+        }
+        if k == "--fighter" {
+            (c.fighter, c.scripts, c.radius, c.speed) = (true, true, 0.0, 0.0);
+            continue;
+        }
+        if k == "--take" {
+            c.take = true;
             continue;
         }
         if k == "--wander" {
@@ -490,7 +504,7 @@ fn scenario_args() -> Option<scenario::Scenario> {
             "--server" => s.server = v.to_socket_addrs().ok().and_then(|mut i| i.next()).unwrap_or_else(|| usage()),
             "--name" => s.name = v,
             "--for" => s.target = v,
-            "--path" if v == "line" || v == "circle" || v == "park" || v == "north" => s.path = v,
+            "--path" if v == "line" || v == "circle" || v == "park" || v == "far" || v == "echo" || v == "north" => s.path = v,
             "--speed" => s.speed = v.parse().unwrap_or_else(|_| usage()),
             "--drive" => s.drive_s = v.parse().unwrap_or_else(|_| usage()),
             "--wait" => s.wait_s = v.parse().unwrap_or_else(|_| usage()),
@@ -587,6 +601,10 @@ fn main() {
     let mut replay_start: Option<u64> = None;
     let mut last_flags = 0u8;
     let mut ghost_net: Option<u16> = None;
+    let (mut fighter_hp, mut fighter_died) = (100i32, 0u64);
+    let mut car_told = std::collections::HashMap::new();
+    let mut ghost_gun: Option<u16> = None;
+    let (mut ball_gone, mut ball_asked) = (0u32, 0u32);
     let period = Duration::from_millis(1000 / SEND_HZ);
     let mut next_send = Instant::now();
     let mut next_status = 0u64;
@@ -644,7 +662,64 @@ fn main() {
                 eprintln!("{}: refused: {r}", b.cl.name);
                 std::process::exit(1)
             }
-            b.cl.events.clear();
+            let heard = std::mem::take(&mut b.cl.events);
+            // --ghost: what that player throws, thrown by the ghost too (EVENT_PROJECTILE, EVENT_FLIGHT), `offset` beside:
+            // one PC sees its own ball and, next to it, what another game shows of it.
+            if let (Some(id), Some(g)) = (b.cl.id, ghost_net) {
+                // The weapon in its hand too, so its copy here holds what we hold.
+                if let Some((v, d)) = b.cl.remotes.get(&g).and_then(|r| r.nodes.get(&NODE_WEAPON)).cloned() {
+                    if ghost_gun != Some(v) {
+                        ghost_gun = Some(v);
+                        b.cl.set_node(id, NODE_WEAPON, d);
+                    }
+                }
+                for (net, _, event, mut data) in heard {
+                    // Someone takes the ghost's ball: they have it, and it is said so; it is followed no further.
+                    if event == vimp_proto::EVENT_TAKE && data.len() == 6 && u16::from_le_bytes([data[0], data[1]]) == id {
+                        let seq = u32::from_le_bytes(data[2..6].try_into().unwrap());
+                        if ball_gone != seq {
+                            ball_gone = seq;
+                            let mut d = vec![0u8; vimp_proto::FLIGHT_LEN];
+                            d[..4].copy_from_slice(&seq.to_le_bytes());
+                            d[8..16].copy_from_slice(&((0x665A_20B5u64 << 16) | net as u64).to_le_bytes());
+                            d[52] = 2 | 4;
+                            b.cl.event(id, vimp_proto::EVENT_FLIGHT, d, now);
+                            println!("net {net} took ball {seq}");
+                        }
+                        continue;
+                    }
+                    // --take: the ball lying still is taken from its thrower.
+                    if event == vimp_proto::EVENT_FLIGHT && data.len() == vimp_proto::FLIGHT_LEN && net == g {
+                        let seq = u32::from_le_bytes(data[..4].try_into().unwrap());
+                        if data[52] & 4 != 0 {
+                            println!("ball {seq}: taken by net {}, item 0x{:08X}", u16::from_le_bytes([data[8], data[9]]), u32::from_le_bytes(data[10..14].try_into().unwrap()));
+                        } else if data[52] & 1 != 0 && c.take && ball_asked != seq {
+                            ball_asked = seq;
+                            let mut d = g.to_le_bytes().to_vec();
+                            d.extend(seq.to_le_bytes());
+                            b.cl.event(id, vimp_proto::EVENT_TAKE, d, now);
+                            println!("asked for ball {seq}");
+                        }
+                        if ball_gone == seq {
+                            continue;
+                        }
+                    }
+                    let at = match event {
+                        vimp_proto::EVENT_PROJECTILE => 4,
+                        vimp_proto::EVENT_FLIGHT => 16,
+                        _ => continue,
+                    };
+                    if net != g || data.len() < at + 12 {
+                        continue;
+                    }
+                    for (i, o) in c.offset.iter().enumerate() {
+                        let k = at + i * 4;
+                        let v = f32::from_le_bytes(data[k..k + 4].try_into().unwrap()) + o;
+                        data[k..k + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    b.cl.event(id, event, data, now);
+                }
+            }
             let Some(id) = b.cl.id else {
                 for d in b.cl.tick(now) {
                     let _ = b.sock.send_to(&d, c.server);
@@ -654,6 +729,10 @@ fn main() {
             if !b.model_set {
                 b.cl.set_node(id, NODE_APPEARANCE, appearance(c.model, 0));
                 b.model_set = true;
+                if c.fighter {
+                    b.cl.send_blob(blob::KIND_HELLO_COMBAT, &[]);
+                    b.cl.set_node(id, NODE_HEALTH, health(100, false));
+                }
                 if c.scripts {
                     b.cl.hello_latent();
                     b.cl.send_blob(blob::KIND_HELLO_SCRIPTS, &[]);
@@ -685,7 +764,37 @@ fn main() {
                     println!("{}: latent event {name}, {bytes} bytes", b.cl.name);
                 }
             }
+            // --fighter also says what it is told of the cars near it (NODE_VEHSTATE), each time that changes.
+            if c.fighter {
+                for (net, r) in &b.cl.remotes {
+                    if let Some((v, d)) = r.nodes.get(&vimp_proto::NODE_VEHSTATE) {
+                        if car_told.insert(*net, *v) != Some(*v) {
+                            println!("car {net} state {}", d.iter().map(|x| format!("{x:02x}")).collect::<String>());
+                        }
+                    }
+                }
+            }
+            if c.fighter && fighter_hp <= 0 && now > fighter_died + 5_000 {
+                fighter_hp = 100;
+                b.cl.set_node(id, NODE_HEALTH, health(100, false));
+            }
             for (kind, body) in std::mem::take(&mut b.cl.blobs) {
+                if c.fighter {
+                    if let Some((by, damage, gun)) = (kind == blob::KIND_HURT).then(|| blob::read_hurt(&body)).flatten() {
+                        if fighter_hp > 0 {
+                            fighter_hp -= damage as i32;
+                            fighter_died = now;
+                            println!("hurt by {by}: {damage} with 0x{gun:X}, {fighter_hp} left");
+                            b.cl.set_node(id, NODE_HEALTH, health(fighter_hp.max(0) as i16, fighter_hp <= 0));
+                        }
+                    }
+                    let event = (kind == blob::KIND_EVENT).then(|| blob::read_event(&body)).flatten();
+                    if let Some(at) = event.filter(|e| e.0 == "battles:park" || e.0 == "battles:round").and_then(|e| spawn_in(&e.1)) {
+                        println!("stands at {at:.1?}");
+                        center = Some([at[0], at[1], at[2] + 1.0]);
+                        b.prev = None;
+                    }
+                }
                 let hex = |x: &[u8]| x.iter().take(48).map(|v| format!("{v:02x}")).collect::<String>();
                 match kind {
                     blob::KIND_EVENT if c.jumptest && blob::read_event(&body).is_some_and(|(n, _)| n == "jumptest:go") => {
@@ -976,6 +1085,30 @@ fn main() {
             std::thread::sleep(left);
         }
     }
+}
+
+/// The place under the key "spawn" of a script event's msgpack arguments.
+fn spawn_in(b: &[u8]) -> Option<[f32; 3]> {
+    let find = |from: usize, key: &[u8]| b[from..].windows(key.len()).position(|w| w == key).map(|i| from + i + key.len());
+    let map = find(0, b"\xa5spawn")?;
+    let mut out = [0.0; 3];
+    for (o, k) in out.iter_mut().zip([b"\xa1x", b"\xa1y", b"\xa1z"]) {
+        let i = find(map, k)?;
+        let v = &b[i + 1..];
+        *o = match b[i] {
+            0xcb => f64::from_be_bytes(v.get(..8)?.try_into().ok()?) as f32,
+            0xca => f32::from_be_bytes(v.get(..4)?.try_into().ok()?),
+            0xd1 => i16::from_be_bytes(v.get(..2)?.try_into().ok()?) as f32,
+            0xd0 => *v.first()? as i8 as f32,
+            0xd2 => i32::from_be_bytes(v.get(..4)?.try_into().ok()?) as f32,
+            0xd3 => i64::from_be_bytes(v.get(..8)?.try_into().ok()?) as f32,
+            0xcd => u16::from_be_bytes(v.get(..2)?.try_into().ok()?) as f32,
+            0xcc => *v.first()? as f32,
+            n @ (0..=0x7f | 0xe0..=0xff) => n as i8 as f32,
+            _ => return None,
+        };
+    }
+    Some(out)
 }
 
 #[cfg(test)]

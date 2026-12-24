@@ -425,10 +425,13 @@ void forget(uint16_t net) {
     g_copies.erase(net);
 }
 
-// Blown up in its driver's game (IS_ENTITY_DEAD on a vehicle: wrecked, burnt out).
+// Blown up in its driver's game. IS_ENTITY_DEAD alone is not that: it is also true of a car whose engine died in a crash,
+// burning or not, and such a car was blown up in the other games while it stood whole in its driver's. Measured in the
+// running game (2026-12-23): a blast, or a fire that reaches the tank, leaves dead + petrol 0; a dead engine keeps its
+// petrol (1.00), with or without a fire; a tank run down to 0.04 is burning but not dead yet.
 bool isWreck(Vehicle v, bool& dead) {
     __try {
-        dead = ENTITY::IS_ENTITY_DEAD(v) != FALSE;
+        dead = ENTITY::IS_ENTITY_DEAD(v) != FALSE && vh::invoke<float>(0x92AF6741E1A564CAull, v) <= 0.001f;  // GET_VEHICLE_PETROL_TANK_HEALTH
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
