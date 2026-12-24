@@ -357,7 +357,8 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
     bool walkReload = false, reloadPlays = false;
     if (rm.reloadAt) {
         const uint64_t since = now - rm.reloadAt;
-        const bool standing = rm.aimState.on ? !rm.aimState.walking : rm.follow.standing;
+        // Without an order: standing too while its player does and only the follow takes it the last bit to its place.
+        const bool standing = rm.aimState.on ? !rm.aimState.walking : rm.follow.standing || std::hypot(vel[0], vel[1]) < 0.3f;
         bool reloading = false;
         static bool thinkBroken = false;
         guardedReloading(rm.ped, reloading);
@@ -369,6 +370,12 @@ bool frame(uint16_t id, Remote& rm, const follow::Step& o, const float cur[3], c
                     logf("aim: player %u (%s) reloads: its copy %s 400 ms on (%s; %u so far)", id, rm.name.c_str(),
                          reloading ? "reloads" : "does NOT reload", standing ? "standing, aim orders held" : "walking", g_n.reloads);
             }
+        }
+        // Steered, its walk order follows its marker, stopping and turning with it: no other order until the reload is done
+        // (a new one cut it short: 0.7 s of 2.3 when its player stopped).
+        if (rm.aimState.on && rm.aimState.walking && steers(rm.ped) && aim::reloadHolds(since, true, reloading)) {
+            rm.aimMovedAt = now;
+            return true;
         }
         if (aim::reloadHolds(since, standing, reloading)) return rm.aimState.on;
         walkReload = !standing && g_haveWalkAim && aim::reloadHolds(since, true, reloading);
