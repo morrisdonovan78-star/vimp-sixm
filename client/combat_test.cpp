@@ -464,6 +464,8 @@ void hurts() {
     check(h.due(20, false, 4400) == 0, "never below 0");
     h.given(100, 30, 5000);
     check(h.due(100, true, 5400) == -1, "nothing on the dead");
+    h.given(170, 30, 6000);
+    check(h.due(143, false, 6060) == 140, "the tenth the game kept back is taken too");
 }
 
 void armour() {

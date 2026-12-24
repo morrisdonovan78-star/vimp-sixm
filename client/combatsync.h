@@ -204,6 +204,22 @@ void blowFelt(Ped me, Entity by, int dmg) {
     }
 }
 
+// A bullet taken. APPLY_DAMAGE_TO_PED only takes the health, so we did not react to being shot (our head moved 1 cm, as
+// it does breathing). A real bullet of 1 damage into our chest from where the shooter is has the game react as it does
+// to any other (head 12-18 cm, blood, sound); the rest of the damage is given as before. Always a pistol's: a rocket's
+// would explode. Returns the damage it takes; 0: none fired (in a car, dying, who shot not known).
+constexpr Hash kFeltGun = 0x817F229B;
+int bulletFelt(Ped me, Entity by, int left, int health) {
+    if (left < 1 || health - left < 5 || !by.valid() || PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) return 0;
+    const Vector3 a = ENTITY::GET_ENTITY_COORDS(by, FALSE), b = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    const float dx = a.x - b.x, dy = a.y - b.y, l = std::sqrt(dx * dx + dy * dy);
+    if (l < 0.1f) return 0;
+    const float up = 0.35f;
+    MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY(vec(b.x + dx / l * 0.9f, b.y + dy / l * 0.9f, b.z + up + 0.05f), vec(b.x, b.y, b.z + up),
+                                                          1, TRUE, kFeltGun, Entity{}, FALSE, -1.0f, FALSE, by, Entity{});
+    return 1;
+}
+
 // The armour on each body part of our ped, and setting a part back. ViceHook's list calls the first VI_GET_PED_VITAL
 // and has the second unnamed; rage.tools' names (_GET_PED_ARMOUR_ON_BODY_PART, _FORCE_SET_PED_ARMOUR_ON_BODY_PART)
 // fit the exe: the getter reads part `part` of the ped's armour records and answers -1.0 when no piece is on it
@@ -269,7 +285,8 @@ void onHurt(const std::vector<uint8_t>& b, uint64_t now) {
     int left = armourTakes(me, dmg, from);  // the armour first (C16); 0: it took it all
     if (left > 0 && g_cfg.hurtApply) {
         Hash w = static_cast<Hash>(weapon & 0xFFFFFFFFull);
-        PED::APPLY_DAMAGE_TO_PED(me, left, -1, by, TRUE, w ? w : kNoWeapon);
+        const int felt = w && !combat::isMelee(arm::normalize(w)) ? bulletFelt(me, by, left, before) : 0;
+        if (left > felt) PED::APPLY_DAMAGE_TO_PED(me, left - felt, -1, by, TRUE, w ? w : kNoWeapon);
         g_hurt.given(before, left, now);
     } else if (left > 0) {
         setHealth(me, before - left, by);

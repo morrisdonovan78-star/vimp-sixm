@@ -424,13 +424,13 @@ struct HurtCheck {
         waiting = true;
         amount += dmg;
     }
-    // >= 0: set our health to this now (the damage did not take); -1: nothing to do.
+    // >= 0: set our health to this now (the damage did not take, or not all of it); -1: nothing to do.
     int due(int health, bool dead, uint64_t now) {
         if (!waiting || now - at < kWaitMs) return -1;
         waiting = false;
         if (dead) return -1;
         int want = std::max(0, before - amount);
-        return health > before - (amount + 1) / 2 ? want : -1;
+        return health > want ? want : -1;  // SIX M: the whole of it. A second hit within a second loses a tenth to the game
     }
 };
 

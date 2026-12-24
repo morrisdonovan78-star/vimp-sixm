@@ -385,6 +385,7 @@ fn watch_args() -> Option<watch::Watch> {
         hellos: false,
         near: 0.0,
         circle: 0.0,
+        duel: None,
         moves: Vec::new(),
         center: [0.0; 3],
     };
@@ -411,6 +412,7 @@ fn watch_args() -> Option<watch::Watch> {
             "--hit-every" => w.hit_every_s = v.parse().unwrap_or_else(|_| usage()),
             "--circle" => w.circle = v.parse().unwrap_or_else(|_| usage()),
             "--near" => w.near = v.parse().unwrap_or_else(|_| usage()),
+            "--duel" => w.duel = Some(v.parse().unwrap_or_else(|_| usage())),
             "--box" => w.moves = v.split(',').filter_map(|m| u32::from_str_radix(m.trim_start_matches("0x"), 16).ok()).collect(),
             "--damage" => w.damage = v.parse().unwrap_or_else(|_| usage()),
             "--gun" => w.gun = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),

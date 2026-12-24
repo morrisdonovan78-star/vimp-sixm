@@ -15,7 +15,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use vimp_proto::client::Client;
-use vimp_proto::{appearance, blob, shot, Pose, ENTITY_PED, ENTITY_PLAYER, ENTITY_VEHICLE, EVENT_SHOOT, NODE_APPEARANCE, NODE_IDENTITY};
+use vimp_proto::{appearance, blob, health, shot, weapon, Pose, ENTITY_PED, ENTITY_PLAYER, ENTITY_VEHICLE, EVENT_SHOOT, NODE_APPEARANCE, NODE_HEALTH, NODE_IDENTITY, NODE_WEAPON};
 
 pub struct Watch {
     pub server: SocketAddr,
@@ -30,6 +30,9 @@ pub struct Watch {
     pub near: f32,
     /// Circles them at this speed (m/s) while it is `near` (`--circle 1.2`).
     pub circle: f32,
+    /// A gunfight (`--duel 1.6`): gun up at them, stepping left and right at this speed (0: standing), hurt by their hits,
+    /// dead at no health and back 5 s later. None: no gun in hand.
+    pub duel: Option<f32>,
     /// Fights them with fists: each hit starts the next of these moves (`--box 0x..,0x..`), the damage 250 ms on.
     pub moves: Vec<u32>,
     pub damage: u16,
@@ -151,6 +154,11 @@ pub fn run(w: Watch) -> i32 {
     let mut report_at = ms() + 10000;
     let mut hits_sent = 0u32;
     let mut next_hit = ms() + 5000;
+    let (mut hp, mut dead_at, mut gun_at, mut duel_x) = (200i16, 0u64, 0u64, 0.0f32);
+    let mut duel_last = ms();
+    if w.duel.is_some() {
+        cl.set_node(me, NODE_HEALTH, health(hp, false));
+    }
     let end = ms() + w.seconds * 1000;
     while ms() < end {
         let now = ms();
@@ -166,6 +174,29 @@ pub fn run(w: Watch) -> i32 {
             // As a player: faces its way while it walks, them while it hits (measured 24-12: no sidestep with fists).
             standing.heading = if v > 0.0 { -std::f32::consts::FRAC_PI_2 - angle } else { std::f32::consts::PI - angle };
             standing.flags = if v > 0.0 { 1 /* walking */ } else { 0 };
+        }
+        if let Some(v) = w.duel {
+            if dead_at > 0 && now - dead_at > 5000 {
+                (hp, dead_at) = (200, 0);
+                cl.set_node(me, NODE_HEALTH, health(hp, false));
+                say("back alive".into());
+            }
+            let v = if dead_at > 0 { 0.0 } else if (now / 1500).is_multiple_of(2) { v } else { -v };
+            duel_x += v * (now - duel_last) as f32 / 1000.0;
+            duel_last = now;
+            standing.pos = [centre[0] + duel_x, centre[1] + w.near, centre[2]];
+            standing.vel = [v, 0.0, 0.0];
+            standing.flags = if v != 0.0 { 1 } else { 0 };
+            standing.heading = std::f32::consts::PI - (ppos[0] - standing.pos[0]).atan2(standing.pos[1] - ppos[1]);
+            if now - gun_at >= 100 {
+                gun_at = now;
+                let mut g = weapon(w.gun, dead_at == 0);
+                let wiggle = if (now / 100).is_multiple_of(2) { 0.0 } else { 0.001 };
+                for x in [ppos[0], ppos[1], ppos[2] + 0.4 + wiggle] {
+                    g.extend_from_slice(&x.to_le_bytes());
+                }
+                cl.set_node(me, NODE_WEAPON, g);
+            }
         }
         let snow = cl.server_now(now);
         if let Some((_, p)) = find(&cl) {
@@ -208,6 +239,14 @@ pub fn run(w: Watch) -> i32 {
             if kind == blob::KIND_HURT {
                 if let Some((from, dmg, weapon)) = blob::read_hurt(&body) {
                     say(format!("HURT by player {from}: {dmg} damage, weapon 0x{weapon:X}, at s={}", snow.unwrap_or(0)));
+                    if w.duel.is_some() && dead_at == 0 {
+                        hp = (hp - dmg as i16).max(0);
+                        if hp == 0 {
+                            dead_at = now;
+                            say(format!("DEAD, s={}", snow.unwrap_or(0)));
+                        }
+                        cl.set_node(me, NODE_HEALTH, health(hp, hp == 0));
+                    }
                 }
             }
         }
@@ -231,7 +270,7 @@ pub fn run(w: Watch) -> i32 {
                 cl.event(me, vimp_proto::EVENT_MELEE, vimp_proto::melee(0, 0, 0, standing.pos, 0), now);
                 say("stops fighting".into());
             }
-        } else if w.hits > 0 && hits_sent < w.hits && now >= next_hit {
+        } else if w.hits > 0 && hits_sent < w.hits && now >= next_hit && dead_at == 0 {
             let aim = [ppos[0], ppos[1], ppos[2] + 0.5];
             cl.event(me, EVENT_SHOOT, shot(aim), now);
             cl.send_blob(blob::KIND_HIT, &blob::hit(pid, w.damage, w.gun));
