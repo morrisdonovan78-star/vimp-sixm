@@ -4032,12 +4032,10 @@ void crouchProbe(Ped me, bool onFoot, float drop, uint64_t now) {
 // How we tell we crouch: the crouch button's taps turn it on and off, and the head's drop below standing (duck_drop_m)
 // checks it (crouch.h). Without a head bone the button alone tells it. Every change of the head's drop past 0.15 m
 // and of the result goes to the log ("crouch: ...").
-// Down behind something (SIX M 24-12-2026): this game's cover is not task 413 but 26 (config flag 13: not aiming out of it),
-// with the head 0.7 m down. No tap of the crouch button, and lower than a crouch: friends saw us stand in the open.
-bool guardedCoverLow(Ped me) {
-    __try {
-        return TASK::GET_IS_TASK_ACTIVE(me, 26) && PED::GET_PED_CONFIG_FLAG(me, 13) && !PED::IS_PED_RAGDOLL(me);
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+// Behind something (SIX M 24-12-2026): this game's cover is not task 413 but 26. There the stance stays crouched while we
+// rise to shoot over it, so the head tells: down behind it, or up where others can hit us.
+bool guardedInCover26(Ped me) {
+    __try { return TASK::GET_IS_TASK_ACTIVE(me, 26) != 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 namespace stance { int of(Ped p); int asked(Ped p); void set(Ped p, int to, bool atOnce); uint32_t motion(Ped p, uint32_t up); }  // stance.h
@@ -4085,7 +4083,7 @@ uint8_t duckWatch(Ped me, uint8_t f, uint64_t now) {
         // The game's own word, when this build has it (stance.h).
         if (const int st = stance::of(me); st >= 0) by = onFoot && st == 1;
         g_duckOnByInput = by;
-        if (!by && onFoot && haveHead && head.have && drop > 0.35f && guardedCoverLow(me)) by = true;
+        if (onFoot && haveHead && head.have && guardedInCover26(me)) by = drop > 0.3f;
         if (onFoot && by) f |= F_DUCK;
         static int droppedSaid = 0;
         if (toggle.dropped != droppedSaid) {

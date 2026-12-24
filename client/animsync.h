@@ -1035,11 +1035,16 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
     // SIX M (24-12-2026): the game's own stance (stance.h), kept through walking, aiming, shooting and reloading.
     if (g_cfg.duckSync && stance::asked(rm.ped) >= 0) {
         const int want = ducking && m <= anim::M_SPRINT ? 1 : 0, has = stance::asked(rm.ped);
+        // Not so 0.6 s after it was asked for (orders in quick succession swallow the change): at once.
+        const int is = stance::of(rm.ped);
+        if (is == want || !pedOrdersOk(rm.ped)) rm.crouchAt = now;
+        const bool late = now - rm.crouchAt > 600;
+        if (late) rm.crouchAt = now;
         // Asked for every frame, as the game does for a player: an order given to a copy asks for standing, and the mark
         // that keeps it down (set with it) is there for the frame.
-        if ((has != want || want) && (has == 0 || has == 1) && pedOrdersOk(rm.ped)) {
+        if ((has != want || want || late) && (has == 0 || has == 1) && pedOrdersOk(rm.ped)) {
             // Down, and an order just asked it to rise (a reload does): put back at once, or it stays half up.
-            stance::set(rm.ped, want, want && !has && stance::of(rm.ped) == 1);
+            stance::set(rm.ped, want, late || (want && !has && is == 1));
             const bool news = static_cast<int>(rm.crouchState) != want;
             rm.crouchState = static_cast<uint32_t>(want);
             static int lines = 0;
