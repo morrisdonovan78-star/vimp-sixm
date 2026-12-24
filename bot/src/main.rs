@@ -447,6 +447,7 @@ fn rider_args() -> Option<rider::Rider> {
         molotov: args.iter().any(|a| a == "--molotov"),
         fires: get("--fires").and_then(|v| v.parse().ok()).unwrap_or(0),
         phone: get("--phone").and_then(|v| v.parse().ok()).unwrap_or(0),
+        seat: get("--seat").and_then(|v| v.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))),
         seconds: get("--seconds").and_then(|v| v.parse().ok()).unwrap_or(60),
     })
 }

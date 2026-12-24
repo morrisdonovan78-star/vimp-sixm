@@ -2464,6 +2464,7 @@ void onOwner(uint16_t net, uint16_t owner, uint16_t epoch, uint8_t reason, uint6
         mv.epoch = epoch;
         mv.handed = true;
         ENTITY::SET_ENTITY_INVINCIBLE(mv.veh, FALSE);
+        ENTITY::SET_ENTITY_PROOFS(mv.veh, 0, FALSE);  // ours to crash from here (vehsync.h shield)
         ENTITY::SET_ENTITY_COLLISION(mv.veh, TRUE, TRUE, FALSE);
         g_remotes.erase(f);  // its copy stays: it is ours now
         logf("owner: vehicle %u: our copy is ours to drive now (our vehicle %u)", net, local);

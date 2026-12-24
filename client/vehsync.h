@@ -75,6 +75,7 @@ struct Copy {
     bool seatsRead = false, weIn = false;
     // SIX M: made invincible; nothing can be broken on it then, not by its owner's state either (22-12-2026).
     bool shielded = true;
+    bool crashProof = false;  // no harm from bumps here (shield)
     uint64_t openUntil = 0;  // open for a moment, to take its owner's state
     uint8_t base[vehstate::kParts] = {};  // how it read once its owner's state was on it (vehstate::sinceBase)
     bool baseKnown = false;
@@ -832,7 +833,15 @@ void watchBoarding(Ped me, uint64_t now) {
 // SIX M: a copy can be hurt here once its owner's game takes our hits (carstate.h), but the one we sit in: only its
 // owner's game may end that one. An older server passes no hits on: every copy stays whole but for its owner's state.
 bool g_hitsGo = false;
+// Crashes are its driver's own game's to judge, always: a copy led by its speed took a bump at 8 m/s for a wreck, its engine
+// at 0 and on fire, and that was told to its driver, whose car burned for a bump that cost ours nothing (24-12-2026).
+// It still dents. Bullets and blasts go on counting.
+constexpr int kProofCrash = 8;
 void shield(Copy& c, uint64_t now) {
+    if (!c.crashProof && now - c.since >= 1500) {
+        c.crashProof = true;
+        ENTITY::SET_ENTITY_PROOFS(c.v, kProofCrash, FALSE);
+    }
     const bool want = (c.weIn || !g_hitsGo) && now >= c.openUntil;
     if (want == c.shielded || now - c.since < 1500) return;
     c.shielded = want;
@@ -963,9 +972,11 @@ void copies(Ped me, uint64_t now) {
     // g_doorLockHere), our copy was locked to match, and the server gave us the wheel back while it was: ours from then
     // on, nobody unlocked it and we sent it locked to everyone. A car that becomes ours is opened here.
     for (auto& [net, c] : g_copies) {
-        if (!c.locked) continue;
+        if (!c.locked && !c.crashProof) continue;
         auto f = g_remotes.find(net);
         if (f != g_remotes.end() && f->second.spawned && f->second.ped == c.v) continue;
+        c.crashProof = false;
+        if (!c.locked) continue;
         c.locked = false;
         if (!ENTITY::DOES_ENTITY_EXIST(c.v)) continue;
         vh::invoke<void>(0xF8A2AA2669087595ull, c.v, 1);  // SET_VEHICLE_DOORS_LOCKED, 1: unlocked

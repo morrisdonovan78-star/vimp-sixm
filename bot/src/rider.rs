@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 use vimp_proto::blob;
 use vimp_proto::client::Client;
-use vimp_proto::{appearance, read_appearance, Pose, ENTITY_VEHICLE, NODE_APPEARANCE, NODE_IDENTITY};
+use vimp_proto::{
+    appearance, read_appearance, vehicle, Pose, ENTITY_VEHICLE, EVENT_ENTER_VEHICLE, EVENT_LEAVE_VEHICLE, F_VEHICLE, NODE_APPEARANCE,
+    NODE_IDENTITY, NODE_VEHICLE,
+};
 
 pub const NODE_STAND: u8 = 26;
 const NODE_ACTIVITY: u8 = 14;
@@ -47,6 +50,8 @@ pub struct Rider {
     /// Its own cutscene, seconds from and to.
     pub scene: (u64, u64),
     pub seconds: u64,
+    /// Sits in the passenger seat from the one to the other second after it found the vehicle (`--seat 4-20`); beside it else.
+    pub seat: Option<(u64, u64)>,
 }
 
 pub fn stand_node(net: u16, t: u32, off: [f32; 3], heading: f32) -> Vec<u8> {
@@ -133,6 +138,8 @@ pub fn run(r: Rider) -> i32 {
     cl.key = Some(r.name.bytes().map(|b| format!("{b:02x}")).chain(std::iter::repeat_n("0".into(), 64)).collect::<String>()[..64].into());
     let mut buf = [0u8; 1500];
     let (mut said, mut car, mut next_node) = (false, None::<u16>, 0u64);
+    let mut seat_from: Option<u64> = None;
+    let mut seated = false;
     let mut last = Pose::default();
     let mut thrown = None::<(u64, [f32; 3])>;
     let mut heard = std::collections::HashMap::new();
@@ -409,6 +416,27 @@ pub fn run(r: Rider) -> i32 {
             car = None;
             continue;
         };
+        if let Some((from, to)) = r.seat {
+            let t = now.saturating_sub(*seat_from.get_or_insert(now)) / 1000;
+            let want = t >= from && t < to;
+            if want != seated {
+                seated = want;
+                say(format!("{} vehicle {net}", if want { "gets into the passenger seat of" } else { "gets out of" }));
+                if want {
+                    cl.event(me, EVENT_ENTER_VEHICLE, vehicle(net, 0), now);
+                } else {
+                    cl.event(me, EVENT_LEAVE_VEHICLE, vehicle(net, 0), now);
+                }
+                cl.request_seat(net, 0, want);
+                cl.set_node(me, NODE_VEHICLE, if want { vehicle(net, 0) } else { vehicle(0, 0) });
+            }
+            let (s, c) = v.heading.sin_cos();
+            let (x, y) = if want { (0.4, 0.0) } else { (1.9, 0.2) };
+            let pos = [v.pos[0] + x * c - y * s, v.pos[1] + x * s + y * c, v.pos[2]];
+            last = Pose { pos, heading: v.heading, vel: v.vel, flags: if want { F_VEHICLE } else { 0 }, rot: [0.0; 2], spin: None };
+            cl.send_move(me, last, now);
+            continue;
+        }
         let mut off = r.off;
         let mut face = 0.0f32;
         if r.walk {
