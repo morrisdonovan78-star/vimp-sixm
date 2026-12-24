@@ -967,6 +967,13 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
     // - climb_follow=0: left alone 1.5 s.
     if (rm.stance == 3) {
         uint64_t held = now - rm.stanceAt;
+        if (held > 250 && (m == anim::M_RAGDOLL || m == anim::M_FALL)) {
+            // Its player lost his hold: so does the copy, there and now (it climbed on for 1.5 s, SIX M 24-12-2026).
+            TASK::CLEAR_PED_TASKS_IMMEDIATELY(rm.ped, FALSE, FALSE);
+            ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2]), FALSE, FALSE, FALSE, -1.0f);
+            clearTo(0, "climb cut off: its player fell");
+            return false;
+        }
         bool climbing = (m == anim::M_CLIMB || held < 600) && held < 3000;
         if (g_cfg.climbFollow == 2 && rm.climbTook < 0 && held >= 250) {
             bool c = PED::IS_PED_CLIMBING(rm.ped) || PED::IS_PED_VAULTING(rm.ped);
@@ -1032,7 +1039,12 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
         bool want = ducking && m <= anim::M_WALK && speed < 3.0f;
         bool moving = speed >= 0.3f;
         uint32_t st = 0;
-        if (want) st = g_crouchWay == 0 ? (moving ? kCrouchWalk : kCrouchIdle) : (moving ? kStealthWalk : kStealthIdle);
+        // SIX M (24-12-2026): crouched while it stands. No state keeps a walking copy down in this build (the walk order ends
+        // it at once), and asked for one it was taken for "does not crouch" and the whole way given up for everybody.
+        if (want && !moving) st = g_crouchWay == 0 ? kCrouchIdle : kStealthIdle;
+        const Vector3 at = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+        const float away = std::hypot(p.pos[0] - at.x, p.pos[1] - at.y);
+        if (st && away > 1.0f) st = 0;  // it still has to get there
         // The renewal every 1.5 s only for a copy the game stood up: given again on a copy still crouched, the state
         // starts its crouched walk over, and its legs were seen jumping back to the start of the stride every ~1.5 s
         // (synctest 19-12, crouch lane: a "crouch-motion" every 1.5 s through a 25 s crouched walk). Its head tells:
@@ -1071,6 +1083,11 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
             float after = 0;
             if (rm.crouchHeadBefore > 0 && guardedHeadOffset(rm.ped, after)) {
                 bool low = rm.crouchHeadBefore - after >= 0.2f;
+                if (!low && ++rm.crouchTries < 3) {
+                    rm.crouchState = 0;  // the same again: something else had it that moment
+                    return true;
+                }
+                rm.crouchTries = 0;
                 logf("duck: player %u (%s): %s %s its copy's head (%.2f m over it before, %.2f after)%s", id, rm.name.c_str(),
                      g_crouchWay == 0 ? "MotionState_Crouch" : "MotionState_Stealth", low ? "lowered" : "did NOT lower",
                      rm.crouchHeadBefore, after,
@@ -1081,6 +1098,18 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
                     rm.crouchState = 0;  // given again at once with the next way
                 }
             }
+        }
+        if (rm.crouchState && st == rm.crouchState) {
+            // No order while it is down: any walk order stands it up. What is left of the way it slides.
+            rm.psAt = 0;
+            rm.psStopping = false;
+            rm.follow.lastIssued = 0;
+            if (away > 0.05f) {
+                const float k = std::fmin(1.0f, 0.6f * std::clamp(vh::invoke<float>(0xEB31C3C7A18DFDD6ull), 0.0f, 0.1f) / away);
+                ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(at.x + (p.pos[0] - at.x) * k, at.y + (p.pos[1] - at.y) * k, at.z), FALSE, FALSE,
+                                                    FALSE, -1.0f);
+            }
+            return true;
         }
         return false;
     }

@@ -1465,6 +1465,8 @@ struct Remote {
     uint64_t lastJump = 0;
     int jumpVariant = -1;      // the way of jumping tried last (jump test), -1: none pending
     float jumpZ = 0;           // the ped's height when told to jump
+    float jumpPoseZ = 0;       // its player's then
+    bool jumpOver = false;     // jump_over: its player's jump goes over something, the copy is led along the same way
     float jumpX = 0, jumpY = 0;  // and where it stood
     float jumpToX = 0, jumpToY = 0, jumpToH = 0;  // a standing jump: where its player took off, and their heading
     float jumpTravel = 0;      // the farthest it got from there sideways during the jump (a jump up: ~0; the walking jump: ~0.5 m)
@@ -1629,6 +1631,7 @@ struct Remote {
     // The crouched motion state given to the copy (0 none, else its hash), when, and the head check
     uint32_t crouchState = 0;
     uint64_t crouchAt = 0, crouchCheckAt = 0;
+    int crouchTries = 0;
     float crouchHeadBefore = 0;
     uint8_t prevMotion = 0;
     anim::Melee melee;                 // its last EVENT_MELEE
@@ -6055,11 +6058,21 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             rm.jumpVariant = -1;
         }
     }
+    if (rm.jumpOver && now - rm.lastJump > 3200) {  // jump_over, cut off (dead, in a car): solid again whatever came between
+        rm.jumpOver = false;
+        ENTITY::SET_ENTITY_COLLISION(rm.ped, TRUE, TRUE, FALSE);
+    }
     // task_gate (taskgate.h): no new task for a copy that is dead, ragdolling, falling or getting up; its orders are
     // worked out again once it can take them. A fall is let through while a jump plays (the jump code owns it). Far off
     // its pose it is still put there.
     if (id != kMirrorId) {
         const char* why = taskgate::block([&](taskgate::Cond c) { return taskGateAsk(rm.ped, c); }, now - rm.lastJump < 1500);
+        // SIX M: one we knocked down ourselves (stance 1) is the stance's own: its order to get up was held back too, and it
+        // lay there 7 s after its player was on his feet again (24-12-2026).
+        if (why && rm.stance == 1) {
+            stanceRemote(id, rm, p, now);
+            return;
+        }
         if (why) {
             static uint32_t gated = 0;
             if (++gated <= 8 || (gated & (gated - 1)) == 0)
@@ -6175,6 +6188,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         rm.jumpVariant = variant;
         rm.jumpWay = way;
         rm.jumpZ = cur.z;
+        rm.jumpPoseZ = p.pos[2];
         rm.jumpX = cur.x;
         rm.jumpY = cur.y;
         rm.jumpToX = p.pos[0];
@@ -6241,6 +6255,31 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
                                             FALSE, FALSE, FALSE, -1.0f);
         return;
     }
+    // jump_over (SIX M): a wall or a barrier its player climbs over is a jump to this game (IS_PED_CLIMBING and
+    // IS_PED_VAULTING stay false), and the copy's own jump ended against it: it stood there and was put through it, 1.6 m
+    // (24-12-2026). From 0.3 m up it is led along its player's way by its speed, touching nothing, its jump playing on.
+    const bool overOn = (p.flags & F_JUMP) && now - rm.lastJump < 3000 && p.pos[2] - rm.jumpPoseZ > 0.3f;
+    if (overOn && !rm.jumpOver) {
+        rm.jumpOver = true;
+        bb(id, "jump-over", p.pos, p.pos[2] - rm.jumpPoseZ);
+        ENTITY::SET_ENTITY_COLLISION(rm.ped, FALSE, TRUE, FALSE);
+    }
+    if (rm.jumpOver) {
+        if ((p.flags & F_JUMP) && now - rm.lastJump < 3000) {
+            const float gx = p.pos[0] - cur.x, gy = p.pos[1] - cur.y, gz = p.pos[2] - cur.z;
+            vh::invoke<void>(0x91692E90E3664484ull, rm.ped,
+                             vec(std::clamp(p.vel[0] + gx * 10.0f, -9.0f, 9.0f), std::clamp(p.vel[1] + gy * 10.0f, -9.0f, 9.0f),
+                                 std::clamp(p.vel[2] + gz * 10.0f, -9.0f, 9.0f)));  // SET_ENTITY_VELOCITY
+            return;
+        }
+        rm.jumpOver = false;
+        ENTITY::SET_ENTITY_COLLISION(rm.ped, TRUE, TRUE, FALSE);
+        rm.jumpLanded = true;
+        rm.jumpLandedAt = now;
+        rm.jumpSpeed = std::fmax(rm.jumpSpeed, 0.5f);  // no hold on the spot after it
+        rm.psAt = 0;
+        rm.follow.lastIssued = 0;
+    }
     // A moving copy's jump landed (it played the animation and is no longer jumping): the hold ends there and a new
     // walk order goes at once. Held the whole jump_hold_ms it stood after landing and ended a run up to 1.8 m short
     // (jumptest runjump 16-12).
@@ -6296,11 +6335,15 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             float ownVz = rm.jumpPrevAt && now > rm.jumpPrevAt ? (cur.z - rm.jumpPrevZ) * 1000.0f / static_cast<float>(now - rm.jumpPrevAt) : 0.0f;
             rm.jumpPrevZ = cur.z;
             rm.jumpPrevAt = now;
-            if (now - rm.jumpAnimAt >= 300) {
+            if (now - rm.jumpAnimAt >= 150) {
+                // SIX M: to its player's height. By speeds alone it kept rising while its player's speed was still up: 0.9-1.2 m
+                // where its player rose 0.17 (24-12-2026).
+                const float want = p.pos[2] - rm.jumpPoseZ, have = cur.z - rm.jumpZ;
                 // Its own up speed, but never more than its player's: set back every frame, its own speed cancelled the
                 // fall and the copy rose 1.3-1.9 m where its player rose 0.55 (synctest 19-12, jump lane: "it jumps much
                 // higher"). Its own when lower: its player's every frame lifted it only 0.1 m (0.3.3-beta.11).
-                float vz = std::min(p.vel[2], std::clamp(ownVz, -8.0f, 8.0f));
+                float vz = have > want + 0.03f ? std::clamp((want - have) * 8.0f, -4.0f, 0.0f)
+                                               : std::min(std::max(p.vel[2], (want - have) * 8.0f), std::clamp(ownVz, -8.0f, 8.0f));
                 vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(0.0f, 0.0f, vz));  // SET_ENTITY_VELOCITY
             }
         }
