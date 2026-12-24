@@ -194,7 +194,7 @@ bool start(Ped me, bool peds, bool cars, const char* why, float radius = kRadius
     // People before cars: a car's driver goes first, then the car.
     for (int type : {3, 2}) {
         if ((type == 3 && !peds) || (type == 2 && !cars)) continue;
-        for (uintptr_t p : poolEntries(type, 8192)) {
+        for (uintptr_t p : poolEntries(type)) {
             float x = 0, y = 0, z = 0;
             if (population::g.posAt < 0 || !population::entityPos(p, x, y, z)) {
                 ++j.skipBad;
@@ -348,7 +348,7 @@ void newPedsStep(Ped me, uint64_t now) {
         logf("world sweep new: on (a new person of the game's own is deleted the frame it appears, %d a frame at most)", kNewPerFrame);
     }
     std::unordered_set<uintptr_t> now_;
-    for (uintptr_t p : poolEntries(3, 8192)) {
+    for (uintptr_t p : poolEntries(3)) {
         now_.insert(p);
         if (!g_new.seen.count(p)) g_new.waiting.push_back(p);
     }

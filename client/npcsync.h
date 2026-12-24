@@ -348,7 +348,7 @@ bool adoptAmbient(const Remote& rm, Ped& out) {
     if (rm.kind != ENTITY_PED || !rm.model || population::g.posAt < 0 || rm.samples.empty()) return false;
     const Pose& p = rm.samples.back().second;
     const float r2 = 2.5f * 2.5f;
-    for (uintptr_t ptr : poolEntries(3, 4096)) {
+    for (uintptr_t ptr : poolEntries(3)) {
         if (g.byPtr.count(ptr)) continue;
         float x = 0, y = 0, z = 0;
         if (!population::entityPos(ptr, x, y, z)) continue;
@@ -525,7 +525,7 @@ void scan(Ped me, uint64_t now) {
         float pos[3];
     };
     std::vector<Near> close;
-    for (uintptr_t p : poolEntries(3, 8192)) {
+    for (uintptr_t p : poolEntries(3)) {
         if (skip.count(p) || g.byPtr.count(p) || g.notOurs.count(p)) continue;
         float x = 0, y = 0, z = 0;
         if (!population::entityPos(p, x, y, z)) continue;

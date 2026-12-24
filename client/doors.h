@@ -104,7 +104,7 @@ void tell(Door& d, bool rest) {
 void scan(const V& at) {
     ++g_scan;
     int asked = 0;
-    for (uintptr_t p : poolEntries(4, 8192)) {
+    for (uintptr_t p : poolEntries(4)) {
         V v;
         Q q;
         if (!population::entityPos(p, v.x, v.y, v.z) || loosemath::dist(v, at) > kNearM) continue;

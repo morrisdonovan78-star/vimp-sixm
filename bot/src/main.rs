@@ -426,6 +426,13 @@ fn rider_args() -> Option<rider::Rider> {
             let f: Vec<f32> = rest.split(',').filter_map(|x| x.parse().ok()).collect();
             Some((u32::from_str_radix(m.trim_start_matches("0x"), 16).ok()?, [*f.first()?, *f.get(1)?, *f.get(2)?], [*f.get(3)?, *f.get(4)?]))
         }),
+        balls: get("--balls").and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().lines().filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let m = u32::from_str_radix(w.next()?, 16).ok()?;
+            let p: Vec<f32> = w.filter_map(|x| x.parse().ok()).collect();
+            (p.len() == 3).then(|| (m, [p[0], p[1], p[2]]))
+        }).collect(),
+        pool: get("--pool").and_then(|v| v.split(',').map(|s| s.trim().parse().ok()).collect::<Option<Vec<f32>>>()?.try_into().ok()),
         burn: get("--burn").and_then(|v| v.parse().ok()).unwrap_or(0),
         molotov: args.iter().any(|a| a == "--molotov"),
         fires: get("--fires").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -495,6 +502,7 @@ fn scenario_args() -> Option<scenario::Scenario> {
         ped_model: DEFAULT_MODEL,
         car_model: 0xAB8A_9425_D879_B1C4,
         wait_s: 300,
+        lag: 0,
     };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -504,10 +512,11 @@ fn scenario_args() -> Option<scenario::Scenario> {
             "--server" => s.server = v.to_socket_addrs().ok().and_then(|mut i| i.next()).unwrap_or_else(|| usage()),
             "--name" => s.name = v,
             "--for" => s.target = v,
-            "--path" if v == "line" || v == "circle" || v == "park" || v == "far" || v == "echo" || v == "north" => s.path = v,
+            "--path" if v == "line" || v == "circle" || v == "park" || v == "far" || v == "echo" || v == "north" || v.starts_with("wall") => s.path = v,
             "--speed" => s.speed = v.parse().unwrap_or_else(|_| usage()),
             "--drive" => s.drive_s = v.parse().unwrap_or_else(|_| usage()),
             "--wait" => s.wait_s = v.parse().unwrap_or_else(|_| usage()),
+            "--lag" => s.lag = v.parse().unwrap_or_else(|_| usage()),
             "--car-model" => s.car_model = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),
             "--model" => s.ped_model = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),
             _ => usage(),

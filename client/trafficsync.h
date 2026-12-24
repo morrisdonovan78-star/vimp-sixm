@@ -226,7 +226,7 @@ bool makeRoom(uint16_t owner, const float at[3], float heading, uint64_t model) 
     for (auto& [_, rm] : g_remotes)
         if (rm.kind == ENTITY_VEHICLE && rm.spawned)
             if (uintptr_t p = resolveEntity(&rm.ped)) keep.insert(p);
-    for (uintptr_t ptr : poolEntries(2, 2048)) {
+    for (uintptr_t ptr : poolEntries(2)) {
         float c[3] = {};
         if (keep.count(ptr) || !population::entityPos(ptr, c[0], c[1], c[2])) continue;
         Entity ref;
@@ -558,7 +558,7 @@ inline void step(Ped me, uint64_t now) {
         // the cap keeps the cars closest to us and anything removed is the furthest.
         struct Near { float d2; uintptr_t ptr; float x, y, z; };
         std::vector<Near> cand;
-        for (uintptr_t ptr : poolEntries(2, 2048)) {
+        for (uintptr_t ptr : poolEntries(2)) {
             if (skip.count(ptr) || g.byPtr.count(ptr)) continue;
             float x = 0, y = 0, z = 0;
             if (!population::entityPos(ptr, x, y, z)) continue;

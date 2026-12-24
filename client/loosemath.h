@@ -21,6 +21,28 @@ struct V {
 struct Q {
     float x = 0, y = 0, z = 0, w = 1;
 };
+// The 15 balls and the cue ball of a pool table (prop_am_pool_ball_*): where they lie is a game two people play.
+inline bool isBall(uint32_t m) {
+    constexpr uint32_t k[] = {0xF4E69C85, 0xC986176D, 0xDABD8377, 0xEBE4A9FA, 0xFC36806E, 0x175B3AA7, 0xFFB24B03, 0xD104C203,
+                              0xD8A44491, 0x974FA23F, 0xDE529694, 0x3201AA98, 0x02E3DA86, 0x0FC14FE5, 0x7D9CEEEE, 0x4FEB602C};
+    for (uint32_t b : k)
+        if (b == m) return true;
+    return false;
+}
+// Whose shot rolls on a table: the game that hit first tells of every ball until they lie still; the others follow it.
+constexpr uint64_t kShotMs = 700;
+struct Table {
+    V at;
+    uint64_t theirs = 0, ours = 0;  // when another game last told of a ball here, and ours (ms; 0: never)
+};
+enum class Ball { Tell, Wait, Back };
+// A ball of ours stirs that we are not telling of: tell of it, wait (theirs roll), or put it back (theirs lie still, and it
+// was only pushed by one of theirs going by).
+inline Ball stirred(const Table& t, uint64_t now) {
+    if (!t.theirs || (t.ours && t.ours >= t.theirs)) return Ball::Tell;
+    if (now - t.theirs < kShotMs) return Ball::Wait;
+    return now - t.theirs < kShotMs + 1000 ? Ball::Back : Ball::Tell;
+}
 struct Moved {
     uint32_t model = 0;
     V home, pos;
@@ -29,10 +51,17 @@ struct Moved {
 };
 inline float dist(const V& a, const V& b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)); }
 
+// One found at v: does it lie where it was knocked to already? Not if it stands at its first place, a hand's width off.
+inline bool liesThere(const Moved& m, const V& v) { return dist(m.pos, v) < 0.3f && dist(m.pos, v) < dist(m.home, v); }
+
 // The game's rotation (order 2, radians): turned about y (roll), then x (pitch), then z (yaw).
 inline Q mul(const Q& a, const Q& b) {
     return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
             a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+inline V turn(const Q& q, const V& v) {
+    const Q r = mul(mul(q, {v.x, v.y, v.z, 0}), {-q.x, -q.y, -q.z, q.w});
+    return {r.x, r.y, r.z};
 }
 inline Q fromEuler(const V& r) {
     const Q x{std::sin(r.x / 2), 0, 0, std::cos(r.x / 2)}, y{0, std::sin(r.y / 2), 0, std::cos(r.y / 2)}, z{0, 0, std::sin(r.z / 2), std::cos(r.z / 2)};

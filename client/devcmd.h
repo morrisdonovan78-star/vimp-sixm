@@ -4,6 +4,7 @@
 //   delcars <m>    removes the game's cars within m (not one with a player or a script's person in it)
 //   delpeds <m>    the same for people
 //   engine <0|1>   engines off (or on) of every car within 150 m with nobody at the wheel
+//   anim <dict> <clip> <phase> <rate> <flags> <task flags> [filter]   that clip on the nearest player's copy (hex names)
 //   hold <0|1>     1: copies of cars and people are not moved at all
 #pragma once
 namespace polishsync { bool takeBall(uint32_t item); }
@@ -15,7 +16,7 @@ inline void cars(Ped me) {
         if (rm.kind == ENTITY_VEHICLE && rm.spawned) if (uintptr_t p = resolveEntity(&rm.ped)) copies.insert(p);
     struct Sum { int n = 0, awake = 0, moving = 0, offWheels = 0, mission = 0, engine = 0, high = 0; } s[3];
     std::string offW;
-    for (uintptr_t ptr : poolEntries(2, 2048)) {
+    for (uintptr_t ptr : poolEntries(2)) {
         float x, y, z;
         if (!population::entityPos(ptr, x, y, z) || std::hypot(x - at.x, y - at.y) > 150.0f) continue;
         Entity e;
@@ -46,7 +47,7 @@ inline void cars(Ped me) {
 inline void del(Ped me, int type, float m) {
     Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     int n = 0, no = 0;
-    for (uintptr_t ptr : poolEntries(type, 2048)) {
+    for (uintptr_t ptr : poolEntries(type)) {
         float x, y, z;
         Entity e;
         if (!population::entityPos(ptr, x, y, z) || std::hypot(x - at.x, y - at.y) > m || !clearworld::refOf(ptr, e) || e == me) continue;
@@ -57,12 +58,29 @@ inline void del(Ped me, int type, float m) {
     logf("dev: removed %d within %.0f m, %d could not be", n, m, no);
 }
 
+// Both kinds of pool cue near us: where, how turned, how big (cuesync.h).
+inline void cues(Ped me) {
+    const Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    for (uintptr_t p : poolEntries(4)) {
+        const uint32_t m = objsync::modelAt(p);
+        loosemath::V v;
+        loosemath::Q q;
+        Entity e;
+        if ((m != cuemath::kCueInHand && m != cuemath::kCueObject) || !looseobj::poseOf(p, v, q) || std::hypot(v.x - at.x, v.y - at.y) > 6 || !clearworld::refOf(p, e)) continue;
+        const float zero[3] = {};
+        const auto s = bodyOf(zero, 0, modelKeyOf(e)).size;
+        const loosemath::V x = loosemath::turn(q, {1, 0, 0}), y = loosemath::turn(q, {0, 1, 0}), z = loosemath::turn(q, {0, 0, 1});
+        logf("dev: cue 0x%016llX at %.3f %.3f %.3f x(%.2f %.2f %.2f) y(%.2f %.2f %.2f) z(%.2f %.2f %.2f) box %.3f %.3f %.3f .. %.3f %.3f %.3f", (unsigned long long)modelKeyOf(e), v.x, v.y, v.z,
+             x.x, x.y, x.z, y.x, y.y, y.z, z.x, z.y, z.z, s.lo[0], s.lo[1], s.lo[2], s.hi[0], s.hi[1], s.hi[2]);
+    }
+}
+
 // The loose objects within m: their model, how far, how fast (a ball on a court is one).
 inline void objs(Ped me, float m) {
     Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     std::map<uint64_t, std::pair<int, std::string>> by;
     int n = 0;
-    for (uintptr_t ptr : poolEntries(4, 8192)) {
+    for (uintptr_t ptr : poolEntries(4)) {
         float x, y, z;
         Entity e;
         if (!population::entityPos(ptr, x, y, z) || std::hypot(x - at.x, y - at.y) > m || !clearworld::refOf(ptr, e)) continue;
@@ -76,6 +94,21 @@ inline void objs(Ped me, float m) {
     }
     logf("dev: %d objects within %.0f m, %zu models", n, m, by.size());
     for (auto& [k, b] : by) logf("dev: obj 0x%016llX x%d at%s", (unsigned long long)k, b.first, b.second.c_str());
+}
+
+// Everything of every kind the game keeps, within m of us: what a thing seen is when it is no loose object.
+inline void every(Ped me, float m) {
+    Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    for (int type = 0; type < 32; ++type) {
+        const auto all = poolEntries(type);
+        if (!all.empty()) logf("dev: kind %d: %zu", type, all.size());
+        int n = 0;
+        for (size_t i = 0; i < all.size(); ++i) {
+            float x, y, z;
+            if (!population::entityPos(all[i], x, y, z) || std::hypot(x - at.x, y - at.y) > m || ++n > 60) continue;
+            logf("dev: kind %d no. %zu model 0x%08X at %.2f,%.2f,%.2f", type, i, objsync::modelAt(all[i]), x, y, z);
+        }
+    }
 }
 
 // Where in the game's weapon info a weapon's own model is (from the weapon in hand), and what another weapon has there.
@@ -99,7 +132,7 @@ inline void weaponModel(Ped me, uint32_t other) {
 inline void engines(Ped me, bool on) {
     Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     int n = 0;
-    for (uintptr_t ptr : poolEntries(2, 2048)) {
+    for (uintptr_t ptr : poolEntries(2)) {
         float x, y, z;
         Entity e;
         bool runs = false;
@@ -111,7 +144,35 @@ inline void engines(Ped me, bool on) {
     logf("dev: %d engines turned %s", n, on ? "on" : "off");
 }
 
+// A clip on the copy of the player nearest to us; asked for until its dictionary is there (3 s).
+struct Anim { uint32_t dict = 0, clip = 0, flags = 0, task = 0, filter = 0; float phase = 0, rate = 0; uint64_t until = 0; } g_anim;
+inline void animStep(Ped me, uint64_t now) {
+    if (!g_anim.until) return;
+    Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    Remote* best = nullptr;
+    float d = 1e9f;
+    for (auto& [id, rm] : g_remotes) {
+        if (rm.kind != ENTITY_PLAYER || !rm.spawned) continue;
+        Vector3 p = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+        if (const float m = std::hypot(p.x - at.x, p.y - at.y); m < d) d = m, best = &rm;
+    }
+    if (!best) return;
+    vh::invoke<void>(0xCDE06B4B579D5D52ull, static_cast<Hash>(g_anim.dict), FALSE);
+    const bool there = vh::invoke<BOOL>(0xFF64BF35D8009017ull, static_cast<Hash>(g_anim.dict)) != 0;
+    if (!there && now < g_anim.until) return;
+    g_anim.until = 0;
+    if (!there) return logf("dev: anim 0x%08X did not load", g_anim.dict);
+    alignas(16) static uint8_t b[gear::kPointBlock];
+    gear::pointParams(b, g_anim.dict, g_anim.clip);
+    const uint64_t fl = g_anim.flags, tf = g_anim.task, no = 0;
+    std::memcpy(b + 0x10, &g_anim.phase, 4), std::memcpy(b + 0x14, &g_anim.rate, 4), std::memcpy(b + 0x1C, &g_anim.filter, 4);
+    std::memcpy(b + 0x38, &fl, 8), std::memcpy(b + 0x40, &tf, 8), std::memcpy(b + 0x48, &no, 8);
+    vh::invoke<void>(gear::kPlayScripted, best->ped, reinterpret_cast<Any>(b));
+    logf("dev: anim 0x%08X/0x%08X on %s's copy", g_anim.dict, g_anim.clip, best->name.c_str());
+}
+
 inline void step(Ped me, uint64_t now) {
+    animStep(me, now);
     static uint64_t next = 0;
     static std::string last;
     if (!g_cfg.carProbe || now < next || !me.valid()) return;
@@ -130,10 +191,17 @@ inline void step(Ped me, uint64_t now) {
     else if (w == "delpeds") del(me, 3, a);
     else if (w == "engine") engines(me, a != 0);
     else if (w == "objs") objs(me, a);
+    else if (w == "every") every(me, a);
+    else if (w == "cues") cues(me);
     else if (w == "wmodel") {
         unsigned h = 0;
         std::sscanf(line.c_str(), "%*s %x", &h);
         weaponModel(me, h);
+    }
+    else if (w == "anim") {
+        g_anim = {};
+        std::sscanf(line.c_str(), "%*s %x %x %f %f %x %x %x", &g_anim.dict, &g_anim.clip, &g_anim.phase, &g_anim.rate, &g_anim.flags, &g_anim.task, &g_anim.filter);
+        g_anim.until = now + 3000;
     }
     else if (w == "hold") g_devHold = a != 0;
     else if (w == "take" || w == "give" || w == "draw") {  // take: as a ball picked up; give, draw: its two halves

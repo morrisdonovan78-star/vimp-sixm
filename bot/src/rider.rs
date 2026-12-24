@@ -15,6 +15,7 @@ use vimp_proto::{appearance, read_appearance, Pose, ENTITY_VEHICLE, NODE_APPEARA
 pub const NODE_STAND: u8 = 26;
 const NODE_ACTIVITY: u8 = 14;
 const NODE_FIRES: u8 = 27;
+const NODE_CUE: u8 = 28;
 const LATE: u32 = 100;
 
 pub struct Rider {
@@ -37,6 +38,10 @@ pub struct Rider {
     /// Joins every race it is asked to and goes straight for the finish, m/s (0: does not).
     pub racer: f32,
     pub loose: Option<(u32, [f32; 3], [f32; 2])>,
+    /// Plays a break after 6 s: every ball of this file (`model x y z`, its place in the rack) rolls 3 s, 15 times a second.
+    pub balls: Vec<(u32, [f32; 3])>,
+    /// Plays pool at this spot (x, y, z, heading), the cue in hand: stands 4 s, leans in 3 s, draws back 1.5 s, strikes, again.
+    pub pool: Option<[f32; 4]>,
     /// Shares cutscenes: what sixm-share would be told goes into this file (sharetest.exe reads it).
     pub scenes: String,
     /// Its own cutscene, seconds from and to.
@@ -132,6 +137,9 @@ pub fn run(r: Rider) -> i32 {
     let mut thrown = None::<(u64, [f32; 3])>;
     let mut heard = std::collections::HashMap::new();
     let (mut knocked, mut knock_at) = (false, 0u64);
+    let (mut rolled, mut roll_at) = (false, 0u64);
+    let mut stroke = 9u8;
+    let mut echoed: Vec<u8> = Vec::new();
     let mut activity = Vec::new();
     let (mut finish, mut go, mut raced) = (None::<[f32; 2]>, None::<u64>, 0u64);
     let (mut burning, mut fire_at) = (0usize, None::<[f32; 3]>);
@@ -223,6 +231,23 @@ pub fn run(r: Rider) -> i32 {
                 wrote = text;
             }
         }
+        if !r.balls.is_empty() && now >= 6000 && now >= roll_at && !rolled {
+            roll_at = now + 66;
+            let f = ((now - 6000) as f32 / 3000.0).min(1.0);
+            rolled = f >= 1.0;
+            let gone = f * (2.0 - f); // slows down
+            let n = r.balls.len();
+            for (i, &(model, home)) in r.balls.iter().enumerate() {
+                // over the cloth in four rows of four, 0.45 m apart along it and 0.25 m across
+                let to = [-2838.7 + 0.45 * (i % 4) as f32, 834.2 + 0.25 * (i / 4) as f32];
+                let pos = [home[0] + (to[0] - home[0]) * gone, home[1] + (to[1] - home[1]) * gone, home[2]];
+                let (s, c) = (gone * 9.0 + i as f32).sin_cos();
+                cl.send_blob(blob::KIND_OBJ_MOVED, &blob::obj_moved(model, home, pos, [s, 0.0, 0.0, c], rolled as u8));
+                if rolled {
+                    say(format!("ball {model:08X} {:.2},{:.2},{:.2} of {n}", pos[0], pos[1], pos[2]));
+                }
+            }
+        }
         if let Some((model, home, by)) = r.loose {
             if now >= 6000 && now >= knock_at && !knocked {
                 knock_at = now + 100;
@@ -306,6 +331,46 @@ pub fn run(r: Rider) -> i32 {
         }
         if finish.is_some() {
             cl.send_move(me, last, now);
+            continue;
+        }
+        if let Some([x, y, z, h]) = r.pool {
+            last = Pose { pos: [x, y, z], heading: h, vel: [0.0; 3], flags: 0, rot: [0.0; 2], spin: None };
+            cl.send_move(me, last, now);
+            if std::env::var_os("VIMP_ECHO").is_some() {  // their own shot, as their game tells it
+                let said = cl.remotes.get(&pid).and_then(|q| q.nodes.get(&NODE_CUE)).map(|(_, d)| d.clone()).unwrap_or_else(|| vec![0]);
+                if said != echoed {
+                    say(format!("echo: {said:?}"));
+                    cl.set_node(me, NODE_CUE, said.clone());
+                    echoed = said;
+                }
+                if now >= next_node {
+                    next_node = now + 1000;
+                    cl.set_node(me, vimp_proto::NODE_WEAPON, vimp_proto::weapon(0x25DC_BACC, false));
+                }
+                continue;
+            }
+            let k = now % 10_000;
+            let stage: u8 = match k { 0..=3999 => 0, 4000..=6999 => 1, 7000..=8499 => 2, 8500..=8849 => 3, _ => 0 };
+            if now >= next_node || stage != stroke {
+                next_node = now + 100;
+                if stage != stroke {
+                    stroke = stage;
+                    say(format!("pool: {}", ["stands", "leans in", "draws the cue back", "strikes"][stage as usize]));
+                }
+                let mut w = vimp_proto::weapon(0x25DC_BACC, stage > 0 && r.seconds % 2 == 0); // an odd --seconds: without aiming
+                if stage > 0 && r.seconds % 2 == 0 {
+                    for v in [x - h.sin() * 1.2, y + h.cos() * 1.2, z - 0.1] {
+                        w.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                cl.set_node(me, vimp_proto::NODE_WEAPON, w);
+                let mut d = vec![stage]; // the client's cuemath.h
+                if stage > 0 {
+                    let back = match stage { 1 => 0, 2 => ((k - 7000) as i16 / 4).min(110), _ => 110 }; // mm
+                    d.extend_from_slice(&back.to_le_bytes());
+                }
+                cl.set_node(me, NODE_CUE, d);
+            }
             continue;
         }
         if car.is_none() {

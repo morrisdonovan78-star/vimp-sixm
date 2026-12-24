@@ -45,9 +45,9 @@ struct Moved {
     at: u64,
     wire: Vec<u8>,
 }
-/// Moves a second from one player (12 objects, 10 times a second), and how many are kept (the oldest go).
-pub const MOVED_RATE: f64 = 130.0;
-pub const MOVED_BURST: f64 = 260.0;
+/// Moves a second from one player (12 objects 10 times a second, and 16 pool balls 15 times), and how many are kept (the oldest go).
+pub const MOVED_RATE: f64 = 380.0;
+pub const MOVED_BURST: f64 = 760.0;
 pub const MAX_MOVED: usize = 2048;
 /// The one who moves an object moves it alone until it has not for this long.
 pub const MOVED_HOLD_MS: u64 = 600;
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!((all.len(), all[0][36]), (1, MOVED_REST));
         assert!(w.all_moved(3000 + MOVED_KEPT_MS).is_empty());
         let many = (0..3000).filter(|i| w.moved(1, near, &obj_moved(8, [10.0, *i as f32 * 0.04, 0.0], [10.0, 0.0, 0.0], q, 0), 9000)).count();
-        assert!(many < 300, "{many} at once");
+        assert!(many <= MOVED_BURST as usize, "{many} at once");
     }
 
     #[test]

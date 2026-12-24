@@ -86,7 +86,7 @@ bool entityPos(uintptr_t e, float& x, float& y, float& z) {
 }
 
 int nearCount(int type, const Vector3& at, float radius, int& total) {
-    auto all = poolEntries(type, 8192);
+    auto all = poolEntries(type);
     total = static_cast<int>(all.size());
     if (g.posAt < 0) return total;
     int n = 0;

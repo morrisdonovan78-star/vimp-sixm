@@ -125,8 +125,24 @@ static void blendTests() {
     }
 }
 
+// A hit, and what is not one: braking, a corner, a kerb, a pause.
+static void hitTests() {
+    const float fast[3] = {0, 30, 0}, stop[3] = {0, 0, 0}, braked[3] = {0, 29.4f, 0}, turned[3] = {1.0f, 29.9f, 0}, kerb[3] = {0, 25, 0};
+    const float fell[3] = {0, 30, -20};
+    CHECK(blend::isHit(fast, stop, 0.033f));
+    CHECK(blend::isHit(stop, fast, 0.033f));     // rammed from behind while it stood
+    CHECK(blend::isHit(fast, stop, 0.20f));      // the poses between lost
+    CHECK(!blend::isHit(fast, braked, 0.05f));   // full brakes
+    CHECK(!blend::isHit(fast, turned, 0.05f));   // a hard bend
+    CHECK(!blend::isHit(fast, kerb, 0.033f));
+    CHECK(!blend::isHit(fast, fell, 0.033f));    // up and down is not looked at
+    CHECK(!blend::isHit(fast, stop, 1.0f));      // a pause says nothing
+    CHECK(!blend::isHit(fast, stop, 0.0f));
+}
+
 int main() {
     teleportTests();
+    hitTests();
     blendTests();
     std::printf("blend_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

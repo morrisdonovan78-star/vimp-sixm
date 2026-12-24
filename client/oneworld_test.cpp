@@ -2,6 +2,7 @@
 #include "footprint.h"
 #include "standmath.h"
 #include "firemath.h"
+#include "cuemath.h"
 #include "loosemath.h"
 #include "oneworld.h"
 #include "vehstate.h"
@@ -87,6 +88,34 @@ int main() {
         check(apart(car, unknown), "a model the game does not have yet: the centres decide");
     }
 
+    {
+        using namespace cuemath;
+        check(stageOf(true, true, kCue, 0, NONE) == LEANS && stageOf(true, true, kCue, kReady, LEANS) == LEANS, "a pool shot: aiming at the table leans");
+        check(stageOf(true, true, kCue, kStrikes, NONE) == LEANS && stageOf(true, true, kCue, kStrikes, LEANS) == LEANS, "the last shot's strike is not this one's");
+        check(stageOf(true, true, kCue, kDraws, LEANS) == DRAWS && stageOf(true, true, kCue, kStrikes, DRAWS) == STRIKES &&
+                  stageOf(true, true, kCue, kStrikes, STRIKES) == STRIKES && stageOf(true, true, kCue, kReady, DRAWS) == LEANS, "a pool shot: its stages");
+        check(stageOf(false, true, kCue, kDraws, LEANS) == NONE && stageOf(true, false, kCue, kDraws, LEANS) == NONE && stageOf(true, true, 1, kDraws, LEANS) == NONE,
+              "a cue pointed at somebody, or another weapon, is not a pool shot");
+        Stage s;
+        float d;
+        check(read(write(DRAWS, 0.112f), s, d) && s == DRAWS && std::fabs(d - 0.112f) < 0.001f, "a drawn cue, written and read");
+        check(read(write(NONE, 0.3f), s, d) && s == NONE && d == 0 && write(NONE, 0.3f).size() == 1, "no shot, written and read");
+        check(!read({}, s, d) && !read({9, 0, 0}, s, d) && !read({2, 0}, s, d), "a broken shot is not read");
+        Draw w;
+        check(w.step(LEANS, 0.716f) == 0 && std::fabs(w.step(DRAWS, 0.605f) - 0.111f) < 0.001f, "the cue is drawn by what it slid");
+        check(w.step(NONE, 0) == 0 && w.step(DRAWS, 0.6f) == 0 && std::fabs(w.step(DRAWS, 0.5f) - 0.1f) < 0.001f, "a new shot starts where the cue lies");
+        const loosemath::V ax = loosemath::turn(loosemath::fromEuler({0, 0, 1.5707963f}), {1, 0, 0});
+        check(std::fabs(ax.x) < 0.001f && std::fabs(ax.y - 1) < 0.001f, "which way a turned thing's axis points");
+        Sent t;
+        check(!t.due(NONE, 0, 5) && t.due(LEANS, 0, 5), "said when it starts, not before");
+        t = {DRAWS, 0.1f, 1000};
+        check(!t.due(DRAWS, 0.2f, 1040) && t.due(DRAWS, 0.2f, 1050) && !t.due(DRAWS, 0.101f, 2000) && t.due(STRIKES, 0.1f, 1001), "said 20 times a second at most, a strike at once");
+        Arm a;
+        for (int i = 0; i < 30; ++i) a.step(DRAWS, 0.2f, 0.033f);
+        check(std::fabs(a.at - 0.2f) < 0.001f, "the copy's arm draws back");
+        for (int i = 0; i < 3; ++i) a.step(STRIKES, 0.2f, 0.033f);
+        check(std::fabs(a.at - kFollowM) < 0.001f, "and strikes in a tenth of a second");
+    }
     {
         using namespace firemath;
         std::vector<firemath::P> f{{-3342.0f, 10.0f, 5.0f}, {-3339.5f, 12.25f, 5.5f}}, g;
@@ -282,6 +311,20 @@ int main() {
         auto d = write(m);
         d.resize(30);
         check(!read(d, n), "loose: a short one is refused");
+        check(isBall(0x4FEB602C) && isBall(0xD104C203) && !isBall(0xBFDB66ED), "pool: its balls are known, a cone is none");
+        Moved near;
+        near.home = {0, 0, 0}, near.pos = {0.2f, 0, 0};
+        check(!liesThere(near, {0, 0, 0}) && liesThere(near, {0.19f, 0, 0}) && !liesThere(near, {0.9f, 0, 0}), "loose: one knocked 20 cm off is put there, not left at its place");
+        Table t;
+        check(stirred(t, 5000) == Ball::Tell, "pool: a table nobody else played at: our shot is told");
+        t.theirs = 5000;
+        check(stirred(t, 5400) == Ball::Wait, "pool: their shot rolls: ours that are pushed are not told");
+        check(stirred(t, 6000) == Ball::Back, "pool: theirs lie still: one pushed by the way goes back");
+        check(stirred(t, 6800) == Ball::Tell, "pool: and then our shot is told");
+        t.ours = 6800;
+        check(stirred(t, 6810) == Ball::Tell && stirred(t, 9000) == Ball::Tell, "pool: every ball our shot hits is told at once");
+        t.theirs = 9100;
+        check(stirred(t, 9200) == Ball::Wait, "pool: until they shoot");
         const Q half = mix(fromEuler({0, 0, 0}), fromEuler({1.5f, 0, 0}), 0.5f);
         check(std::fabs(angle(half, fromEuler({0.75f, 0, 0}))) < 0.01f, "loose: half way between two turns");
     }

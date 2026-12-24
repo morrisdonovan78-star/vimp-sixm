@@ -512,7 +512,7 @@ bool enterNearest(Ped me, uint64_t now, const EnterOpts& o) {
     }
     Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     std::vector<std::pair<float, uintptr_t>> close;
-    for (uintptr_t p : poolEntries(2, 4096)) {
+    for (uintptr_t p : poolEntries(2)) {
         float x = 0, y = 0, z = 0;
         if (!population::entityPos(p, x, y, z)) continue;
         float d2 = (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z);

@@ -3,6 +3,8 @@
 // loosemath.h, ten times a second and once more when it lies still), the server keeps where it lies for those who come
 // later, and the others put theirs there. If that player's game says nothing (we shot it, theirs did not see it), the
 // game that saw it move tells.
+// Pool balls are a game two people play: whoever hits first tells of the whole table until it lies still, however near the
+// other stands (loosemath::stirred), and a fresh rack stays a fresh rack.
 // Only objects that stood still at their place first, and hang on nothing. vimp.log: "loose:" lines.
 #pragma once
 
@@ -17,6 +19,8 @@ constexpr float kNearM = 60.0f, kKnockedM = 0.12f, kKnockedRad = 0.2f, kStillM =
 constexpr uint64_t kScanMs = 200, kTellMs = 100, kRestMs = 500, kGlideMs = 120, kStrangeMs = 1000, kSettleMs = 2500, kLostMs = 1500;
 constexpr float kSettleM = 0.6f;  // one put down here may settle this far off without it being told back
 constexpr size_t kMostMoving = 12;
+constexpr uint64_t kBallTellMs = 66;     // pool balls: 16 of them, 15 times a second
+constexpr float kTableM = 4.0f, kAtTableM = 40.0f, kSawM = 25.0f;
 
 struct Obj {  // one of our game's
     uint32_t model = 0;
@@ -26,10 +30,12 @@ struct Obj {  // one of our game's
     Q placeRot;
     uint32_t scan = 0;      // the last scan that saw it
     int still = 0;           // scans it stood still at home (kStill: it is one to watch)
+    uint64_t madeAt = 0;    // when we first saw it
     uint64_t movedAt = 0, toldAt = 0, placedAt = 0, strangeAt = 0;
     bool ours = false, ignore = false, strange = false;  // strange: moved here, another player is nearer
     Entity ref;
     bool haveRef = false;
+    bool racked = false;  // a ball our game made anew at its place while we stood by: a new game
 };
 struct Theirs {  // what another game told
     Moved to;
@@ -38,12 +44,51 @@ struct Theirs {  // what another game told
     uint64_t at = 0, checkAt = 0;
     uintptr_t on = 0;  // ours that it was last put on
     bool done = false;
+    bool over = false;  // no longer so: forget it
 };
 std::unordered_map<uintptr_t, Obj> g_objs;
 std::vector<Theirs> g_theirs;
 bool g_active = false, g_broken = false;
 uint64_t g_scanAt = 0;
+uintptr_t g_cue = 0;  // the cue the pool script slides over the table, and when it was last here (cuesync.h)
+uint64_t g_cueAt = 0;
+float g_cueM = 0;  // from us: a second one lies by the table, ours is the nearer
 uint32_t g_scan = 0, g_said = 0, g_told = 0, g_put = 0;
+std::vector<loosemath::Table> g_tables;
+struct Seen {
+    uint32_t model;
+    V home;
+    uint64_t at;
+};
+std::vector<Seen> g_ballSeen;  // balls we stood by, and when last
+
+loosemath::Table& tableAt(const V& home) {
+    for (auto& t : g_tables)
+        if (loosemath::dist(t.at, home) < kTableM) return t;
+    if (g_tables.size() >= 32) g_tables.erase(g_tables.begin());
+    g_tables.push_back({home});
+    return g_tables.back();
+}
+Seen* ballSeen(uint32_t model, const V& home) {
+    for (auto& s : g_ballSeen)
+        if (s.model == model && loosemath::dist(s.home, home) < loosemath::kSameHomeM) return &s;
+    return nullptr;
+}
+// A table has each ball once: the one another game told of is ours of that number, wherever it was pushed since ours was made.
+void ballHome(Obj& o) {
+    if (!loosemath::isBall(o.model)) return;
+    for (auto& t : g_theirs)
+        if (t.to.model == o.model && loosemath::dist(t.to.home, o.home) < kTableM) o.home = t.to.home;
+}
+// Is another player at this table? By what their game tells, not by their copy here (it may not be made yet).
+bool othersAt(const V& p) {
+    for (auto& [id, rm] : g_remotes) {
+        if (rm.kind != ENTITY_PLAYER || rm.samples.empty()) continue;
+        const auto& c = rm.samples.back().second.pos;
+        if (loosemath::dist(p, {c[0], c[1], c[2]}) < kAtTableM) return true;
+    }
+    return false;
+}
 
 bool isDoor(uint32_t model);         // doors.h
 bool doorMoved(const Moved& m);
@@ -51,6 +96,8 @@ bool doorMoved(const Moved& m);
 void reset() {
     g_objs.clear();
     g_theirs.clear();
+    g_tables.clear();
+    g_ballSeen.clear();
     g_active = false;
 }
 
@@ -97,6 +144,7 @@ void hello(const std::vector<uint8_t>& b) {
 bool onBlob(const std::vector<uint8_t>& b, uint64_t now) {
     Moved m;
     if (!loosemath::read(b, m) || doorMoved(m)) return true;
+    if (loosemath::isBall(m.model)) tableAt(m.home).theirs = now;
     Theirs* t = nullptr;
     for (auto& e : g_theirs)
         if (e.to.model == m.model && loosemath::dist(e.to.home, m.home) < loosemath::kSameHomeM) t = &e;
@@ -139,12 +187,12 @@ void tell(uintptr_t ptr, Obj& o, const V& p, const Q& q, uint8_t flags, uint64_t
     m.flags = flags;
     o.toldAt = now;
     ++g_told;
+    if (loosemath::isBall(m.model)) tableAt(m.home).ours = now;
     sendBlob(loosemath::KIND_OBJ_MOVED, loosemath::write(m));
     // what was said of it before is over; how it lies is kept, for when our game makes it anew at its old place
     g_theirs.erase(std::remove_if(g_theirs.begin(), g_theirs.end(), [&](const Theirs& t) {
         return t.to.model == m.model && loosemath::dist(t.to.home, m.home) < loosemath::kSameHomeM;
     }), g_theirs.end());
-    if (!(flags & loosemath::REST)) return;
     Theirs t;
     t.to = m;
     t.from = p;
@@ -154,6 +202,7 @@ void tell(uintptr_t ptr, Obj& o, const V& p, const Q& q, uint8_t flags, uint64_t
     t.done = true;
     t.checkAt = now + 3000;
     if (g_theirs.size() < 2048) g_theirs.push_back(t);
+    if (!(flags & loosemath::REST)) return;  // (we may leave before it lies still: where it was last is kept above)
     o.place = p;
     o.placeRot = m.rot;
 }
@@ -165,7 +214,7 @@ void step(Ped me, uint64_t now) {
     if (now - g_scanAt >= kScanMs) {
         g_scanAt = now;
         ++g_scan;
-        for (uintptr_t p : poolEntries(4, 8192)) {
+        for (uintptr_t p : poolEntries(4)) {
             V v;
             Q q;
             if (!population::entityPos(p, v.x, v.y, v.z) || loosemath::dist(v, at) > kNearM || !poseOf(p, v, q)) continue;
@@ -179,11 +228,20 @@ void step(Ped me, uint64_t now) {
                 if (!model || isDoor(model)) continue;
                 Obj o;
                 o.model = model;
+                o.ignore = model == cuemath::kCueObject || model == cuemath::kCueInHand;
                 o.home = o.last = v;
+                o.madeAt = now;
+                for (auto& t : g_theirs)  // the game makes a new object where an old one was in its memory: it is not put yet
+                    if (t.on == p) t.on = 0;
                 o.lastRot = q;
                 o.scan = g_scan;
+                if (loosemath::isBall(model)) {
+                    const Seen* s = ballSeen(model, v);
+                    o.racked = s && now - s->at < 2500;
+                    ballHome(o);
+                }
                 for (auto& t : g_theirs)  // we were away and it still lies where it was knocked to
-                    if (t.done && t.to.model == model && loosemath::dist(t.to.pos, v) < 0.3f) {
+                    if (t.done && t.to.model == model && loosemath::liesThere(t.to, v)) {
                         o.home = t.to.home;
                         o.place = v;
                         o.placeRot = q;
@@ -196,10 +254,15 @@ void step(Ped me, uint64_t now) {
             }
             Obj& o = it->second;
             o.scan = g_scan;
+            if (const float m = loosemath::dist(v, at); o.model == cuemath::kCueObject && (now != g_cueAt || m < g_cueM)) g_cue = p, g_cueAt = now, g_cueM = m;
+            if (o.still >= 5 && loosemath::isBall(o.model) && loosemath::dist(v, at) < kSawM) {
+                if (Seen* s = ballSeen(o.model, o.home)) s->at = now;
+                else if (g_ballSeen.size() < 512) g_ballSeen.push_back({o.model, o.home, now});
+            }
             const bool stirs = loosemath::dist(v, o.last) > kStillM || loosemath::angle(q, o.lastRot) > kStillRad;
             o.lastRot = q;
             if (o.still < 5) {  // not known to stand here yet
-                if (stirs) o.still = 0, o.home = v;
+                if (stirs) o.still = 0, o.home = v, ballHome(o);
                 else ++o.still;
                 o.last = o.place = v;
                 o.placeRot = q;
@@ -215,6 +278,7 @@ void step(Ped me, uint64_t now) {
         for (auto it = g_objs.begin(); it != g_objs.end();) it = it->second.scan == g_scan ? std::next(it) : g_objs.erase(it);
     }
     // Theirs: put ours there.
+    std::vector<uintptr_t> anew;  // balls back in the rack: the others are to put theirs there too
     for (auto& t : g_theirs) {
         if (t.done && now < t.checkAt) continue;
         if (loosemath::dist(t.to.pos, at) > kNearM && loosemath::dist(t.to.home, at) > kNearM) continue;
@@ -224,6 +288,16 @@ void step(Ped me, uint64_t now) {
         if (!p) continue;
         Obj& o = g_objs[p];
         if (o.ours && now - o.toldAt < 1000) continue;
+        // A rack our game set up anew: nobody else is at the table, or it did so with us standing there.
+        if (t.on != p && loosemath::isBall(o.model) && (t.done || (t.to.flags & loosemath::REST)) &&
+            loosemath::dist(o.last, o.home) < 0.02f && (o.racked || !othersAt(o.home))) {
+            if (!o.racked && now - o.madeAt < 4000) continue;  // just come: who is here is not told yet
+            if (g_said++ < 400) logf("loose: ball 0x%08X of %.1f %.1f %.1f: a new rack, stays", o.model, o.home.x, o.home.y, o.home.z);
+            t.over = true;
+            if (o.racked && othersAt(o.home)) anew.push_back(p);
+            o.racked = false;
+            continue;
+        }
         const float f = std::fmin(1.0f, (now - t.at) / static_cast<float>(kGlideMs));
         if (t.done) {
             t.checkAt = now + 1000;
@@ -231,7 +305,7 @@ void step(Ped me, uint64_t now) {
         }
         if (!refFor(p, o)) continue;
         if (t.on != p) {
-            if (g_said++ < 60)
+            if (g_said++ < 400)
                 logf("loose: 0x%08X of %.1f %.1f %.1f: moved in another game, now %.1f %.1f %.1f: here too", o.model, o.home.x, o.home.y,
                      o.home.z, t.to.pos.x, t.to.pos.y, t.to.pos.z);
             t.on = p;
@@ -240,6 +314,8 @@ void step(Ped me, uint64_t now) {
                 t.fromRot = o.lastRot;
             }
         }
+        // As long as balls are being put down they push others by the way: those are to go back, not to be told.
+        if (loosemath::isBall(o.model)) tableAt(o.home).theirs = now;
         const V pos = loosemath::mix(t.from, t.to.pos, f);
         if (!guardedPut(o.ref, pos, loosemath::toEuler(loosemath::mix(t.fromRot, t.to.rot, f)))) g_broken = true;
         ++g_put;
@@ -255,6 +331,11 @@ void step(Ped me, uint64_t now) {
             o.placeRot = t.to.rot;
         }
     }
+    g_theirs.erase(std::remove_if(g_theirs.begin(), g_theirs.end(), [](const Theirs& t) { return t.over; }), g_theirs.end());
+    for (uintptr_t p : anew) {
+        Obj& o = g_objs[p];
+        tell(p, o, o.last, o.lastRot, loosemath::REST, now);
+    }
     // Ours: tell of what moves.
     size_t moving = 0;
     for (auto& [p, o] : g_objs) {
@@ -262,8 +343,21 @@ void step(Ped me, uint64_t now) {
         V v;
         Q q;
         if (!poseOf(p, v, q)) continue;
+        if (loosemath::dist(v, at) > kNearM) continue;  // we left: the ground under it is gone here, and it falls
+        const bool ball = loosemath::isBall(o.model);
+        if (!o.ours && ball) {
+            const auto what = loosemath::stirred(tableAt(o.home), now);
+            if (what == loosemath::Ball::Wait) continue;
+            if (what == loosemath::Ball::Back) {
+                if (loosemath::dist(v, o.place) > 0.004f && refFor(p, o) && !guardedPut(o.ref, o.place, loosemath::toEuler(o.placeRot))) g_broken = true;
+                o.last = o.place;
+                o.lastRot = o.placeRot;
+                o.movedAt = 0;
+                continue;
+            }
+        }
         if (!o.ours) {
-            if (now - o.placedAt < kSettleMs && loosemath::dist(v, o.place) < kSettleM) {
+            if (!ball && now - o.placedAt < kSettleMs && loosemath::dist(v, o.place) < kSettleM) {
                 o.place = v;
                 o.placeRot = q;
                 continue;
@@ -274,13 +368,13 @@ void step(Ped me, uint64_t now) {
                 o.ignore = true;
                 continue;
             }
-            if (othersNearer(v, at)) {
+            if (!ball && othersNearer(v, at)) {
                 if (!o.strange) o.strange = true, o.strangeAt = now;
                 if (now - o.strangeAt < kStrangeMs) continue;
             }
             o.strange = false;
             o.ours = true;
-            if (g_said++ < 60) logf("loose: 0x%08X of %.2f %.2f %.2f: knocked over here, told", o.model, o.home.x, o.home.y, o.home.z);
+            if (g_said++ < 400) logf("loose: 0x%08X of %.2f %.2f %.2f: knocked over here, told", o.model, o.home.x, o.home.y, o.home.z);
         }
         if (now - o.movedAt > kRestMs) {
             tell(p, o, v, q, loosemath::REST, now);
@@ -288,7 +382,7 @@ void step(Ped me, uint64_t now) {
             o.movedAt = 0;
             continue;
         }
-        if (++moving > kMostMoving || now - o.toldAt < kTellMs) continue;
+        if (ball ? now - o.toldAt < kBallTellMs : ++moving > kMostMoving || now - o.toldAt < kTellMs) continue;
         tell(p, o, v, q, 0, now);
     }
     if (g_broken) logf("loose: off: a call failed (guarded)");

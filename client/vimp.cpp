@@ -72,6 +72,7 @@
 #include "footprint.h"
 #include "standmath.h"
 #include "firemath.h"
+#include "cuemath.h"
 #include "loosemath.h"
 #include "oneworld.h"
 #include "headcheck.h"
@@ -492,6 +493,12 @@ bool binocularsUp(Ped me, uint64_t weapon);
 void step(Ped me, uint64_t weapon, uint64_t now);
 void hello();
 }  // namespace gearsync
+namespace cuesync {  // cuesync.h, after gearsync.h
+bool ours(Ped me, uint32_t weapon, bool aiming, uint64_t now);
+void onNode(uint16_t from, const std::vector<uint8_t>& d);
+void step(uint64_t now);
+void hello();
+}  // namespace cuesync
 namespace lookat {  // lookat.h, after gearsync.h
 bool onNode(uint16_t from, uint8_t node, const std::vector<uint8_t>& d);
 void hello();
@@ -1552,6 +1559,8 @@ struct Remote {
     int carAirN = 0;                      // frames its height followed its pose (for the log)
     bool carPlaced = false;
     ride::Angles ride;      // its angles while we sit in it (ride.h)
+    uint32_t hitSeen = 0;   // the newest pose looked at for a hit (blend.h isHit)
+    uint64_t hitUntil = 0;  // pulled harder to its place until then
     oneworld::Stuck stuck;  // something is in its way here (oneworld.h)
     uint32_t stuckN = 0;
     bool carStill = false;  // at rest at its pose: left to its own physics (driveVehicle; hysteresis)
@@ -2910,6 +2919,10 @@ void onItem(const Item& it, uint64_t now) {
             firesync::onNode(it.net, it.data);
             break;
         }
+        if (it.node == cuemath::NODE_CUE) {
+            cuesync::onNode(it.net, it.data);
+            break;
+        }
         if (it.node == standmath::NODE_STAND) {
             standon::onNode(it.net, it.data);
             break;
@@ -3473,6 +3486,7 @@ void onDatagram(const uint8_t* b, size_t n, uint64_t now) {
             carry::hello();
             standon::hello();
             firesync::hello();
+            cuesync::hello();
             gearsync::hello();
             lookat::hello();
             grimesync::hello();
@@ -5005,8 +5019,18 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     else rm.carStill = poseSpeed < 0.3f && stillBoundIn;
     bool still = rm.carStill;
     float vx = p.vel[0], vy = p.vel[1], vz = p.vel[2];
+    // It hit something at its driver: back at its place at once, not in a long slide (blend.h).
+    if (const size_t n = rm.samples.size(); n >= 2 && rm.samples[n - 1].first != rm.hitSeen) {
+        rm.hitSeen = rm.samples[n - 1].first;
+        const auto &a = rm.samples[n - 2], &b = rm.samples[n - 1];
+        if (blend::isHit(a.second.vel, b.second.vel, static_cast<float>(tdiff(b.first, a.first)) / 1000.0f)) {
+            rm.hitUntil = now + blend::kHitSettleMs;
+            logf("car %u: hit something at its driver (%.0f to %.0f m/s): %.1f m past it here", id,
+                 std::hypot(a.second.vel[0], a.second.vel[1]), std::hypot(b.second.vel[0], b.second.vel[1]), errH);
+        }
+    }
     if (!snap) {
-        float pull = g_cfg.carPull, cx = dx * pull, cy = dy * pull, c = std::sqrt(cx * cx + cy * cy);
+        float pull = now < rm.hitUntil ? std::max(g_cfg.carPull, blend::kHitPull) : g_cfg.carPull, cx = dx * pull, cy = dy * pull, c = std::sqrt(cx * cx + cy * cy);
         if (c > 12.f) { cx *= 12.f / c; cy *= 12.f / c; }
         vx += cx;
         vy += cy;
@@ -5278,7 +5302,7 @@ std::vector<PoolModel> poolModels(int type, int maxSlots, int& used, int& valid)
 
 // The entities in a pool (2 vehicles, 3 peds), as the game's own pointers (population.h counts the ones near us).
 // The walk itself, guarded once for the whole pool: a guard for every number read was the most of what a scan cost
-// (up to 8192 slots, several scans a second). A bad read ends the walk; what was found so far counts.
+// (every slot, several scans a second: the game holds over 10000 objects, and a ball or a door may be the last of them). A bad read ends the walk; what was found so far counts.
 int walkPool(uint64_t flagsPtr, uint32_t mask, uint64_t entries, uint32_t item, uint32_t type, int maxSlots, uint32_t used, uintptr_t* out) {
     int n = 0;
     __try {
@@ -5290,7 +5314,8 @@ int walkPool(uint64_t flagsPtr, uint32_t mask, uint64_t entries, uint32_t item, 
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return n;
 }
-std::vector<uintptr_t> poolEntries(int type, int maxSlots) {
+std::vector<uintptr_t> poolEntries(int type) {
+    constexpr int kAllSlots = 262144;  // the walk ends once it has found as many as are in use
     std::vector<uintptr_t> out;
     uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
     uint64_t pool = 0, entries = 0, flagsPtr = 0;
@@ -5300,8 +5325,8 @@ std::vector<uintptr_t> poolEntries(int type, int maxSlots) {
         !readU32(pool + 0x30, mask) || !entries || !item || !flagsPtr)
         return out;
     if (!mask) return out;
-    out.resize(std::min<size_t>(usedCount, static_cast<size_t>(maxSlots)));
-    out.resize(static_cast<size_t>(walkPool(flagsPtr, mask, entries, item, static_cast<uint32_t>(type), maxSlots, static_cast<uint32_t>(out.size()), out.data())));
+    out.resize(std::min<size_t>(usedCount, static_cast<size_t>(kAllSlots)));
+    out.resize(static_cast<size_t>(walkPool(flagsPtr, mask, entries, item, static_cast<uint32_t>(type), kAllSlots, static_cast<uint32_t>(out.size()), out.data())));
     return out;
 }
 
@@ -8249,6 +8274,7 @@ void sendStage2(Ped me, uint64_t now) {
     if (weapon)
         aiming = g_ownAim.step(vh::invoke<BOOL>(0xB41E31626C906982ull, player) != 0 || gearsync::binocularsUp(me, weapon), now);
     else g_ownAim.drop();
+    if (cuesync::ours(me, static_cast<uint32_t>(weapon), aiming, now)) aiming = false;  // a pool shot is told as one (NODE_CUE)
     // While aiming, the aim point goes too (21 bytes), 10 times a second (vimp_aim_hz; 5 before #320, when a
     // fast sweep was seen in steps of 200 ms): the copy turns to face it.
     static double nextAim = 0;
@@ -9397,6 +9423,7 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared) {
 #include "paxtest.h"
 #include "carry.h"
 #include "gearsync.h"
+#include "cuesync.h"
 #include "lookat.h"
 #include "grimesync.h"
 #include "standon.h"
@@ -9873,6 +9900,7 @@ void tickBody() {
     standon::step(me, now);
     passtime::lap("standon::step");
     gearsync::step(me, g_heldItem, now);
+    cuesync::step(now);
     passtime::lap("gearsync::step");
     lookat::step(me, now);
     passtime::lap("lookat::step");

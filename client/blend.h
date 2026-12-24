@@ -107,4 +107,20 @@ inline void step(Offset& o, const float pos[3], const float vel[3], uint64_t now
     o.have = true;
 }
 
+// ---- a car that hit something ----
+// A copy is drawn ahead of its newest pose by the line delay, so one that stops dead at its driver has already gone on
+// here: at 30 m/s and 60 ms, 3.6 m too far, and it slid back over a second and a half (measured 2026-12-23).
+// After a hit it is pulled back harder for a moment instead.
+constexpr float kHitMs2 = 25.0f;        // m/s2 along the ground: more than any brakes or tyres (about 10) can do
+constexpr float kHitDv = 6.0f;          // m/s: a kerb or a scrape is not one
+constexpr uint32_t kHitSettleMs = 700;  // how long the harder pull lasts
+constexpr float kHitPull = 8.0f;        // 1/s, instead of car_pull (2)
+
+// Whether the speed changed from a to b in dtS seconds as only a hit does.
+inline bool isHit(const float a[3], const float b[3], float dtS) {
+    if (!(dtS > 0.0f) || dtS > 0.25f) return false;
+    const float d = std::hypot(b[0] - a[0], b[1] - a[1]);
+    return std::isfinite(d) && d > kHitDv && d / dtS > kHitMs2;
+}
+
 }  // namespace blend

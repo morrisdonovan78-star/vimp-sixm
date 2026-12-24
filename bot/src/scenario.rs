@@ -30,6 +30,8 @@ pub struct Scenario {
     pub car_model: u64,
     /// Give up waiting for the player after this many seconds.
     pub wait_s: u64,
+    /// Its car comes this many ms after it was driven, as over the internet.
+    pub lag: u32,
 }
 
 /// The pitch and roll sent, 4 s each, in a loop.
@@ -45,12 +47,15 @@ pub fn drive_pose_at(c: [f32; 3], path: &str, t: f32, speed: f32) -> Pose {
     if path == "park" {
         return Pose { pos: c, heading: 0.0, vel: [0.0; 3], flags: F_VEHICLE, rot: [0.0; 2], spin: None };
     }
-    if path == "far" {
-        // Straight on over the airfield (heading 2.40): 3 s to get to the speed, then at it, then standing after 500 m.
-        let (h, ramp) = (2.40f32, 3.0f32);
+    if path == "far" || path.starts_with("wall") {
+        // Straight on over the airfield (heading 2.40): 3 s to get to the speed, then at it, then standing after 500 m
+        // (wall[:metres[:heading]]: after 120 m, dead at once, as a car that hits a wall).
+        let mut say = path.split(':').skip(1).filter_map(|v| v.parse::<f32>().ok());
+        let end = say.next().unwrap_or(if path == "far" { 500.0 } else { 120.0 });
+        let (h, ramp) = (say.next().unwrap_or(2.40), 3.0f32);
         let run = if t < ramp { speed * t * t / (2.0 * ramp) } else { speed * (t - ramp / 2.0) };
-        let v = if run >= 500.0 { 0.0 } else { speed * (t / ramp).min(1.0) };
-        let (run, d) = (run.min(500.0), [-h.sin(), h.cos()]);
+        let v = if run >= end { 0.0 } else { speed * (t / ramp).min(1.0) };
+        let (run, d) = (run.min(end), [-h.sin(), h.cos()]);
         return Pose { pos: [c[0] + d[0] * run, c[1] + d[1] * run, c[2]], heading: h, vel: [d[0] * v, d[1] * v, 0.0], flags: F_VEHICLE, rot: [0.0; 2], spin: None };
     }
     if path == "north" {
@@ -220,7 +225,7 @@ pub fn run(s: Scenario) -> i32 {
     say(format!("driving {} s along a {}", s.drive_s, s.path));
     while !until(s.drive_s, t0, ms()) {
         let now = ms();
-        let t = (now - t0) as f32 / 1000.0;
+        let t = now.saturating_sub(t0 + s.lag as u64) as f32 / 1000.0;
         let mut p = drive_pose_at(c, if s.path == "echo" { "park" } else { &s.path }, t, s.speed);
         if s.path == "echo" {
             // The player's own car again, 0.7 s behind in its tracks: real driving over real ground (5 m beside it while it stands).
@@ -247,8 +252,8 @@ pub fn run(s: Scenario) -> i32 {
             last_rot = k;
             say(format!("rot sent p/r {:.3}/{:.3} (heading {:.3})", p.rot[0], p.rot[1], p.heading));
         }
-        cl.send_vehicle_move(car, p, now);
-        cl.send_move(me, Pose { flags: F_VEHICLE, rot: [0.0; 2], ..p }, now);
+        cl.send_vehicle_move(car, p, now - s.lag as u64);
+        cl.send_move(me, Pose { flags: F_VEHICLE, rot: [0.0; 2], ..p }, now - s.lag as u64);
         net.pump(&mut cl, now);
         std::thread::sleep(step);
     }
