@@ -1570,8 +1570,10 @@ void meleeOurs(Ped me, uint64_t now) {
 
 // A remote's EVENT_MELEE (played on its timeline).
 void meleeEvent(uint16_t id, Remote& rm, const std::vector<uint8_t>& d, uint64_t now) {
+    if (rm.kind != ENTITY_PLAYER) return;  // the world's people fight as their owner's game has them (npcsync.h)
     anim::Melee m;
     if (!anim::readMelee(d, m)) return;
+    if (m.target == id) m.target = 0;  // named as its own rival: its copy would be told to strike itself (VI-MP 9227fbc9)
     if (rm.meleeOn && m.phase && m.target == rm.melee.target) {  // the same fight, said again (every 4 s) or a move
         rm.meleeAt = now;
         std::memcpy(rm.melee.pos, m.pos, sizeof m.pos);

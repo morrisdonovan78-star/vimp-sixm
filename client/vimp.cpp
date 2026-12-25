@@ -4642,6 +4642,12 @@ SpawnJob* freeJob() {
         if (!j.state) return &j;
     return nullptr;
 }
+// Cars being made now, or made and not taken yet.
+int carsAsked() {
+    int n = 0;
+    for (const SpawnJob& j : g_jobs) n += j.state && j.vehicle;
+    return n;
+}
 // May a copy of `id` be asked for now: none of it under way, and a fiber free.
 bool mayAsk(uint16_t id) { return !jobFor(id) && freeJob(); }
 
@@ -4773,11 +4779,16 @@ bool holdInFront(Remote& rm, const float at[3], uint64_t now) {
 
 // The remote's own model, never another one; never given up: every 3 s, then every 10 s after four failures and
 // every 30 s after eight. Not while someone stands where it goes.
+// While the game refuses cars each asked for holds a fiber for 300 frames, 7 s, and all of them at once leave none for the
+// people: then one car at a time, until one is made again (VI-MP 62b6085c).
+bool g_carsRefused = false;
+
 bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     SpawnJob got;
     if (!spawnResult(id, rm, got)) {
         if (!mayAsk(id)) return false;  // it is being made, or every fiber is busy
         if (!rm.haveInfo) return false;  // its model first
+        if (g_carsRefused && carsAsked() > 0) return false;
         Pose p;
         if (!poseAt(rm, renderTime(rm, now), p)) return false;
         float at[3] = {p.pos[0], p.pos[1], p.pos[2]};
@@ -4848,6 +4859,7 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     uint64_t after = got.done;
     if (!ok || !v.valid()) {
         ++rm.spawnFails;
+        g_carsRefused = true;
         // The waits grow: the same model is not worth asking for every 3 s.
         rm.nextSpawnTry = after + (rm.spawnFails >= 8 ? 30000 : rm.spawnFails >= 4 ? 10000 : 3000);
         logf("vehicle %u: spawnVehicle 0x%016llX failed after %llu ms (try %d); trying again in %d s, its driver hidden meanwhile",
@@ -4871,6 +4883,7 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
     rm.carBoat = -1;
     rm.carAirSince = 0;
     rm.spawnFails = 0;
+    g_carsRefused = false;
     newcars::made(v);
     setState(id, rm, "made", after);
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
