@@ -275,6 +275,7 @@ struct Settings {
     bool jackSync = false;                   // jack_sync=0: the jack guard sends us to a free seat (the old way)
     int jackedLeave = 0;                     // jacked_leave: TASK_LEAVE_VEHICLE's flags when another player takes our seat
     // Ported from other projects (pendingguard.h).
+    int carSlotsFree = 30;                   // car_slots_free: slots left in the game's list of 200 cars (carslots.h; 0: off)
     int pendingGuard = 1;                    // pending_guard: 0 off, 1 on, 2 (watch) look and log only
     // A vehicle's state and look between games (vehsync.h).
     bool vehState = true;                    // veh_state=0: the VEHSTATE node is neither sent nor applied
@@ -566,6 +567,7 @@ void step(uint64_t now);
 }
 namespace clearworld { bool command(const std::string& line); }
 namespace actionprobe { bool command(const std::string& line); }
+namespace carslots { bool room(bool traffic); }  // carslots.h
 namespace newcars {  // pendingguard.h
 bool room(const char* what);
 bool refsFree(uint32_t spare, const char* what);
@@ -1191,6 +1193,7 @@ void loadSettings() {
     {
         std::string pg = iniString("pending_guard", "1");
         g_cfg.pendingGuard = pg == "0" ? 0 : pg == "watch" ? 2 : 1;
+        g_cfg.carSlotsFree = std::max(0, std::min(150, std::atoi(iniString("car_slots_free", "30").c_str())));
     }
     g_cfg.vehState = iniString("veh_state", "1") != "0";
     g_cfg.vehLook = iniString("veh_look", "1") != "0";
@@ -4855,7 +4858,9 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
             logf("vehicle %u: %s stands where it goes: made 4 m above, then put in place", id, through ? "another car" : "a player's copy");
         }
         uint64_t model = rm.model;
-        if (!newcars::room("a player's car copy")) {
+        bool ridden = false;
+        for (auto& [pid, pr] : g_remotes) ridden = ridden || (pr.kind == ENTITY_PLAYER && !pr.left && pr.vehNet == id);
+        if (!carslots::room(shared && !ridden) || !newcars::room("a player's car copy")) {
             rm.nextSpawnTry = now + 500;
             return false;
         }
@@ -9958,6 +9963,7 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared);
 #include "pedactivity.h"
 #include "speechlog.h"
 #include "trafficsync.h"
+#include "carslots.h"
 #include "carstate.h"
 #include "devcmd.h"
 uint16_t sharedVehicleNet(Vehicle v, bool& shared) {
@@ -10820,6 +10826,7 @@ void tickBody() {
     pblips::step(now);
     passtime::lap("pblips::step");
     newcars::step(now);
+    carslots::step(now);
     passtime::lap("newcars::step");
     vsync::step(me, now);
     passtime::lap("vsync::step");

@@ -375,6 +375,10 @@ passenger_flag=184
 ; to be deleted, is taken off with the game's own function. watch: look and log only. 0: off. [pending guard:] [ref pool:]
 pending_guard=1
 
+; SIX M: the game has 200 slots for cars, parked ones too, and closes at the 201st. While fewer than this many are
+; left, the game adds no cars; at the last few, far parked cars go. 0: off. [car slots:]
+car_slots_free=30
+
 ; A vehicle's look and state between games, from whoever drives it. veh_state=0: all of it off.
 ; veh_look=1: its variant, paint and fitted parts (the game's preset); a copy that differs applies it. [veh look:]
 ; veh_parts=1: doors open or broken off, burst tyres, broken windows, body and engine health. veh_burnout=1:
