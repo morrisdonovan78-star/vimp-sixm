@@ -1676,6 +1676,12 @@ struct Remote {
     uint64_t moveCheckAt = 0;
     uint32_t blow = 0;                 // the blow its copy is playing (TASK_MELEE), since blowAt
     uint64_t blowSeen = 0;             // when it was first seen playing, 0: not yet
+    uint64_t seatProofAt = 0;          // seated: bumps do its copy no damage (seatPed)
+    uint64_t holdAt = 0, holdSeen = 0, freeAt = 0;  // SIX M: its copy holds someone since holdAt (animsync.h, holds)
+    uint32_t holdKind = 0;             // between the moves: kHoldFront / kHoldBack, with where they are to it
+    float holdRel[3] = {0, 0, 0};
+    bool holdFirst = false;            // its first move, the grab itself, plays
+    uint64_t heldUntil = 0;            // somebody's copy holds this one here: no order of ours until then
     uint64_t blowAt = 0, fistsAt = 0;  // fistsAt: its fists were last put up (action mode), 0: they are down
     anim::Controls controls;           // a vehicle: its driver's controls (NODE_CONTROLS)
     uint64_t controlsAt = 0;
@@ -2250,6 +2256,7 @@ void sendBlob(uint8_t kind, const std::vector<uint8_t>& body) {
     } while (off < body.size());
 }
 namespace ui {
+void notice(const std::string& strong, const std::string& rest, uint32_t colour);
 void onChat(const std::vector<uint8_t>& body);
 void onRoster(const std::vector<uint8_t>& body);  // KIND_PLAYERS (roster.h)
 void rosterReset();
@@ -4938,6 +4945,25 @@ bool guardedSpeedVec(Vehicle v, Vector3& out) {
     }
 }
 
+// Whether the car we drive lost more speed since the last frame than any brakes take (blend.h isHit).
+bool ownCarHit(Ped me, uint64_t now) {
+    static Vehicle car;
+    static float was[3] = {};
+    static uint64_t at = 0;
+    const Vehicle c = vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE);  // GET_VEHICLE_PED_IS_USING
+    Vector3 v{};
+    if (!c.valid() || pedInSeat(c, -1) != me || !guardedSpeedVec(c, v)) {
+        car = Vehicle{};
+        return false;
+    }
+    const float is[3] = {v.x, v.y, v.z};
+    const bool hit = c == car && now > at && blend::isHit(was, is, static_cast<float>(now - at) / 1000.0f);
+    car = c;
+    at = now;
+    std::memcpy(was, is, sizeof was);
+    return hit;
+}
+
 bool guardedGroundZ(float x, float y, float z, float& gz) {
     static int state = 0;  // 0: untried, 1: ok, -1: faulted
     if (state < 0) return false;
@@ -4985,6 +5011,13 @@ bool bikeModel(uint64_t key) {
     __try { return vh::invoke<BOOL>(0xDEDA33888CCE42E0ull, key) != FALSE; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+void bikeLog(const Remote& rm, const char* how, float want, float is, int age, float dz, bool wheels, uint64_t now) {
+    static uint64_t next = 0;
+    if (now < next) return;
+    next = now + 60;
+    logf("bike: %s want %.0f is %.0f, rate %.1f, gives %.1f, age %d, %.2f under, wheels %d", how, want * 57.3f, is * 57.3f,
+         rm.samples.empty() ? 0.0f : rm.samples.back().second.spin[1], rm.bikeHold.roll, age, dz, wheels ? 1 : 0);
+}
 constexpr float kCreep = 0.1f;  // m/s: a car at its driver slower than this stands
 void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (!ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
@@ -5185,11 +5218,13 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         const float yaw = interp::bikeYaw(p.heading, rRot.x, rRot.y);
         const float roll = rm.bikeHold.lean(want, rRot.y, p.spin[1], dt, wheels);
         const float turn = rm.bikeHold.head(yaw, rRot.z, p.spin[2], dt);
+        if (g_cfg.carProbe) bikeLog(rm, "held", want, rRot.y, age, dz, wheels, now);
         const float s = std::sin(p.heading), c = std::cos(p.heading);
         vh::invoke<void>(0x6C024422F1CAC1EAull, rm.ped, vec(-s * roll, c * roll, turn));  // SET_ENTITY_ANGULAR_VELOCITY
         rm.carYawRate = 0.0f;
         rotOff = false;
     } else if (bikeOn) {
+        if (g_cfg.carProbe) bikeLog(rm, "over", p.rot[1], rRot.y, age, dz, wheels, now);
         rm.bikeHold.roll = rm.bikeHold.turn = 0.0f;
         if (bikeRides) {
             p.rot[0] = interp::bikeTilt(p.rot[0], p.spin[0], age);
@@ -5212,7 +5247,10 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
             }
         } else rm.carYawRate = 0.0f;
         const float tiltRate = rm.carLeanHeld ? interp::bikeTiltRate(p.spin[1]) : 0.0035f;
-        const bool compressed = wheels && interp::bikeCompressed(dz, rRot.y - p.rot[1], rRot.z - yaw);
+        // Only further over is held back: on its way up it was held too, and lay 17 degrees over for a second and a half on
+        // the straight after a bend (25-12-2026).
+        const bool further = std::fabs(p.rot[1]) > std::fabs(rRot.y) && p.rot[1] * rRot.y >= 0.0f;
+        const bool compressed = wheels && further && interp::bikeCompressed(dz, rRot.y - p.rot[1], rRot.z - yaw);
         const float bank = interp::bikeBank(rRot.y, rm.carPrevRoll, p.rot[1], frame, assist, tiltRate, compressed);
         const bool lean = std::fabs(bank - rRot.y) > 0.015f;
         const bool bounce = bikeAbove && ownVel.z > 1.5f && curAgl > rm.carRideH && rm.carRideH > 0.0f;
@@ -5228,6 +5266,7 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         }
         rotOff = false;
     }
+    if (g_cfg.carProbe && rm.carBike == 1 && !bikeOn) bikeLog(rm, bikeSteady ? "steady" : "left", p.rot[1], rRot.y, age, dz, wheels, now);
     const bool riding = !bikeOn && rideCar.valid() && rideCar == rm.ped && !resting && !snap && poseSpeed > 0.3f;
     if (riding && g_rideMode == 2 && grounded && std::fabs(std::remainder(p.heading - ENTITY::GET_ENTITY_HEADING(rm.ped), 6.2831853f)) < ride::kJump) {
         // On its wheels: its springs and our ground tilt it, we turn it.
@@ -5273,7 +5312,13 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     // SIX M (24-12-2026): one that creeps is not at rest: it stood until 0.6 m behind and was then pulled at 1.4 m/s
     // against its standing wheels, which threw it 0.3 m up, every 3 s (a shot car "bouncing away").
     else if (rm.carStill) rm.carStill = poseSpeed < kCreep && stillBoundOut;
-    else rm.carStill = poseSpeed < kCreep * 0.5f && stillBoundIn;
+    else {
+        // Standing it is written no velocity: with some left it coasted on past its place (at 2.4 m/s 0.3 m short of it after
+        // a crash: 0.5 m too far, 25-12-2026). So it comes to its place first, and what little is left is taken from it.
+        const float own = haveOwnVel ? std::hypot(ownVel.x, ownVel.y) : 0.0f;
+        rm.carStill = poseSpeed < kCreep * 0.5f && stillBoundIn && (own < 0.4f || errH < 0.05f);
+        if (rm.carStill && haveOwnVel && own > 0.02f) vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(0.0f, 0.0f, std::min(ownVel.z, 0.0f)));  // SET_ENTITY_VELOCITY
+    }
     bool still = rm.carStill;
     float vx = p.vel[0], vy = p.vel[1], vz = p.vel[2];
     // It hit something at its driver: back at its place at once, not in a long slide (blend.h).
@@ -5441,6 +5486,17 @@ void showAgain(uint16_t id, Remote& rm) {
     setState(id, rm, "made", nowMs());
 }
 
+// While a copy lies, falls or gets up here, the ground and what it bumps into do it no damage (its player's own game has
+// that): thrown out of a car it died of the landing and was made again (24-12-2026). Bullets and blows still count.
+constexpr int kProofFall = 8;
+void fallProof(Ped p, bool on) {
+    __try {
+        const int proofs = vh::invoke<int>(0x05EF7715930F2528ull, p);  // GET_ENTITY_PROOFS
+        const int to = on ? proofs | kProofFall : proofs & ~kProofFall;
+        if (to != proofs) ENTITY::SET_ENTITY_PROOFS(p, to, FALSE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 // A remote player in a vehicle (its VEHICLE node): put in its seat, once the vehicle exists here.
 // true: it is in a vehicle, nothing else moves it. Out of one: it gets out, then walks.
 bool seatPed(uint16_t id, Remote& rm, uint64_t now) {
@@ -5502,6 +5558,13 @@ bool seatPed(uint16_t id, Remote& rm, uint64_t now) {
             vh::invoke<void>(0x61E3F9C208A4F29Dull, rm.ped, v, static_cast<int>(rm.seat));  // SET_PED_INTO_VEHICLE
             logf("player %u (%s): put in vehicle %u, seat %d", id, rm.name.c_str(), rm.vehNet, rm.seat);
         }
+    }
+    // A bump here does it no damage (its player's own game has that): on a motorcycle it died against a parked car its
+    // player had passed, and was made again in the saddle (25-12-2026). Bullets still count; off again once it is out (stanceRemote).
+    if (in == rm.ped && rm.kind == ENTITY_PLAYER && now - rm.seatProofAt > 500) {
+        rm.seatProofAt = now;
+        rm.fallProof = true;
+        fallProof(rm.ped, true);
     }
     // driveby_sync: seated and aiming (its WEAPON node said so in the last 1.5 s), it leans out and aims there.
     if (in == rm.ped && rm.kind == ENTITY_PLAYER)
@@ -6004,6 +6067,7 @@ namespace {
 #include "weaponsync.h"
 #include "outfitsync.h"
 bool g_aimSteer = true;  // aimsync.h steer (devcmd.h stick 0 switches it off)
+int g_aimLegs = 1;   // aimsync.h setOff (devcmd.h legs 0)
 int scriptPropResult(int ticket, Entity* out);
 int askStandIn(uint64_t model, const float pos[3]);
 void deleteProp(Object o);
@@ -6448,7 +6512,9 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.jumpWay == 23 && rm.jumpLanded && rm.jumpSpeed < 0.5f && speed < 0.5f && back23 > 0.03f && now - rm.lastJump < 2300) {
         float ramp = std::min(1.0f, static_cast<float>(now - rm.jumpLandedAt) / 300.0f);
         float k = std::min(1.0f, 0.015f * ramp / back23);
-        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(cur.x + (p.pos[0] - cur.x) * k, cur.y + (p.pos[1] - cur.y) * k, cur.z),
+        // At the height it stood at: put at its own every frame it sank 25 cm into the ground (25-12-2026).
+        const float z = std::fabs(cur.z - rm.jumpZ) < 0.4f && p.pos[2] - rm.jumpPoseZ < 0.2f && p.pos[2] - rm.jumpPoseZ > -0.2f ? std::max(cur.z, rm.jumpZ) : cur.z;
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(cur.x + (p.pos[0] - cur.x) * k, cur.y + (p.pos[1] - cur.y) * k, z),
                                             FALSE, FALSE, FALSE, -1.0f);
         return;
     }
@@ -6532,7 +6598,11 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             float ownVz = rm.jumpPrevAt && now > rm.jumpPrevAt ? (cur.z - rm.jumpPrevZ) * 1000.0f / static_cast<float>(now - rm.jumpPrevAt) : 0.0f;
             rm.jumpPrevZ = cur.z;
             rm.jumpPrevAt = now;
-            if (now - rm.jumpAnimAt >= 150) {
+            // Kept over its player's spot from the first frame: its speed only taken away, it went 0.85 m on.
+            const float sx = std::clamp((p.pos[0] - cur.x) * 12.0f, -4.0f, 4.0f), sy = std::clamp((p.pos[1] - cur.y) * 12.0f, -4.0f, 4.0f);
+            if (now - rm.jumpAnimAt < 150) {
+                vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(sx, sy, vh::invoke<Vector3>(0x27306B56B7FA2D4Eull, rm.ped, 0).z));  // SET_ENTITY_VELOCITY
+            } else {
                 // SIX M: to its player's height. By speeds alone it kept rising while its player's speed was still up: 0.9-1.2 m
                 // where its player rose 0.17 (24-12-2026).
                 const float want = p.pos[2] - rm.jumpPoseZ, have = cur.z - rm.jumpZ;
@@ -6541,7 +6611,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
                 // higher"). Its own when lower: its player's every frame lifted it only 0.1 m (0.3.3-beta.11).
                 float vz = have > want + 0.03f ? std::clamp((want - have) * 8.0f, -4.0f, 0.0f)
                                                : std::min(std::max(p.vel[2], (want - have) * 8.0f), std::clamp(ownVz, -8.0f, 8.0f));
-                vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(0.0f, 0.0f, vz));  // SET_ENTITY_VELOCITY
+                vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(sx, sy, vz));  // SET_ENTITY_VELOCITY
             }
         }
         if (rm.jumpWay == 5 || rm.jumpWay == 8 || rm.jumpWay == 9 || follow16) {
@@ -6574,6 +6644,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     }
 
     // Stances (down, ducking, climbing) and punches: while one plays, no walk order and no placing.
+    if (heldRemote(rm, now)) return;
     if (stanceRemote(id, rm, p, now)) return;
     if (meleeRemote(id, rm, target, now)) return;
 
@@ -10482,7 +10553,9 @@ void tickBody() {
     applyServerSync(now);
     passtime::lap("applyServerSync");
     double poseEvery = g_poseEvery;
-    if (me.valid() && now >= g_nextPose) {
+    // Our car hit something: its place goes now, not up to 50 ms from now (the others' copies run on until they hear).
+    const bool hitNow = me.valid() && ownCarHit(me, now);
+    if (me.valid() && (now >= g_nextPose || hitNow)) {
         // 20 Hz on average (g_poseEvery 50): at 60 fps every third frame; at 45 fps 44 then 66 ms, not 66 every time (15
         // Hz). Above the frame rate: one a frame (the next is already due).
         g_nextPose = std::max(g_nextPose + poseEvery, static_cast<double>(now) + poseEvery / 2);

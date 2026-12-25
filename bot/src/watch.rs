@@ -35,6 +35,10 @@ pub struct Watch {
     pub duel: Option<f32>,
     /// Fights them with fists: each hit starts the next of these moves (`--box 0x..,0x..`), the damage 250 ms on.
     pub moves: Vec<u32>,
+    /// With `--box`: the held one's move of each (a grab is two moves), 0 for a blow.
+    pub theirs: Vec<u32>,
+    /// Breaks out of a hold this many ms after it began (0: never).
+    pub free_ms: u64,
     pub damage: u16,
     /// Also say hello for shared people and traffic (as a game does).
     pub hellos: bool,
@@ -144,6 +148,7 @@ pub fn run(w: Watch) -> i32 {
     };
     let mut blow_at = 0u64;
     let mut fighting = false;
+    let mut free_at = 0u64;
     let (mut angle, mut blow_until, centre) = (0.0f32, 0u64, ppos);
     standing = place(ppos);
     say(format!("found {} (id {pid}) at {:.1},{:.1},{:.1}; standing 5.7 m off", w.target, ppos[0], ppos[1], ppos[2]));
@@ -226,7 +231,17 @@ pub fn run(w: Watch) -> i32 {
         for (ent, t, kind, data) in std::mem::take(&mut cl.events) {
             if ent == pid && kind == vimp_proto::EVENT_MELEE {
                 if let Some((ph, tgt, _, _, mv)) = vimp_proto::read_melee(&data) {
-                    say(format!("{} melee phase {ph} at #{tgt}{} move 0x{mv:08X}, {} ms old", w.target, if tgt == me { " (me)" } else { "" }, snow.map(|s| s.wrapping_sub(t) as i32).unwrap_or(-1)));
+                    if w.free_ms > 0 && tgt == me && data.len() >= 31 {
+                        if mv > 2 && free_at == 0 {
+                            free_at = now + w.free_ms;
+                        } else if free_at > 0 && now >= free_at {
+                            free_at = 0;
+                            say("breaks free".into());
+                            cl.event(me, vimp_proto::EVENT_MELEE, vimp_proto::melee(2, pid, 0, [0.0; 3], 0), now);
+                        }
+                    }
+                    let v = data.get(27..31).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+                    say(format!("{} melee phase {ph} at #{tgt}{} move 0x{mv:08X} theirs 0x{v:08X}, {} ms old", w.target, if tgt == me { " (me)" } else { "" }, snow.map(|s| s.wrapping_sub(t) as i32).unwrap_or(-1)));
                 }
             }
             if ent == pid && kind == EVENT_SHOOT {
@@ -253,7 +268,15 @@ pub fn run(w: Watch) -> i32 {
         if !w.moves.is_empty() {
             if hits_sent < w.hits && now >= next_hit {
                 let m = w.moves[hits_sent as usize % w.moves.len()];
-                cl.event(me, vimp_proto::EVENT_MELEE, vimp_proto::melee(1, pid, 0, standing.pos, m), now);
+                let mut d = vimp_proto::melee(1, pid, 0, match m {
+                    1 => [0.0, 0.72, std::f32::consts::PI], // a hold between its moves: where they are to the holder
+                    2 => [0.0, 0.25, 0.0],
+                    _ => standing.pos,
+                }, m);
+                if let Some(v) = w.theirs.get(hits_sent as usize % w.moves.len()).filter(|v| **v != 0) {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+                cl.event(me, vimp_proto::EVENT_MELEE, d, now);
                 fighting = true;
                 hits_sent += 1;
                 next_hit = now + (w.hit_every_s * 1000.0) as u64;

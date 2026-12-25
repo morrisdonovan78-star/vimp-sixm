@@ -31,6 +31,7 @@
 namespace passenger {
 
 constexpr float kReachM = 7.0f;
+constexpr uint64_t kClimbMs = 5000;  // a car that rolls: seated when we are not in it by then
 inline bool inFront();
 
 // How G gets us in (the dev bench, paxtest.h, tries others): the game's walk and animation (TASK_ENTER_VEHICLE with
@@ -38,13 +39,14 @@ inline bool inFront();
 // knows is seated in our game first, and we start walking only once its copy sits at the wheel (2 s at most).
 struct EnterOpts {
     bool warp = false;
-    int flags = 1;
+    int flags = anim::kGentleEnter;
     float speed = 2.0f;  // SIX M: at a jog, as the game's own way in (1: a stroll round the car, 6 s)
     int timeoutMs = 10000;
     bool waitDriver = false;
     // A car moving faster than this (m/s) is put into at once, not walked to (-1: never). 12-15 bench in VODKA, the bot's
-    // car going back and forth at 1.5 m/s: walking to it, the car left our ped behind and it gave up (CANCEL).
-    float warpAbove = 1.0f;
+    // car going back and forth at 1.5 m/s: walking to it, the car left our ped behind and it gave up (CANCEL). SIX M: with
+    // kGentleEnter it runs along and climbs in, at 2 and at 4 m/s, 3 times of 3 (25-12-2026); seated if it does not get there.
+    float warpAbove = 4.5f;
 };
 
 struct State {
@@ -410,6 +412,19 @@ void stay(Ped me, uint64_t now) {
         if (!g.sat && exists && exitPressed(now) && gameInFront() && !ui::g_typing && !ui::g_menuOpen) {
             cancelEnter(me, "exit control");
             return;
+        }
+        // It rolls away from us, or we do not get in: seated, as before it was climbed into.
+        if (!g.sat && exists && g.seat >= 0 && now - g.since > 400 && seatFree(g.car, g.seat)) {
+            const float sp = ENTITY::GET_ENTITY_SPEED(g.car);
+            const Vector3 a = ENTITY::GET_ENTITY_COORDS(me, FALSE), b = ENTITY::GET_ENTITY_COORDS(g.car, FALSE);
+            const float off = std::hypot(b.x - a.x, b.y - a.y);
+            if (sp > 1.0f && off < 15.0f && (sp > 6.0f || off > kReachM + 1.0f || now - g.since > kClimbMs)) {
+                TASK::CLEAR_PED_TASKS_IMMEDIATELY(me, FALSE, FALSE);
+                vh::invoke<void>(0x61E3F9C208A4F29Dull, me, g.car, g.seat);  // SET_PED_INTO_VEHICLE
+                logf("passenger: vehicle %u rolls at %.1f m/s, %.1f m away after %llu ms: put in seat %d", netOfVehicle(g.car), sp, off,
+                     static_cast<unsigned long long>(now - g.since), g.seat);
+                return;
+            }
         }
         // The stick pushed on the way there: we changed our mind, as in the game's own way in.
         static const Hash kLR = static_cast<Hash>(joaatName("INPUT_MOVE_LR")), kUD = static_cast<Hash>(joaatName("INPUT_MOVE_UD"));

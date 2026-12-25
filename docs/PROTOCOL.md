@@ -110,7 +110,11 @@ target, 0 stops), u16 the target's net id (0: no one), u64 weapon, f32 x, y, z (
 0.3.5-beta.4, only in a MELEE sent when the fighter starts a move, u32 that move (the game's melee action hash, as
 IS_PED_PERFORMING_MELEE_ACTION compares it): such a MELEE is phase 1 with the same target, so an older receiver reads
 its 23 bytes as the fight said again; a receiver that knows it gives the move to the fighter's copy
-(_SET_PED_MELEE_ACTION) and goes on as before when the copy does not play it.
+(_SET_PED_MELEE_ACTION) and goes on as before when the copy does not play it. SIX M, since v38, for holds: u32 the
+target's own move after it (bytes 27 to 30; an older receiver ignores them), as a grab is two moves at once, one for
+each. Between the moves of a hold the move is 1 (held from the front) or 2 (from behind), said about once a second and
+when it changes, and x, y, z are where the held one is in the holder's own axes (m) and its heading less the holder's.
+Phase 2: the sender got out of the target's hold.
 
 MOTION (animation sync, client/anim.h) is one state, beside the pose flags (which stay as they were): 0 idle,
 1 walk, 2 run, 3 sprint, 4 jump, 5 fall, 6 swim, 7 climb, 8 ragdoll, 9 cover (sent after 0.3.4: the game's

@@ -201,8 +201,9 @@ bool boardRemote(uint16_t id, Remote& rm, uint64_t now) {
     in.enabled = g_cfg.enterAnim;
     in.seatedNet = rm.vehNet;
     in.seatedSeat = rm.seat;
-    // A MOTION node older than 3 s says nothing about getting in now (its sender may have gone quiet).
-    bool fresh = rm.haveMotion && now - rm.motionAt < 3000;
+    // A MOTION node older than 6 s says nothing about getting in now (its sender may have gone quiet). SIX M: 3 s was less than
+    // climbing in takes, and the node comes only when it changes: its copy got out again for a moment.
+    bool fresh = rm.haveMotion && now - rm.motionAt < 6000;
     in.entering = fresh && (rm.motion.bits & anim::MB_ENTERING) && rm.motion.enterNet;
     in.leaving = fresh && (rm.motion.bits & anim::MB_LEAVING) && rm.vehNet;
     in.enterNet = rm.motion.enterNet;
@@ -211,6 +212,13 @@ bool boardRemote(uint16_t id, Remote& rm, uint64_t now) {
     Vehicle v = vehicleFor(target);
     in.vehExists = v.valid() && ENTITY::DOES_ENTITY_EXIST(v);
     in.dist = in.vehExists ? distTo(rm.ped, v) : 1e9f;
+    // Into a seat on the right from the wheel's side: it goes round with its player first. Told to get in from there it went
+    // for the driver's door. Only on foot: one that sat there already (0.4 m right of the middle) was put out and in again, every frame.
+    if (in.entering && in.vehExists && rm.board.phase == anim::P_NONE && !PED::IS_PED_IN_ANY_VEHICLE(rm.ped, FALSE, FALSE, TRUE) && in.enterSeat >= 0 && in.enterSeat % 2 == 0 && playerAt(pedInSeat(v, -1))) {
+        const Vector3 a = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE), b = ENTITY::GET_ENTITY_COORDS(v, FALSE);
+        const float h = ENTITY::GET_ENTITY_HEADING(v);
+        if ((a.x - b.x) * std::cos(h) + (a.y - b.y) * std::sin(h) < 0.8f) in.entering = false;
+    }
     in.drivesOff = in.vehExists && ENTITY::GET_ENTITY_SPEED(v) > anim::kDrivesOffMps;
     in.inAny = PED::IS_PED_IN_ANY_VEHICLE(rm.ped, FALSE, FALSE, FALSE);
     if (in.inAny) {
@@ -255,16 +263,15 @@ bool boardRemote(uint16_t id, Remote& rm, uint64_t now) {
             rm.board.refused = o.veh;
             return false;
         }
-        // enter_no_jack: a passenger seat past a player at the wheel here: seated at once, no walk to the door.
+        // enter_no_jack: a passenger seat past a player at the wheel here (until v37 seated at once).
         if (g_cfg.enterNoJack && o.seat >= 0 && canOrder && playerAt(pedInSeat(vehicleFor(o.veh), -1))) {
-            PED::SET_PED_INTO_VEHICLE(rm.ped, vehicleFor(o.veh), o.seat);
+            // SIX M: it climbs in, told to pull no one out; one that starts to is seated at once (above).
+            TASK::TASK_ENTER_VEHICLE(rm.ped, vehicleFor(o.veh), 20000, o.seat, 2.0f, anim::kGentleEnter);
             ++g_noJack;
-            logf("enter anim: player %u (%s) gets into seat %d of vehicle %u, a player at its wheel: seated at once, no animation "
-                 "(it could pull them out; %d so far)", id, rm.name.c_str(), o.seat, o.veh, g_noJack);
-            rm.board = anim::BoardState{};
-            rm.board.refused = o.veh;
-            rm.lastSeatTry = now;
-            return false;
+            logf("enter anim: player %u (%s) climbs into seat %d of vehicle %u, a player at its wheel (%d so far)", id, rm.name.c_str(), o.seat,
+                 o.veh, g_noJack);
+            rm.follow.lastIssued = 0;
+            return true;
         }
         if (!canOrder) {
             logf("enter anim: player %u (%s) cannot take orders (no %s part): no animation into vehicle %u", id, rm.name.c_str(),
@@ -646,17 +653,6 @@ bool guardedGettingUp(Ped p) {
     __try {
         return vh::invoke<BOOL>(0x0D0FF113D58B1E2Aull, p) != FALSE;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
-
-// While a copy lies, falls or gets up here, the ground and what it bumps into do it no damage (its player's own game has
-// that): thrown out of a car it died of the landing and was made again (24-12-2026). Bullets and blows still count.
-constexpr int kProofFall = 8;
-void fallProof(Ped p, bool on) {
-    __try {
-        const int proofs = vh::invoke<int>(0x05EF7715930F2528ull, p);  // GET_ENTITY_PROOFS
-        const int to = on ? proofs | kProofFall : proofs & ~kProofFall;
-        if (to != proofs) ENTITY::SET_ENTITY_PROOFS(p, to, FALSE);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
@@ -1309,6 +1305,9 @@ struct OurMelee {
     uint64_t saidAt = 0;
     uint32_t move = 0;  // the move (melee action hash) last seen on our ped, 0 between moves
     int moves = 0;      // moves sent, for the log
+    uint32_t theirs = 0;  // the last move of the one we hold, sent with ours
+    uint64_t waitAt = 0, relAt = 0;
+    float rel[3] = {0, 0, 0};  // where the one we hold is to us, as last sent
 } g_melee;
 
 // The move a ped is playing in a melee fight: the game's melee action hash, as IS_PED_PERFORMING_MELEE_ACTION
@@ -1388,16 +1387,38 @@ struct MeleeGuard { bool on = false; Ped who{}; uint64_t until = 0; bool broken 
 bool meleeGuardFor(Remote& rm, uint64_t now);
 void softFists(uint64_t now, uint64_t until);
 void meleeGuard(Ped me, uint64_t now);
-bool guardedTaskMelee(Ped p, Entity target, uint32_t move, uint8_t a = 0, uint8_t b = 0, uint8_t c = 0) {
+constexpr uint64_t kPutIntoGrapple = 0x776285A45FA0C0DFull;  // TASK_PUT_PED_DIRECTLY_INTO_GRAPPLE: the same form
+bool guardedTaskMelee(Ped p, Entity target, uint32_t move, uint8_t a = 0, uint8_t b = 0, uint8_t c = 0, uint64_t native = kPutIntoMelee) {
     alignas(16) static uint8_t form[0x60];
     static_assert(sizeof(Entity) == 16);
     std::memset(form, 0, sizeof form);
     std::memcpy(form, &p, 16), std::memcpy(form + 0x10, &target, 16), std::memcpy(form + 0x24, &move, 4);
     form[0x20] = a, form[0x21] = b, form[0x22] = c;
     __try {
-        vh::invoke<void>(kPutIntoMelee, reinterpret_cast<Any>(form));
+        vh::invoke<void>(native, reinterpret_cast<Any>(form));
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// Holds (SIX M). A grab is two moves at once, the holder's and the held one's; the game starts the second itself only for
+// a grab begun in its own machine. So the holder's game sends both, and every other game gives both: the copy's as
+// TASK_PUT_PED_DIRECTLY_INTO_GRAPPLE, the held one's as a melee move (25-12-2026: the same states as a real hold).
+// Between its moves a hold has none; it lasts while the holder grapples. Whoever's end comes first ends it for both.
+bool holdState(Ped p, bool& holds, bool& held) {
+    holds = held = false;
+    __try {
+        holds = PED::GET_PED_IS_GRAPPLING(p) != 0;
+        held = PED::GET_PED_IS_BEING_GRAPPLED(p) != 0;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// A copy somebody holds here is moved by the hold alone. Followed to its pose it was pulled out of it (the drag, 1.9 s).
+bool heldRemote(Remote& rm, uint64_t now) {
+    bool holds, held;
+    if (now >= rm.heldUntil && (!holdState(rm.ped, holds, held) || !held)) return false;
+    rm.follow.lastIssued = 0;
+    rm.follow.lastTask = 0;
+    rm.follow.standing = false;
+    return true;
 }
 bool guardedPlaysMove(Ped p, uint32_t move, bool& plays) {
     __try {
@@ -1422,8 +1443,172 @@ void moveLine(uint16_t id, const Remote& rm, uint32_t move, const char* what) {
 }
 
 Entity meleeTarget(const Remote& rm, bool& person);
+constexpr float kHoldReachM = 3.0f;
+struct Held { uint32_t move = 0; uint64_t until = 0; int taps = 0; bool told = false; } g_held;  // the move we were given as the one held
+constexpr int kFreeTaps = 12;
+const uint32_t kHoldDicts[2][2] = {{gear::joaat("gameplay@grapple@unarmed@front_beatdown_pt1@loco_victim"), gear::joaat("gameplay@grapple@unarmed@front_beatdown_pt1@loco_attacker")},
+                                     {gear::joaat("gameplay@grapple@unarmed@back@loco_victim"), gear::joaat("gameplay@grapple@unarmed@back@loco_attacker")}};
+const uint32_t kHoldIdle = gear::joaat("idle");
+const char* const kHeldOff[] = {"INPUT_ATTACK", "INPUT_AIM", "INPUT_JUMP", "INPUT_ENTER", "INPUT_COVER", "INPUT_DUCK", "INPUT_SPRINT", "INPUT_MOVE_LR", "INPUT_MOVE_UD",
+                                   "INPUT_MELEE_ATTACK_LIGHT", "INPUT_MELEE_ATTACK_HEAVY", "INPUT_MELEE_ATTACK_ALTERNATE", "INPUT_MELEE_BLOCK", "INPUT_ATTACK2", "INPUT_RELOAD", "INPUT_SELECT_WEAPON"};
+const Hash kHeldTaps[] = {gear::joaat("INPUT_FRONTEND_ACCEPT"), gear::joaat("INPUT_FRONTEND_X")};
+// The game's own loops of a hold. A copy's grapple ends by itself as its first move does (1.0 s): only a player's goes on.
+void holdLoop(Ped p, uint32_t kind, bool holder) {
+    const uint32_t dict = kHoldDicts[kind == anim::kHoldBack][holder];
+    __try {
+        if (!vh::invoke<BOOL>(gear::kDictLoaded, static_cast<Hash>(dict))) return vh::invoke<void>(gear::kRequestDict, static_cast<Hash>(dict), FALSE);
+        if (vh::invoke<BOOL>(gear::kPlayingAnim, p, static_cast<Hash>(dict), static_cast<Hash>(kHoldIdle), 1)) return;
+        alignas(16) static uint8_t b[gear::kPointBlock];
+        gear::pointParams(b, dict, kHoldIdle);
+        const float zero = 0.0f, one = 1.0f, blend = 0.25f;
+        const uint32_t none = 0;
+        const uint64_t loop = 1, no = 0;
+        std::memcpy(b + 0x10, &zero, 4), std::memcpy(b + 0x14, &one, 4), std::memcpy(b + 0x1C, &none, 4), std::memcpy(b + 0x20, &blend, 4), std::memcpy(b + 0x24, &blend, 4);
+        std::memcpy(b + 0x38, &loop, 8), std::memcpy(b + 0x40, &no, 8), std::memcpy(b + 0x48, &no, 8);
+        b[0x89] = 0;
+        vh::invoke<void>(gear::kPlayScripted, p, reinterpret_cast<Any>(b));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+// We are held: only the camera, and the way out: a button tapped again and again.
+bool heldControls() {
+    bool tapped = false;
+    __try {
+        // Asked of the menus' group: a button switched off below is never "just pressed" in the game's own.
+        for (const Hash h : kHeldTaps) tapped = tapped || PAD::IS_CONTROL_JUST_PRESSED(2, h);
+        static bool space = false;
+        const bool down = gameInFront() && !ui::g_typing && (GetAsyncKeyState(VK_SPACE) & 0x8000);
+        tapped = tapped || (down && !space);
+        space = down;
+        for (const char* k : kHeldOff) PAD::DISABLE_CONTROL_ACTION(0, static_cast<Hash>(gear::joaat(k)), TRUE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return tapped;
+}
+void pushFree(uint16_t holder, uint64_t now) {
+    anim::Melee f;
+    f.phase = anim::kMeleeFree;
+    f.target = holder;
+    pushEvent(anim::EVENT_MELEE, anim::meleeData(f), now);
+}
+void holdMoveRemote(uint16_t id, Remote& rm, uint32_t move, uint32_t theirs, uint64_t now) {
+    bool person = false;
+    const Entity at = meleeTarget(rm, person);
+    const Ped me = PLAYER::PLAYER_PED_ID();
+    const bool us = at.valid() && at == me;
+    if (move == anim::kHoldFront || move == anim::kHoldBack) {  // between the moves
+        if (!rm.holdAt) {  // held on after a knee, or its beginning was missed; not just after they got out
+            if (now - rm.freeAt < 1500 || !at.valid() || person || !ENTITY::DOES_ENTITY_EXIST(at) || ENTITY::IS_ENTITY_DEAD(at) || PED::IS_PED_IN_ANY_VEHICLE(at, FALSE, FALSE, FALSE)) return;
+            const Vector3 a = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE), b = ENTITY::GET_ENTITY_COORDS(at, FALSE);
+            if (std::hypot(a.x - b.x, a.y - b.y) > kHoldReachM) return;
+            rm.holdAt = now, rm.holdFirst = false;
+        }
+        rm.holdKind = move, rm.holdSeen = now;
+        std::memcpy(rm.holdRel, rm.melee.pos, sizeof rm.holdRel);
+        return;
+    }
+    bool ok = at.valid() && !person && ENTITY::DOES_ENTITY_EXIST(at) && !ENTITY::IS_ENTITY_DEAD(at) && !PED::IS_PED_IN_ANY_VEHICLE(at, FALSE, FALSE, FALSE);
+    const float* from = rm.melee.pos;
+    const Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE), t = ok ? ENTITY::GET_ENTITY_COORDS(at, FALSE) : c;
+    const float gap = std::hypot(t.x - from[0], t.y - from[1]);
+    if (!rm.holdAt && gap > kHoldReachM) ok = false;
+    rm.holdFirst = !rm.holdAt;
+    if (ok && !rm.holdAt) {
+        if (arm::normalize(rm.weapon) == 0) guardedSetWeapon(rm.ped, arm::kUnarmed);
+        TASK::CLEAR_PED_TASKS_IMMEDIATELY(rm.ped, FALSE, FALSE);
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(from[0], from[1], c.z), FALSE, FALSE, FALSE, -1.0f);
+        ENTITY::SET_ENTITY_HEADING(rm.ped, std::atan2(-(t.x - from[0]), t.y - from[1]));
+    }
+    if (ok && rm.holdKind) {  // the loops would be gone on with: 0.25 s of the move, then the loop again
+        TASK::CLEAR_PED_TASKS_IMMEDIATELY(rm.ped, FALSE, FALSE);
+        TASK::CLEAR_PED_TASKS_IMMEDIATELY(at, FALSE, FALSE);
+    }
+    ok = ok && guardedTaskMelee(rm.ped, at, move, 0, 0, 1, kPutIntoGrapple) && guardedTaskMelee(at, rm.ped, theirs, 0, 0, 1);
+    logf("melee: player %u (%s) %s %s: 0x%08X with 0x%08X, %.2f m%s", id, rm.name.c_str(), rm.holdAt ? "holding" : "takes hold of", us ? "us" : "a copy", move,
+         theirs, gap, ok ? "" : ": not here, let go");
+    if (us && ok) {
+        if (!rm.holdAt) g_held.taps = 0, g_held.told = false;
+        g_held.move = theirs, g_held.until = now + 4000;
+        softFists(now, now + 1000);
+    }
+    if (!ok) {
+        if (us) pushFree(id, now);
+        rm.holdAt = 0;
+        return;
+    }
+    rm.holdAt = rm.holdSeen = now;
+    rm.holdKind = 0;
+}
+// While its copy holds someone: true, and no order for it. The end: it holds no more, its player says so, or we got out.
+bool holdRemote(uint16_t id, Remote& rm, uint64_t now) {
+    if (!rm.holdAt) return false;
+    bool person = false, holds = false, held = false, x = false;
+    const Entity at = meleeTarget(rm, person);
+    const bool there = at.valid() && ENTITY::DOES_ENTITY_EXIST(at);
+    const bool us = there && at == PLAYER::PLAYER_PED_ID();
+    holdState(rm.ped, holds, x);
+    if (there) holdState(at, x, held);
+    if (us) softFists(now, now + 300);
+    const Vector3 a = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+    if (there && rm.meleeOn && !rm.holdKind) {
+        if (holds) rm.holdSeen = now;
+        else if (now - rm.holdAt > 300 && now - rm.holdAt < 2500 && meleeMove(rm.ped) == 0 && rm.holdFirst) {
+            // The grab is over: held on in the headlock, where a hold is after its first second (9 of 10; else its player's
+            // game says so a moment later).
+            rm.holdRel[0] = 0, rm.holdRel[1] = 0.25f, rm.holdRel[2] = 0;
+            rm.holdKind = anim::kHoldBack;
+            rm.holdSeen = now;
+        }
+    }
+    // Between the moves its player's game says every second that it still holds.
+    const char* why = !rm.meleeOn ? "its player let go" : !there || ENTITY::IS_ENTITY_DEAD(at) ? "nobody there" : now > rm.holdSeen + (rm.holdKind ? 2500 : rm.holdFirst || now - rm.holdAt < 500 ? 400 : 0) ? "over" : now - rm.holdAt > 60000 ? "60 s" : nullptr;
+    if (us && !why) {
+        if (heldControls()) ++g_held.taps;
+        if (rm.holdKind && !g_held.told) g_held.told = true, ui::notice(rm.name, " is holding you. Tap A (Space) fast to break free.", 0xFFFFFFFFu);
+        if (g_held.taps >= kFreeTaps) why = "we got out", rm.freeAt = now, pushFree(id, now);
+    }
+    Pose drawn;
+    if (!why && rm.holdKind && poseAt(rm, renderTime(rm, now), drawn)) {
+        const float k = std::fmin(1.0f, 10.0f * std::clamp(vh::invoke<float>(0xEB31C3C7A18DFDD6ull), 0.0f, 0.1f));
+        const float z = std::fabs(drawn.pos[2] - a.z) > 0.4f ? drawn.pos[2] : a.z;
+        const Vector3 at0 = vec(a.x + (drawn.pos[0] - a.x) * k, a.y + (drawn.pos[1] - a.y) * k, z);
+        ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, at0, FALSE, FALSE, FALSE, -1.0f);
+        const float h = drawn.heading, c = std::cos(h), s = std::sin(h);
+        auto turn = [k](Entity e, float to) {
+            const float is = ENTITY::GET_ENTITY_HEADING(e);
+            ENTITY::SET_ENTITY_HEADING(e, is + std::remainder(to - is, 6.2831853f) * k);
+        };
+        turn(rm.ped, h);
+        const Vector3 b = ENTITY::GET_ENTITY_COORDS(at, FALSE);
+        const float wx = at0.x + rm.holdRel[0] * c - rm.holdRel[1] * s, wy = at0.y + rm.holdRel[0] * s + rm.holdRel[1] * c;
+        const float vz = std::fabs(z - b.z) > 0.4f ? z : b.z;
+        if (std::hypot(wx - b.x, wy - b.y) < 6.0f) {
+            ENTITY::SET_ENTITY_COORDS_NO_OFFSET(at, vec(b.x + (wx - b.x) * k, b.y + (wy - b.y) * k, vz), FALSE, FALSE, FALSE, -1.0f);
+            turn(at, h + rm.holdRel[2]);
+        } else why = "too far apart";
+        holdLoop(rm.ped, rm.holdKind, true);
+        holdLoop(at, rm.holdKind, false);
+    }
+    if (!us && there) for (auto& [n, o] : g_remotes) if (o.ped == at && &o != &rm) o.heldUntil = now + 200;
+    if (!why) return true;
+    // Left alone, the copy's own mind went on with the fight (25-12-2026: 4 blows in 7 s that its player never threw).
+    TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
+    if (there && (rm.holdKind || held)) TASK::CLEAR_PED_TASKS(at, FALSE, FALSE);
+    rm.holdKind = 0;
+    logf("melee: player %u (%s)'s hold ends after %llu ms: %s", id, rm.name.c_str(), (unsigned long long)(now - rm.holdAt), why);
+    rm.holdAt = 0;
+    rm.follow.lastIssued = 0;
+    rm.follow.lastTask = 0;
+    rm.follow.standing = false;
+    return false;
+}
 void meleeMoveRemote(uint16_t id, Remote& rm, uint32_t move, uint64_t now) {
     if (g_moveStats.broken || !move || !rm.spawned || !ENTITY::DOES_ENTITY_EXIST(rm.ped) || !pedOrdersOk(rm.ped)) return;
+    if (rm.melee.theirs) {
+        rm.moveWant = 0;
+        rm.blow = 0;
+        holdMoveRemote(id, rm, move, rm.melee.theirs, now);
+        return;
+    }
+    if (rm.holdAt) rm.meleeOn = false, holdRemote(id, rm, now), rm.meleeOn = true;  // a move with nobody held: it let go
     bool took = true, person = false;
     const Entity at = meleeTarget(rm, person);
     if (arm::normalize(rm.melee.weapon) == 0 && arm::normalize(rm.weapon) == 0) guardedSetWeapon(rm.ped, arm::kUnarmed);
@@ -1545,6 +1730,35 @@ void meleeOurs(Ped me, uint64_t now) {
     // A new move of ours in the fight (the hash changes from what we saw last; 0 between moves) goes out at once.
     uint32_t move = in ? meleeMove(me) : 0;
     bool newMove = move && move != g_melee.move;
+    uint32_t theirs = 0;
+    bool holds = false, held = false;
+    holdState(me, holds, held);
+    if (held) g_held.until = now + 4000;
+    if (move && move == g_held.move && now < g_held.until) newMove = false;  // the one held: its holder's game says so
+    if (holds && !move && target && t.valid()) {  // between the moves of a hold of ours: how they are to us
+        const Vector3 a = ENTITY::GET_ENTITY_COORDS(me, FALSE), b = ENTITY::GET_ENTITY_COORDS(t, FALSE);
+        const float h = ENTITY::GET_ENTITY_HEADING(me), dx = b.x - a.x, dy = b.y - a.y;
+        const float r[3] = {dx * std::cos(h) + dy * std::sin(h), -dx * std::sin(h) + dy * std::cos(h), std::remainder(ENTITY::GET_ENTITY_HEADING(t) - h, 6.2831853f)};
+        const float off = std::hypot(r[0] - g_melee.rel[0], r[1] - g_melee.rel[1]) + 0.3f * std::fabs(std::remainder(r[2] - g_melee.rel[2], 6.2831853f));
+        if (now - g_melee.relAt >= 1000 || (off > 0.1f && now - g_melee.relAt >= 200)) {
+            g_melee.relAt = now;
+            std::memcpy(g_melee.rel, r, sizeof r);
+            anim::Melee m;
+            m.phase = 1, m.target = target, m.weapon = currentWeapon(me), m.theirs = 1;
+            m.action = std::cos(r[2]) < 0 ? anim::kHoldFront : anim::kHoldBack;
+            std::memcpy(m.pos, r, sizeof r);
+            pushEvent(anim::EVENT_MELEE, anim::meleeData(m), now);
+            g_melee.saidAt = now;
+        }
+    } else g_melee.relAt = 0;
+    if (!holds) g_melee.theirs = 0;
+    else if (newMove && target) {  // we hold someone: their move goes with ours; the game starts it a frame later
+        theirs = meleeMove(t);
+        if (!g_melee.waitAt) g_melee.waitAt = now;
+        if ((!theirs || theirs == g_melee.theirs) && now - g_melee.waitAt < 120) return;
+        if (theirs) g_melee.theirs = theirs;
+    }
+    g_melee.waitAt = 0;
     g_melee.move = move;
     bool again = in && g_melee.on && target == g_melee.target && (now - g_melee.saidAt >= 4000 || newMove);
     if (!again && in == g_melee.on && (!in || target == g_melee.target)) return;
@@ -1553,6 +1767,7 @@ void meleeOurs(Ped me, uint64_t now) {
     m.phase = in ? 1 : 0;
     m.target = target;
     m.action = newMove ? move : 0;
+    m.theirs = theirs;
     m.weapon = currentWeapon(me);
     Vector3 c = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     m.pos[0] = c.x;
@@ -1573,11 +1788,21 @@ void meleeEvent(uint16_t id, Remote& rm, const std::vector<uint8_t>& d, uint64_t
     if (rm.kind != ENTITY_PLAYER) return;  // the world's people fight as their owner's game has them (npcsync.h)
     anim::Melee m;
     if (!anim::readMelee(d, m)) return;
+    if (m.phase == anim::kMeleeFree) {  // whom we hold got out in their own game
+        bool holds, held;
+        if (m.target == g_myId && rm.spawned && ENTITY::DOES_ENTITY_EXIST(rm.ped) && holdState(rm.ped, holds, held) && held) {
+            // Cleared softly the copy stayed held (25-12-2026: 3 s on); without the held one ours lets go by itself, too late.
+            TASK::CLEAR_PED_TASKS_IMMEDIATELY(rm.ped, FALSE, FALSE);
+            TASK::CLEAR_PED_TASKS(PLAYER::PLAYER_PED_ID(), FALSE, FALSE);
+            logf("melee: player %u (%s) got out of our hold", id, rm.name.c_str());
+        }
+        return;
+    }
     if (m.target == id) m.target = 0;  // named as its own rival: its copy would be told to strike itself (VI-MP 9227fbc9)
     if (rm.meleeOn && m.phase && m.target == rm.melee.target) {  // the same fight, said again (every 4 s) or a move
         rm.meleeAt = now;
         std::memcpy(rm.melee.pos, m.pos, sizeof m.pos);
-        if (m.action) rm.moveWant = m.action, rm.moveWantUntil = now + kMoveWantMs;
+        if (m.action) rm.moveWant = m.action, rm.moveWantUntil = now + kMoveWantMs, rm.melee.theirs = m.theirs;
         meleeMoveRemote(id, rm, m.action, now);
         return;
     }
@@ -1717,6 +1942,7 @@ Entity meleeTarget(const Remote& rm, bool& person) {
 // meanwhile. It is the game's own fighting, which may hurt for real (see melee_at_us and the guard above).
 bool meleeRemote(uint16_t id, Remote& rm, const Vector3& want, uint64_t now) {
     meleeMoveCheck(id, rm, now);
+    if (holdRemote(id, rm, now)) return true;
     if (rm.blow) {
         bool plays = false;
         const Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
@@ -1743,7 +1969,9 @@ bool meleeRemote(uint16_t id, Remote& rm, const Vector3& want, uint64_t now) {
         }
         const bool wait = !rm.blowSeen && now - rm.blowAt < kBlowStartMs;  // it takes a moment to begin
         if ((plays || wait) && now - rm.blowAt < 3000 && off < kMeleeLeashM) return true;
-        if (plays || wait) TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
+        // Always: left to itself its own mind fought on (25-12-2026: 5 more blows in 11 s, its player had thrown 3).
+        TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
+        rm.fistsAt = 0;
         if (g_moveStats.lines < 300) logf("melee: player %u (%s) blow 0x%08X: began after %lld ms, over after %llu ms, %.2f m from its player", id, rm.name.c_str(), rm.blow, rm.blowSeen ? (long long)(rm.blowSeen - rm.blowAt) : -1ll, (unsigned long long)(now - rm.blowAt), off);
         if (!seen.empty()) logf("dev: blow seen:%s", seen.c_str()), seen.clear();
         rm.blow = 0;

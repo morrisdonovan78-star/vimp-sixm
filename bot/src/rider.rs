@@ -438,8 +438,15 @@ pub fn run(r: Rider) -> i32 {
             continue;
         };
         if let Some((from, to)) = r.seat {
-            let t = now.saturating_sub(*seat_from.get_or_insert(now)) / 1000;
+            let ms = now.saturating_sub(*seat_from.get_or_insert(now));
+            let t = ms / 1000;
             let want = t >= from && t < to;
+            // As a player does: 3.4 s of climbing in, said by the motion node, before the seat.
+            let climbs = !want && ms + 3400 >= from * 1000 && ms < from * 1000;
+            if now >= next_node && (climbs || want) {
+                next_node = now + 500;
+                cl.set_node(me, vimp_proto::NODE_MOTION, vimp_proto::motion(0, if climbs { 2 } else { 0 }, if climbs { net } else { 0 }, 0));
+            }
             if want != seated {
                 seated = want;
                 say(format!("{} vehicle {net}", if want { "gets into the passenger seat of" } else { "gets out of" }));

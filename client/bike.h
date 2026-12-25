@@ -77,12 +77,13 @@ inline float bikeBank(float roll, float previous, float target, uint64_t frameMs
     return bikeLean(roll, previous, target, frameMs, compressed ? 0.f : assist, maxRate);
 }
 
-// Predict up to 50 ms, then ease the extra tilt back to zero by 100 ms.
-// Fade after clamping so even a fast lean loses no more than 0.002 rad per ms.
+// Its lean where its driver is now, as its place: carried on at the rate it leans, up to 150 ms, eased back to the lean that
+// came by 300 ms. Until v37 50 ms, gone by 100: two players 60 ms apart saw each other lean that much late, 19 degrees
+// behind in fast left-right bends (25-12-2026).
 inline float bikeTilt(float angle, float rate, int ageMs) {
-    if (ageMs <= 0 || ageMs >= 100 || !(std::fabs(rate) < 4.0f)) return angle;
-    const float extra = std::clamp(rate * std::min(ageMs, 50) * 0.001f, -0.10f, 0.10f);
-    return angle + extra * std::min(1.0f, (100 - ageMs) / 50.0f);
+    if (ageMs <= 0 || ageMs >= 300 || !(std::fabs(rate) < 4.0f)) return angle;
+    const float extra = std::clamp(rate * std::min(ageMs, 150) * 0.001f, -0.30f, 0.30f);
+    return angle + extra * std::min(1.0f, (300 - ageMs) / 150.0f);
 }
 
 // Close only the error beyond the suspension's two degrees of travel.
@@ -172,11 +173,13 @@ struct BikeHold {
     bool swings(float want, float now, float given, uint64_t t) {
         const float gap = std::fabs(want - now);
         if (over) {
-            if (std::fabs(want - given) < 0.12f) over = false, farAt = 0;
+            // Until it lies there, not only is put there: held before that, it fell back and was leaned over again, in turns.
+            if (std::fabs(want - given) < 0.12f && gap < 0.08f + 0.2f * std::fabs(want)) over = false, farAt = 0;
         } else {
-            if (gap < 0.21f) farAt = 0;
+            // From where lean() no longer makes up for it: between the two it lay 12 degrees over for a second on a straight.
+            if (gap < 0.12f) farAt = 0;
             else if (!farAt) farAt = t;
-            if (gap > 0.35f || (farAt && t - farAt > 250)) over = true;
+            if (gap > 0.22f || (farAt && t - farAt > 60)) over = true;
         }
         return over;
     }

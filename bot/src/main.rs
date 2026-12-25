@@ -387,6 +387,8 @@ fn watch_args() -> Option<watch::Watch> {
         circle: 0.0,
         duel: None,
         moves: Vec::new(),
+        theirs: Vec::new(),
+        free_ms: 0,
         center: [0.0; 3],
     };
     let mut it = args.into_iter();
@@ -413,6 +415,8 @@ fn watch_args() -> Option<watch::Watch> {
             "--circle" => w.circle = v.parse().unwrap_or_else(|_| usage()),
             "--near" => w.near = v.parse().unwrap_or_else(|_| usage()),
             "--duel" => w.duel = Some(v.parse().unwrap_or_else(|_| usage())),
+            "--free" => w.free_ms = v.parse().unwrap_or_else(|_| usage()),
+            "--theirs" => w.theirs = v.split(',').filter_map(|m| u32::from_str_radix(m.trim_start_matches("0x"), 16).ok()).collect(),
             "--box" => w.moves = v.split(',').filter_map(|m| u32::from_str_radix(m.trim_start_matches("0x"), 16).ok()).collect(),
             "--damage" => w.damage = v.parse().unwrap_or_else(|_| usage()),
             "--gun" => w.gun = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage()),

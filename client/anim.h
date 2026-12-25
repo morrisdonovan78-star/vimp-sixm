@@ -107,6 +107,9 @@ struct JumpDetector {
 };
 
 // ---- boarding: a remote player getting in and out with the animation ---------------------------
+// TASK_ENTER_VEHICLE's switches for a passenger seat of a player's car: 1 goes on when interrupted, 64 does not wait for the
+// car to stop, 0x100000 no moving over to the wheel, 0x800000 pulls no one out (25-12-2026: a car at 2 and 4 m/s, 3 of 3).
+constexpr int kGentleEnter = 1 | 64 | 0x100000 | 0x800000;
 enum Phase : uint8_t { P_NONE = 0, P_BOARDING = 1, P_LEAVING = 2 };
 
 struct BoardState {
@@ -530,14 +533,20 @@ struct Melee {
     uint64_t weapon = 0;
     float pos[3] = {0, 0, 0};
     uint32_t action = 0;  // the move it starts (melee action hash), 0: none said
+    uint32_t theirs = 0;  // SIX M: taking hold of someone: the move the one held plays with it, 0: a blow
 };
+// A hold between its moves is said with one of these as its move (theirs 1): the held one in front, face to face, or in
+// the headlock. pos is then where they are to the holder: x, y (m) and the difference of heading (radians).
+constexpr uint32_t kHoldFront = 1, kHoldBack = 2;
+constexpr uint8_t kMeleeFree = 2;  // SIX M, a phase: "I got out of your hold" (to the target)
 inline std::vector<uint8_t> meleeData(const Melee& m) {
-    std::vector<uint8_t> d(1 + 2 + 8 + 12 + (m.action ? 4 : 0));
+    std::vector<uint8_t> d(1 + 2 + 8 + 12 + (m.action ? m.theirs ? 8 : 4 : 0));
     d[0] = m.phase;
     std::memcpy(d.data() + 1, &m.target, 2);
     std::memcpy(d.data() + 3, &m.weapon, 8);
     std::memcpy(d.data() + 11, m.pos, 12);
     if (m.action) std::memcpy(d.data() + 23, &m.action, 4);
+    if (m.action && m.theirs) std::memcpy(d.data() + 27, &m.theirs, 4);
     return d;
 }
 inline bool readMelee(const std::vector<uint8_t>& d, Melee& m) {
@@ -548,6 +557,7 @@ inline bool readMelee(const std::vector<uint8_t>& d, Melee& m) {
     if (d.size() >= 11) std::memcpy(&m.weapon, d.data() + 3, 8);
     if (d.size() >= 23) std::memcpy(m.pos, d.data() + 11, 12);
     if (d.size() >= 27) std::memcpy(&m.action, d.data() + 23, 4);
+    if (d.size() >= 31) std::memcpy(&m.theirs, d.data() + 27, 4);
     return true;
 }
 

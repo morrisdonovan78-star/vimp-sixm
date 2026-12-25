@@ -187,12 +187,42 @@ inline void blow(Ped me, uint32_t move, unsigned a, unsigned b, unsigned c) {
     if (best) logf("dev: blow 0x%08X on %s's copy: %s", move, best->name.c_str(), guardedTaskMelee(best->ped, me, move, a, b, c) ? "asked" : "faulted (guarded)");
 }
 
+inline Remote* nearest(Ped me, float d) {
+    Remote* best = nullptr;
+    const Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+    for (auto& [id, rm] : g_remotes)
+        if (rm.kind == ENTITY_PLAYER && rm.spawned) {
+            const Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+            if (const float m = std::hypot(c.x - at.x, c.y - at.y); m < d) d = m, best = &rm;
+        }
+    return best;
+}
+// The moves of a hold as they change, ours and the nearest copy's.
+inline void grabLog(Ped me, uint64_t now) {
+    static uint64_t from = 0;
+    static std::string last;
+    static int lines = 0;
+    Remote* o = nearest(me, 4.0f);
+    if (!o || lines > 400) return;
+    auto one = [](Ped p) {
+        char t[80];
+        std::snprintf(t, sizeof t, "%08X g%d h%d s%d", meleeMove(p), PED::GET_PED_IS_GRAPPLING(p) != 0, PED::GET_PED_IS_BEING_GRAPPLED(p) != 0, vh::invoke<int>(0x68E5597FDCEE0EA2ull, p));
+        return std::string(t);
+    };
+    const std::string is = "we " + one(me) + " | " + o->name + " " + one(o->ped);
+    if (is == last) return;
+    if (now - from > 6000) from = now;
+    last = is, ++lines;
+    logf("dev: hold +%llu %s", (unsigned long long)(now - from), is.c_str());
+}
+
 inline void step(Ped me, uint64_t now) {
     animStep(me, now);
+    if (g_cfg.carProbe && me.valid()) grabLog(me, now);
     static uint64_t next = 0;
     static std::string last;
     if (!g_cfg.carProbe || now < next || !me.valid()) return;
-    next = now + 500;
+    next = now + 100;
     std::ifstream f(g_dir + "vimp-dev.txt");
     std::string line;
     if (!f || !std::getline(f, line) || line == last) return;
@@ -239,6 +269,7 @@ inline void step(Ped me, uint64_t now) {
     else if (w == "accel") g_cfg.carAccel = a != 0;
     else if (w == "ride") g_rideMode = static_cast<int>(a);  // 0 as released, 1 angles and height, 2 turned on its springs
     else if (w == "stick") g_aimSteer = a != 0, g_aimGapLog = true;
+    else if (w == "legs") g_aimLegs = static_cast<int>(a);
     else if (w == "trim") g_cfg.trimMaxM = a / 1000.0f;  // mm a step (trim_max_m)
     else if (w == "feet") g_devFeet = a != 0;
     else if (w == "setoff") g_setOff = static_cast<int>(a);
@@ -246,6 +277,23 @@ inline void step(Ped me, uint64_t now) {
         unsigned h = 0, p = 0, q = 0, r = 0;
         std::sscanf(line.c_str(), "%*s %x %u %u %u", &h, &p, &q, &r);
         blow(me, h, p, q, r);
+    }
+    else if (w == "grab") {  // the nearest player's copy takes hold of us: grab <move> <a> <b> <c> <1 grapple, 0 melee>
+        unsigned h = 0, p = 0, q = 0, r = 0, k = 1;
+        std::sscanf(line.c_str(), "%*s %x %u %u %u %u", &h, &p, &q, &r, &k);
+        Remote* best = nullptr;
+        float d = 5.0f;
+        const Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+        for (auto& [id, rm] : g_remotes)
+            if (rm.kind == ENTITY_PLAYER && rm.spawned) {
+                const Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+                if (std::hypot(c.x - at.x, c.y - at.y) < d) d = std::hypot(c.x - at.x, c.y - at.y), best = &rm;
+            }
+        if (best) {
+            best->blow = h, best->blowAt = now, best->blowSeen = 0;
+            const bool ok = guardedTaskMelee(best->ped, me, h, static_cast<uint8_t>(p), static_cast<uint8_t>(q), static_cast<uint8_t>(r), k ? kPutIntoGrapple : kPutIntoMelee);
+            logf("dev: grab: %d, %.2f m", ok, d);
+        }
     }
     else if (w == "pace") g_devPaceAt = a != 0 ? now : 0;  // copies named P<pace x 100> walk off at that pace, speeds logged
     else if (w == "hold") g_devHold = a != 0;

@@ -197,6 +197,40 @@ bool writeStick(uint64_t m, float mbr, const float world[4], const float local[4
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+// Its legs set off and turn about as a player's do. A copy's began a second after its order (it thinks seldom), took another
+// second to a walk's pace, and walked round in a curve when its player went back: meanwhile it slid along (25-12-2026).
+// A player's are at full pace in 0.2 s and about in 0.3. `speed`: how fast it goes. true: standing, to be made to think.
+bool setOff(uint64_t m, float mbr, float rel, float speed, float dt) {
+    __try {
+        float& way = *reinterpret_cast<float*>(m + 0x1318);
+        float& pace = *reinterpret_cast<float*>(m + 0x14A0);
+        float& legs = *reinterpret_cast<float*>(m + 0x1490);
+        *reinterpret_cast<float*>(m + 0x1690) = rel;
+        if (!(pace > 0.01f)) {
+            legs = std::fmax(0.0f, legs - dt * 8.0f);
+            return true;
+        }
+        const float off = std::fabs(std::remainder(rel - way, 6.2831853f));
+        if (off > 0.6f && pace < 0.3f) way = rel;
+        else if (off > 1.8f) {
+            pace = std::fmax(0.0f, pace - dt * 10.0f);
+            legs = std::fmax(0.0f, legs - dt * 8.0f);
+        } else if (off < 0.6f) {
+            if (pace < mbr) pace = std::fmin(mbr, pace + dt * 5.0f);
+            if (legs < speed) legs = std::fmin(speed, legs + dt * 6.0f);
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// The speeds of its paces (m/s: setting off, a walk, a jog, a run). An aiming player has slow ones, a copy kept those of
+// someone walking about: at its player's 1.4 m/s it was hardly walking, and its feet slid (25-12-2026).
+void strafeSpeeds(uint64_t m) {
+    static constexpr float kPaces[] = {0.65f, 1.61f, 1.81f, 2.4f}, kTurns[] = {1.47f, 1.94f, 2.81f, 5.52f};
+    __try {
+        std::memcpy(reinterpret_cast<void*>(m + 0x1424), kPaces, sizeof kPaces);
+        std::memcpy(reinterpret_cast<void*>(m + 0x1438), kTurns, sizeof kTurns);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
 // Moves a person a little without ending its walk. SET_ENTITY_COORDS on a person is the game's plain move (set its matrix,
 // game+0x5270110) followed by a reset that stops its legs; this is the plain move alone, under the lock the native takes.
 // A place is kept as the metres inside a 32 m tile, with the tile's two numbers in the fourth value.
@@ -298,7 +332,9 @@ float steer(Remote& rm, const float cur[3], const float pose[3], const float vel
         const float f[4] = {0, 0, std::sin(to / 2), std::cos(to / 2)};
         const float w[4] = {0, 0, std::sin(way / 2), std::cos(way / 2)}, l[4] = {0, 0, std::sin(rel / 2), std::cos(rel / 2)};
         writeStick(m, mbr, w, l, f);
+        if (g_aimLegs && setOff(m, mbr, rel, rm.aimPeak, dt)) guardedThink(rm.ped);
     }
+    if (g_aimLegs && mbr > 0) strafeSpeeds(m);
     return 1.0f;
 }
 
