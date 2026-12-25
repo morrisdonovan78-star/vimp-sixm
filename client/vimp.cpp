@@ -2371,6 +2371,8 @@ std::map<uint16_t, Reclaim> g_reclaim;
 constexpr uint64_t RECLAIM_MS = 4000;
 
 void claimAnew(uint16_t local) {
+    // A new entity, never handed over: the epoch of the one before is not its own (the server drops poses with it).
+    if (auto it = g_myVehicles.find(local); it != g_myVehicles.end()) it->second.epoch = 0;
     Item c;
     c.kind = ITEM_CLAIM;
     c.local = local;
