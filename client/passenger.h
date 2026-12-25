@@ -429,7 +429,7 @@ void stay(Ped me, uint64_t now) {
         // The stick pushed on the way there: we changed our mind, as in the game's own way in.
         static const Hash kLR = static_cast<Hash>(joaatName("INPUT_MOVE_LR")), kUD = static_cast<Hash>(joaatName("INPUT_MOVE_UD"));
         static uint64_t pushedAt = 0;
-        if (g.sat || now - g.since < 500 || !inFront() || ui::g_typing || std::hypot(PAD::GET_CONTROL_NORMAL(0, kLR), PAD::GET_CONTROL_NORMAL(0, kUD)) < 0.6f) pushedAt = 0;
+        if (g.sat || now - g.since < 500 || ui::g_typing || std::hypot(PAD::GET_CONTROL_NORMAL(0, kLR), PAD::GET_CONTROL_NORMAL(0, kUD)) < 0.6f) pushedAt = 0;
         else if (!pushedAt) pushedAt = now;
         else if (now - pushedAt > 250 && !vh::invoke<Entity>(0xE5D157829F6B52FEull, me, FALSE).valid()) {  // GET_VEHICLE_PED_IS_USING: not at the door yet
             pushedAt = 0;
@@ -460,7 +460,7 @@ void stay(Ped me, uint64_t now) {
     if (!g_cfg.passengerStay || g.seat < 0) return;
     // The wheel is free and we press the gas: over to it, the game's own way (flag 51 let go).
     static const Hash kGas = static_cast<Hash>(joaatName("INPUT_VEH_ACCELERATE"));
-    if (!driverOther(g.car) && !pedInSeat(g.car, -1).valid() && inFront() && !ui::g_typing && !ui::g_menuOpen &&
+    if (!driverOther(g.car) && !pedInSeat(g.car, -1).valid() && !ui::g_typing && !ui::g_menuOpen &&
         PAD::GET_CONTROL_NORMAL(0, kGas) > 0.5f) {
         logf("passenger: vehicle %u has no driver and we press the gas: over to the wheel", netOfVehicle(g.car));
         forget(me);
@@ -631,14 +631,15 @@ bool padHeld(Ped me, uint64_t now) {
     if (!since) since = now;
     if (done || now - since < kPadHoldMs) return false;
     done = true;
-    const char* why = !inFront()          ? "another window is in front"
-                      : nui::focused()    ? "a page is open"
+    // Not asked whether the game's window is in front: larp reads the controller behind other windows too, so the player
+    // walks and drives there, and only this button did nothing (a friend beside the car, 25 Dec).
+    const char* why = nui::focused()      ? "a page is open"
                       : ui::g_typing      ? "typing"
                       : ui::g_menuOpen    ? "the settings menu is open"
                       : ENTITY::IS_ENTITY_DEAD(me) ? "dead"
                       : PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE) ? "already in a car"
                                                                            : nullptr;
-    logf("passenger: d-pad left held%s%s", why ? ", not for a seat: " : "", why ? why : "");
+    logf("passenger: d-pad left held%s%s%s", why ? ", not for a seat: " : "", why ? why : "", gameInFront() ? "" : " (another window is in front)");
     return !why;
 }
 
@@ -686,7 +687,7 @@ void ourDoor(Ped me, Vehicle v, uint16_t who, uint64_t now) {
     static const PadFn pads = reinterpret_cast<PadFn>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "getPadState"));
     static bool was = true;
     VhPad p{};
-    const bool may = inFront() && !nui::focused() && !ui::g_typing && !ui::g_menuOpen;
+    const bool may = !nui::focused() && !ui::g_typing && !ui::g_menuOpen;  // the controller works behind other windows; F does not
     const bool down = may && ((pads && pads(&p) && (p.buttons & 0x8000)) || (gameInFront() && (GetAsyncKeyState('F') & 0x8000)));
     const bool pressed = down && !was;
     was = down;
