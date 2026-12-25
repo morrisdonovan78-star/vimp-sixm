@@ -83,6 +83,7 @@
 #include "pads.h"
 #include "vehstate.h"
 #include "vehparts.h"
+#include "jumptiming.h"
 #include "pushask.h"
 #include "arm.h"
 #include "gear.h"
@@ -1548,6 +1549,9 @@ struct Remote {
     bool standTurning = false;  // stand_turn: turning to its player's heading now
     bool jumpPlacedNow = false;  // jump way 23: placed at its take-off spot in the jump's frame
     uint64_t jumpForceAt = 0;  // jump way 23: when the walk motion state is forced (after a placing)
+    uint64_t jumpOrderAt = 0;  // jump way 23 standing: its last order, and the passes since (jumptiming.h)
+    int jumpPasses = 0;
+    int jumpTookMs = -1;       // from the start to its animation (the jump test line)
     bool jumpGame = false;     // jump way 24: a standing copy is given the game's own jump task (mode 3), not TASK_JUMP
     bool jumpStill = false;    // jump way 25: a standing copy is told to stand (move blend ratio 0) right after TASK_JUMP
     bool jumpLanded = false;  // jump way 23: its standing jump landed and it was stopped there
@@ -5944,6 +5948,7 @@ const char* kJumpWays[kJumpWayCount] = {"TASK_JUMP(ped,0)", "TASK_JUMP(ped,1)", 
                                         "23; standing: SET_PED_DESIRED_MOVE_BLEND_RATIO 0 right after TASK_JUMP"};
 struct JumpStats { int tried = 0, jumped = 0, anim = 0; } g_jumps[kJumpWayCount];
 uint32_t g_jumpTurn = 0;
+jumptiming::Pace g_jumpPace;
 int g_jumpRetries = 0;  // jump way 23's retries (the jump test line)
 
 void doJump(Ped ped, int way, const Pose& p) {
@@ -6309,6 +6314,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         if ((PED::IS_PED_JUMPING(rm.ped) || PED::IS_PED_CLIMBING(rm.ped)) && !rm.jumpAnim) {
             rm.jumpAnim = true;
             rm.jumpAnimAt = now;
+            rm.jumpTookMs = static_cast<int>(now - rm.lastJump);
         }
         if (cur.z - rm.jumpZ > 0.3f) rm.jumpSeen = true;
         rm.jumpRise = std::max(rm.jumpRise, cur.z - rm.jumpZ);
@@ -6318,13 +6324,13 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             ++js.tried;
             if (rm.jumpSeen) ++js.jumped;
             if (rm.jumpAnim) ++js.anim;
-            logf("jump test: player %u (%s) %s at %.1f m/s: way %d (%s) %s, rose %.2f m, moved %.2f m, retries %d | so far:%s", id,
+            logf("jump test: player %u (%s) %s at %.1f m/s: way %d (%s) %s, rose %.2f m, moved %.2f m, retries %d, animation after %d ms at %.0f ms a pass | so far:%s", id,
                  rm.name.c_str(),
                  rm.jumpSpeed < 0.5f ? "standing" : (rm.jumpSpeed < 2.5f ? "walking" : "running"), rm.jumpSpeed,
                  rm.jumpVariant, kJumpWays[rm.jumpVariant],
                  rm.jumpAnim ? (rm.jumpSeen ? "JUMPED with the jump animation" : "jump animation, no height")
                              : (rm.jumpSeen ? "rose (no jump animation)" : "did not jump"),
-                 rm.jumpRise, rm.jumpTravel, rm.jumpRetries, jumpSummary().c_str());
+                 rm.jumpRise, rm.jumpTravel, rm.jumpRetries, rm.jumpTookMs, g_jumpPace.ms, jumpSummary().c_str());
             if (rm.jumpWay == 16 || rm.jumpWay >= 18)
                 logf("jump: player %u (%s) way %d %s", id, rm.name.c_str(), rm.jumpWay,
                      rm.jumpFollowing ? "followed the height (no jump animation in time)" : "played TASK_JUMP");
@@ -6368,6 +6374,14 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     // A jump: jump_mode=test (the default for now) tries each way in turn and the log says which works.
     uint32_t rt = renderTime(rm, now);
     bool jumpNow = false;
+    g_jumpPace.step(now);
+    // A standing jump takes three passes to begin: begun that much earlier, it is up with its player (jumptiming.h).
+    if (!rm.events.empty() && rm.events.front().kind == EVENT_JUMP && g_cfg.jumpMode == 23 && speed < 0.5f && tdiff(rt, rm.events.front().t) < 0 &&
+        -tdiff(rt, rm.events.front().t) <= jumptiming::leadMs(g_jumpPace.ms)) {
+        rm.events.pop_front();
+        ++rm.eventsPlayed;
+        jumpNow = true;
+    }
     while (!rm.events.empty() && tdiff(rt, rm.events.front().t) >= 0) {
         auto ev = rm.events.front();
         rm.events.pop_front();
@@ -6475,6 +6489,9 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         rm.jumpFollowing = false;
         rm.jumpLanded = false;
         rm.jumpRetries = 0;
+        rm.jumpOrderAt = 0;
+        rm.jumpPasses = 0;
+        rm.jumpTookMs = -1;
         rm.jumpSpeed = speed;
         rm.jumpSeen = false;
         rm.jumpAnim = false;
@@ -6504,6 +6521,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             Vector3 to = vec(rm.jumpToX - std::sin(h) * 0.05f, rm.jumpToY + std::cos(h) * 0.05f, rm.jumpZ);
             PED::SET_PED_MOVE_RATE_OVERRIDE(rm.ped, 1.0f);
             TASK::_TASK_JUMP_2(rm.ped, to, Entity{});
+            rm.jumpOrderAt = now;
+            rm.jumpPasses = 0;
             if (rm.jumpStill) TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO(rm.ped, 0.0f);
         } else if (rm.jumpWay == 23) {
             jumpWay15(id, rm);
@@ -6572,8 +6591,11 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         // 16: TASK_JUMP (15), which plays the jump animation when it takes (jumptest 12-15: 6 of 9 jumps), but a copy
         // standing still often does not move at all (2 of 3); then, from 150 ms on with no jump animation, it is put on
         // its player's arc as 5 does (5: 0.23-0.31 m of 0.55 risen, never an animation).
+        const bool stood23 = rm.jumpWay == 23 && rm.jumpSpeed < 0.5f;
+        if (stood23 && rm.jumpOrderAt && now > rm.jumpOrderAt) ++rm.jumpPasses;
         bool follow16 = (rm.jumpWay == 16 || rm.jumpWay >= 18) && !rm.jumpAnim &&
-                        now - rm.lastJump >= (rm.jumpWay == 21 || rm.jumpWay == 22 ? 200u : (rm.jumpWay >= 18 ? 400u : 150u)) &&
+                        (stood23 && !rm.jumpGame ? jumptiming::follow(now, rm.lastJump, rm.jumpOrderAt, rm.jumpPasses)
+                                 : now - rm.lastJump >= (rm.jumpWay == 21 || rm.jumpWay == 22 ? 200u : (rm.jumpWay >= 18 ? 400u : 150u))) &&
                         !PED::IS_PED_JUMPING(rm.ped) && !PED::IS_PED_CLIMBING(rm.ped);
         if (follow16 && !rm.jumpFollowing) {
             rm.jumpFollowing = true;
@@ -6585,7 +6607,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         // 23 standing, no jump yet 120 ms after the order (after walks it took 3-5 of 10, jumptest 16-12): the walk motion
         // state and TASK_JUMP again, twice at most, 120 ms apart, before it follows the height at 400 ms.
         if (rm.jumpWay == 23 && rm.jumpSpeed < 0.5f && !rm.jumpAnim && !rm.jumpFollowing && rm.jumpRetries < 2 &&
-            !rm.jumpForceAt && !rm.delayedJumpAt && now - rm.lastJump >= 120u * (rm.jumpRetries + 1u)) {
+            !rm.jumpForceAt && !rm.delayedJumpAt &&
+            (rm.jumpGame && !rm.jumpOrderAt ? now - rm.lastJump >= 120u : jumptiming::again(now, rm.jumpOrderAt, rm.jumpPasses, rm.jumpRetries))) {
             ++rm.jumpRetries;
             ++g_jumpRetries;
             TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);

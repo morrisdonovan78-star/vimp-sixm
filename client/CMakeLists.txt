@@ -425,3 +425,7 @@ target_compile_definitions(voice_test PRIVATE VIMP_VERSION_STR="${VIMP_VERSION}"
 add_executable(script_guard_test script_guard_test.cpp script_sandbox.cpp)
 target_link_libraries(script_guard_test PRIVATE lua54)
 target_compile_options(script_guard_test PRIVATE /W4 /EHsc /utf-8)
+
+# jumptiming_test: when a standing copy's jump is given, given again or given up (jumptiming.h), no game.
+add_executable(jumptiming_test jumptiming_test.cpp)
+target_compile_options(jumptiming_test PRIVATE /W4 /EHsc /utf-8)
