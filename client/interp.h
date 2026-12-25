@@ -117,6 +117,36 @@ constexpr float kMaxTurnRate = 3.0f;  // rad/s: a sent heading rate past this is
 constexpr float kMaxTurn = 1.5f;      // rad: the most a car is turned past its newest pose
 constexpr float kCarBrakeS = 0.5f;    // s: past the horizon, from its speed to a stop
 
+// How hard its driver speeds up or brakes (m/s^2, along its way), from two poses `dtS` seconds apart. A car carried at
+// a steady speed for 200 ms while its driver brakes at 8 m/s^2 is told to go 1.6 m/s too fast the whole way: its copy
+// runs on past its driver, and falls behind while they pull away. 0 for a span too short or too long to tell, and for
+// the small changes of a steady drive. Never more than a car can do: a crash stops it in one pose, which is no braking.
+constexpr float kMaxSpeedUp = 8.0f, kMaxBraking = 10.0f, kMinAccel = 1.0f;
+inline float forwardAccel(const float older[3], const float newer[3], float dtS) {
+    if (!(dtS >= 0.06f && dtS <= 0.3f)) return 0.0f;
+    const float a = (std::hypot(newer[0], newer[1]) - std::hypot(older[0], older[1])) / dtS;
+    if (!std::isfinite(a) || std::fabs(a) < kMinAccel) return 0.0f;
+    return std::clamp(a, -kMaxBraking, kMaxSpeedUp);
+}
+
+// The part of its speed (out: kv) and of its way (returned) a car keeps after `dtS` seconds at `accel` from `speed`: the
+// acceleration fades to nothing over kAccelFadeS (its driver may let go at any moment) and never turns the car back.
+constexpr float kAccelFadeS = 0.4f;
+inline float accelWay(float speed, float accel, float dtS, float& kv) {
+    kv = 1.0f;
+    if (!(speed > 0.5f) || !(dtS > 0.0f) || accel == 0.0f) return 1.0f;
+    float t = std::min(dtS, kAccelFadeS);
+    float gained = accel * (t - t * t / (2.0f * kAccelFadeS));
+    if (speed + gained <= 0.0f) {
+        // It stops on the way: carried to the moment it does, no further.
+        t = kAccelFadeS * (1.0f - std::sqrt(std::max(0.0f, 1.0f + 2.0f * speed / (accel * kAccelFadeS))));
+        gained = -speed;
+    }
+    kv = (speed + gained) / speed;
+    const float way = accel * (t * t / 2.0f - t * t * t / (6.0f * kAccelFadeS)) + gained * (dtS - t);
+    return std::max(0.0f, 1.0f + way / (speed * dtS));
+}
+
 // The point and velocity `dtS` seconds on from (pos, vel), its velocity turning at `rate` rad/s about up
 // (counter-clockwise, as heading). A rate that is not a number or past kMaxTurnRate: straight.
 inline void turnOn(const float pos[3], const float vel[3], float rate, float dtS, float outPos[3], float outVel[3]) {
@@ -145,10 +175,16 @@ inline void turnOn(const float pos[3], const float vel[3], float rate, float dtS
 // A car `dtS` seconds past its newest pose: turning on (turnOn) up to `horizonS`, then braking to a stop in kCarBrakeS
 // on the way it was going. Returns how far into its braking it is (0: not braking, 1: stopped).
 inline float carryOn(const float pos[3], const float vel[3], float rate, float dtS, float horizonS, float outPos[3],
-                     float outVel[3]) {
+                     float outVel[3], float accel = 0.0f) {
     float h = horizonS > 0.0f ? horizonS : 0.0f;
     float t = dtS > 0.0f ? dtS : 0.0f;
     turnOn(pos, vel, rate, t < h ? t : h, outPos, outVel);
+    float kv;  // accel: its driver's (forwardAccel)
+    const float way = accelWay(std::hypot(vel[0], vel[1]), accel, t < h ? t : h, kv);
+    for (int i = 0; i < 2; ++i) {
+        outPos[i] = pos[i] + (outPos[i] - pos[i]) * way;
+        outVel[i] *= kv;
+    }
     if (t <= h) return 0.0f;
     float b = t - h;
     if (b > kCarBrakeS) b = kCarBrakeS;

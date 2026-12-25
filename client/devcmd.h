@@ -219,6 +219,8 @@ inline void step(Ped me, uint64_t now) {
         std::sscanf(line.c_str(), "%*s %x %x %f %f %x %x %x", &g_anim.dict, &g_anim.clip, &g_anim.phase, &g_anim.rate, &g_anim.flags, &g_anim.task, &g_anim.filter);
         g_anim.until = now + 3000;
     }
+    else if (w == "pull") g_cfg.carPull = a / 10.0f;
+    else if (w == "accel") g_cfg.carAccel = a != 0;
     else if (w == "ride") g_rideMode = static_cast<int>(a);  // 0 as released, 1 angles and height, 2 turned on its springs
     else if (w == "stick") g_aimSteer = a != 0, g_aimGapLog = true;
     else if (w == "trim") g_cfg.trimMaxM = a / 1000.0f;  // mm a step (trim_max_m)

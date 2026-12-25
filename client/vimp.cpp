@@ -142,7 +142,8 @@ struct Settings {
     // carPull times its gap a second (capped at 12 m/s). Fixed, no vimp.ini key: 15 m covers a car at 200 km/h a
     // quarter of a second late without a jump, yet never leaves one far off for long (6 m and 3 until 0.3.3).
     float carSnap = 15.0f;
-    float carPull = 2.0f;
+    bool carAccel = true;   // its driver's speeding up and braking carried on (interp::forwardAccel)
+    float carPull = 4.0f;  // VI-MP e1e24ccc: 2 left a car behind on a slow line
     // vimp_car_predict_ms (server): a remote car is drawn in the present, at most this far past its newest pose (carTime)
     int carPredictMs = 300;
     float carSnapLift = 0.3f;                // car_snap_lift: a car put back at once, standing, is put this far above its pose
@@ -3820,7 +3821,15 @@ bool poseInWorld(const Remote& rm, uint32_t t, Pose& out) {
             float rate = last.second.hasSpin ? last.second.spin[2] : 0.0f;
             if (!std::isfinite(rate) || std::fabs(rate) > interp::kMaxTurnRate) rate = 0.0f;
             float dt = static_cast<float>(ms) / 1000.0f, h = static_cast<float>(g_cfg.carPredictMs) / 1000.0f;
-            interp::carryOn(last.second.pos, last.second.vel, rate, dt, h, out.pos, out.vel);
+            // VI-MP e1e24ccc: its driver's speeding up or braking over its last 100 ms of poses goes on for a moment too.
+            float accel = 0.0f;
+            for (size_t i = g_cfg.carAccel ? rm.samples.size() - 1 : 0; i-- > 0;) {
+                const float back = static_cast<float>(tdiff(last.first, rm.samples[i].first)) / 1000.0f;
+                if (back < 0.09f) continue;
+                accel = interp::forwardAccel(rm.samples[i].second.vel, last.second.vel, back);
+                break;
+            }
+            interp::carryOn(last.second.pos, last.second.vel, rate, dt, h, out.pos, out.vel, accel);
             float turned = rate * std::min(dt, h);
             if (std::fabs(turned) > interp::kMaxTurn) turned = turned > 0.0f ? interp::kMaxTurn : -interp::kMaxTurn;
             out.heading += turned;
@@ -4939,6 +4948,7 @@ bool carPlaceFree(uint16_t id, const Remote& rm, const float at[3]) {
     return true;
 }
 
+constexpr float kCreep = 0.1f;  // m/s: a car at its driver slower than this stands
 void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (!ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
         logf("vehicle %u: the game removed our copy; creating it again", id);
@@ -5146,8 +5156,10 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     bool stillBoundIn = grounded ? (settled && errH < 0.3f && std::fabs(dz) < 1.2f) : (err < 0.3f);
     bool stillBoundOut = grounded ? (errH < 0.6f && std::fabs(dz) < 1.5f) : (err < 0.6f);
     if (snap) rm.carStill = false;
-    else if (rm.carStill) rm.carStill = poseSpeed < 0.6f && stillBoundOut;
-    else rm.carStill = poseSpeed < 0.3f && stillBoundIn;
+    // SIX M (24-12-2026): one that creeps is not at rest: it stood until 0.6 m behind and was then pulled at 1.4 m/s
+    // against its standing wheels, which threw it 0.3 m up, every 3 s (a shot car "bouncing away").
+    else if (rm.carStill) rm.carStill = poseSpeed < kCreep && stillBoundOut;
+    else rm.carStill = poseSpeed < kCreep * 0.5f && stillBoundIn;
     bool still = rm.carStill;
     float vx = p.vel[0], vy = p.vel[1], vz = p.vel[2];
     // It hit something at its driver: back at its place at once, not in a long slide (blend.h).
@@ -5173,6 +5185,8 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
             rm.carAirSince = 0;
             // Let suspension & gravity handle vertical motion naturally so tires stay planted without hopping or sinking.
             vz = ownZ;
+            // Slow, a push against its wheels lifts it, and its own rise given back every frame made that a hop.
+            if (poseSpeed < 2.0f) vz = std::min(vz, std::max(p.vel[2], 0.0f) + 0.05f);
             // Safety: if somehow pushed well below resting clearance while pose is higher, gently lift out only.
             float tooLow = rm.carRideH > 0.0f ? rm.carRideH * 0.6f : 0.18f;
             if (curAgl >= 0.0f && curAgl < tooLow && dz > 0.15f) vz = std::max(vz, std::min(dz * 2.0f, 1.5f));
@@ -5192,7 +5206,7 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     // SIX M: a copy that stands takes no velocity (its standing wheels hold it): it stayed where it was while its driver
     // backed up, and was put at its place every 4.5 m, three times in a row (synctest 23-12, car lane: 1.7 m off on
     // average, 7.9 at most). Woken and pushed off with its wheels turning until it goes: 0.2 m, 0.44 at most, never put.
-    if (!still && poseSpeed > 0.3f && !rm.glide.on) {
+    if (!still && poseSpeed > kCreep * 0.5f && !rm.glide.on) {
         const float own = haveOwnVel ? std::hypot(ownVel.x, ownVel.y) : 0.0f;
         if (own < 0.3f * poseSpeed) {
             const BOOL asleep = vh::invoke<BOOL>(0x5F09479E79B97520ull, rm.ped);  // IS_ENTITY_STATIC
