@@ -423,6 +423,15 @@ fn watch_args() -> Option<watch::Watch> {
     Some(w)
 }
 
+/// `--door 0xMODEL,x,y,z,how far;...` and `--break 0xMODEL,x,y,z;...`.
+fn spots(v: Option<String>) -> Vec<(u32, [f32; 4])> {
+    v.unwrap_or_default().split(';').filter_map(|s| {
+        let (m, rest) = s.split_once(',')?;
+        let f: Vec<f32> = rest.split(',').filter_map(|x| x.parse().ok()).collect();
+        Some((u32::from_str_radix(m.trim_start_matches("0x"), 16).ok()?, [*f.first()?, *f.get(1)?, *f.get(2)?, f.get(3).copied().unwrap_or(1.0)]))
+    }).collect()
+}
+
 fn rider_args() -> Option<rider::Rider> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
@@ -444,6 +453,8 @@ fn rider_args() -> Option<rider::Rider> {
             let f: Vec<f32> = rest.split(',').filter_map(|x| x.parse().ok()).collect();
             Some((u32::from_str_radix(m.trim_start_matches("0x"), 16).ok()?, [*f.first()?, *f.get(1)?, *f.get(2)?], [*f.get(3)?, *f.get(4)?]))
         }),
+        doors: spots(get("--door")),
+        breaks: spots(get("--break")),
         balls: get("--balls").and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().lines().filter_map(|l| {
             let mut w = l.split_whitespace();
             let m = u32::from_str_radix(w.next()?, 16).ok()?;

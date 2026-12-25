@@ -41,6 +41,10 @@ pub struct Rider {
     /// Joins every race it is asked to and goes straight for the finish, m/s (0: does not).
     pub racer: f32,
     pub loose: Option<(u32, [f32; 3], [f32; 2])>,
+    /// Doors: model, place, and how far each is swung: at 6 s, and back to 0 at 12 s.
+    pub doors: Vec<(u32, [f32; 4])>,
+    /// Breaks these objects at 6 s: model and place.
+    pub breaks: Vec<(u32, [f32; 4])>,
     /// Plays a break after 6 s: every ball of this file (`model x y z`, its place in the rack) rolls 3 s, 15 times a second.
     pub balls: Vec<(u32, [f32; 3])>,
     /// Plays pool at this spot (x, y, z, heading), the cue in hand: stands 4 s, leans in 3 s, draws back 1.5 s, strikes, again.
@@ -144,6 +148,7 @@ pub fn run(r: Rider) -> i32 {
     let mut thrown = None::<(u64, [f32; 3])>;
     let mut heard = std::collections::HashMap::new();
     let (mut knocked, mut knock_at) = (false, 0u64);
+    let (mut broke, mut swung, mut door_at) = (false, 0.0f32, 0u64);
     let (mut rolled, mut roll_at) = (false, 0u64);
     let mut stroke = 9u8;
     let mut echoed: Vec<u8> = Vec::new();
@@ -254,6 +259,22 @@ pub fn run(r: Rider) -> i32 {
                 if rolled {
                     say(format!("ball {model:08X} {:.2},{:.2},{:.2} of {n}", pos[0], pos[1], pos[2]));
                 }
+            }
+        }
+        if now >= 6000 && !broke {
+            broke = true;
+            for &(model, p) in &r.breaks {
+                cl.send_blob(blob::KIND_OBJ_STATE, &blob::obj_state(model, [p[0], p[1], p[2]], blob::OBJ_BROKEN | blob::OBJ_FRAG, 0, 0));
+                say(format!("broke 0x{model:08X}"));
+            }
+        }
+        let swing = if now < 6000 { None } else if now < 12000 { Some(((now - 6000) as f32 / 600.0).min(1.0)) } else { Some((1.0 - (now - 12000) as f32 / 600.0).max(0.0)) };
+        if let Some(f) = swing.filter(|&f| f != swung && now >= door_at) {
+            door_at = now + 100;
+            swung = f;
+            for &(model, p) in &r.doors {
+                cl.send_blob(blob::KIND_OBJ_MOVED, &blob::obj_moved(model, [p[0], p[1], p[2]], [p[0], p[1], p[2]], [p[3] * f, 0.0, 0.0, 0.0], 2 | (f == 0.0 || f == 1.0) as u8));
+                say(format!("door 0x{model:08X} {:.2}", p[3] * f));
             }
         }
         if let Some((model, home, by)) = r.loose {

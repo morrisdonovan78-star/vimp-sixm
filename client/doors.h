@@ -2,6 +2,10 @@
 // player who moves a door tells how far it stands open (KIND_OBJ_MOVED with the flag DOOR: its place on the map, and the
 // ratio, -1..1, in the turn's x), and the others set theirs with the game's own door call, which swings it there.
 // The server keeps the last word for those who come later, as with loose objects (looseobj.h). vimp.log: "doors:" lines.
+// The game's set and get do not speak of the same thing: get gives how far the door stands open and to which side of
+// the wall; set opens it away from our own player. So what we set is turned by the side we stand on (awayFrom), and
+// read back: the other way round, it is turned once more. A door our game keeps shut (locked) stays as it is and is not
+// told: that would shut it in the game that opened it.
 // A door is told when it is 0.04 or more off what was last said or set here, by the player nearest to it.
 #pragma once
 
@@ -11,10 +15,10 @@ using loosemath::Moved;
 using loosemath::Q;
 using loosemath::V;
 
-constexpr uint64_t kIsDoor = 0xB462B7D1CCF5FD3Eull, kDoorOf = 0x00D31BCE46639701ull, kIsId = 0xFE4F0AC3A113154Bull,
+constexpr uint64_t kDoorOf = 0x00D31BCE46639701ull, kIsId = 0xFE4F0AC3A113154Bull,
                    kRatio = 0x568293CB26F4DBBCull, kSetRatio = 0xD86113579EC79365ull;
 constexpr float kNearM = 30.0f, kTellM = 6.0f, kStir = 0.04f;
-constexpr uint64_t kScanMs = 500, kReadMs = 100, kRestMs = 700, kSwingMs = 1500;
+constexpr uint64_t kScanMs = 500, kReadMs = 100, kRestMs = 700, kSwingMs = 1500, kEaseMs = 130;
 
 struct Door {
     uint32_t model = 0;
@@ -24,7 +28,10 @@ struct Door {
     float ratio = 0, said = 0;  // as it stands; as last told or set
     uint32_t scan = 0;
     uint64_t movedAt = 0, setAt = 0;
-    bool ours = false;
+    float from = 0, to = 0;  // the swing another game told: set every frame, over kEaseMs
+    uint64_t easeAt = 0;     // 0: none
+    float turned = 1;        // -1: awayFrom has it the wrong way round for this door (read back)
+    bool ours = false, settled = true, checked = true;
 };
 struct Theirs {
     uint32_t model = 0;
@@ -34,7 +41,7 @@ struct Theirs {
     bool fresh = true;
 };
 std::unordered_map<uintptr_t, Door> g_doors;
-std::unordered_map<uint32_t, bool> g_isDoor;  // by model
+std::unordered_set<uint32_t> g_isDoor;  // models seen to be doors
 std::vector<Theirs> g_theirs;
 uint64_t g_scanAt = 0, g_readAt = 0;
 uint32_t g_scan = 0, g_said = 0;
@@ -45,8 +52,17 @@ void reset() {
     g_theirs.clear();
 }
 
-bool guardedIsDoor(Entity e, bool& yes) {
-    __try { return yes = vh::invoke<BOOL>(kIsDoor, e) != 0, true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+// What _IS_PROP_A_DOOR (0xB462B7D1CCF5FD3E, game+0x5DAD5C0) reads, from the object's own address: asking by reference
+// took a slot of the game's reference pool (1850) for every new kind of thing within 30 m, and in a full room that ends
+// the game (+0xD3BBEF). The part number at +0x9C, of the kind doors are, and with a door's part in the table.
+bool isDoor(uintptr_t obj) {
+    uint32_t part = 0, row = 0;
+    if (!readU32(obj + 0x9C, part) || (part & 0x3E0000) != 0x80000) return false;
+    const uintptr_t game = reinterpret_cast<uintptr_t>(getGameBase());
+    uint64_t rows = 0, kinds = 0, kind = 0;
+    uint16_t at = 0xFFFF;
+    if (!readU32(game + 0xABBE024, row) || !readU64(game + 0xABBE030, rows) || !readBytes(rows + 2ull * ((part & 0x1FFFF) * row + 5), &at, 2) || at == 0xFFFF) return false;
+    return readU64(game + 0xABBE040, kinds) && readU64(kinds + 0x50, kind) && kind;
 }
 bool guardedId(Entity e, uint64_t& id) {
     __try { return id = vh::invoke<uint64_t>(kDoorOf, e), true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -60,8 +76,7 @@ bool guardedSet(uint64_t id, float r) {
 
 // looseobj leaves doors alone.
 bool isDoorModel(uint32_t model) {
-    auto it = g_isDoor.find(model);
-    return it != g_isDoor.end() && it->second;
+    return g_isDoor.count(model) != 0;
 }
 
 bool onMoved(const Moved& m) {
@@ -103,30 +118,22 @@ void tell(Door& d, bool rest) {
 
 void scan(const V& at) {
     ++g_scan;
-    int asked = 0;
     for (uintptr_t p : poolEntries(4)) {
         V v;
         Q q;
         if (!population::entityPos(p, v.x, v.y, v.z) || loosemath::dist(v, at) > kNearM) continue;
         const uint32_t model = objsync::modelAt(p);
         if (!model) continue;
-        auto known = g_isDoor.find(model);
-        if (known != g_isDoor.end() && !known->second) continue;
         auto it = g_doors.find(p);
         if (it != g_doors.end() && it->second.model == model) {
             it->second.scan = g_scan;
             continue;
         }
-        if (asked >= 12 || !looseobj::poseOf(p, v, q) || !newcars::refsFree(pending::kCopySpare, "a door")) continue;
+        if (!isDoor(p)) continue;  // asked anew every time: a door gets its part a little later than it appears
+        g_isDoor.insert(model);
+        if (!looseobj::poseOf(p, v, q) || !newcars::refsFree(pending::kCopySpare, "a door")) continue;
         Door d;
         if (!clearworld::refOf(p, d.ref)) continue;
-        ++asked;
-        if (known == g_isDoor.end()) {
-            bool yes = false;
-            if (!guardedIsDoor(d.ref, yes)) { g_broken = true; return; }
-            g_isDoor[model] = yes;
-            if (!yes) continue;
-        }
         if (!guardedId(d.ref, d.id)) { g_broken = true; return; }
         if (!d.id || !guardedRatio(d.id, d.ratio)) continue;
         d.model = model;
@@ -139,9 +146,37 @@ void scan(const V& at) {
     for (auto it = g_doors.begin(); it != g_doors.end();) it = it->second.scan == g_scan ? std::next(it) : g_doors.erase(it);
 }
 
+// +1 or -1: what set must be given for get to read what we want, by the side of the door's leaf we stand on.
+float awayFrom(uintptr_t p, const V& at) {
+    V v;
+    Q q;
+    if (!looseobj::poseOf(p, v, q)) return 1;
+    const float yaw = 2 * std::atan2(q.z, q.w);
+    return (at.x - v.x) * -std::sin(yaw) + (at.y - v.y) * std::cos(yaw) < 0 ? 1.0f : -1.0f;
+}
+
+// The swings other games told, every frame.
+void ease(Ped me, uint64_t now) {
+    V at;
+    bool here = false;
+    for (auto& [p, d] : g_doors) {
+        if (!d.easeAt) continue;
+        if (!here) {
+            const Vector3 c = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+            at = V{c.x, c.y, c.z};
+            here = true;
+        }
+        const float f = std::fmin(1.0f, static_cast<float>(now - d.easeAt) / kEaseMs);
+        if (!guardedSet(d.id, (d.from + (d.to - d.from) * f) * awayFrom(p, at) * d.turned)) { g_broken = true; break; }
+        if (f >= 1) d.easeAt = 0;
+    }
+    if (g_broken) logf("doors: off: a door call failed (guarded)");
+}
+
 void step(Ped me, uint64_t now) {
     if (!looseobj::g_active || g_broken || g_myId < 0 || population::g.posAt < 0) return;
-    if (now - g_readAt < kReadMs) return;
+    ease(me, now);
+    if (g_broken || now - g_readAt < kReadMs) return;
     g_readAt = now;
     const Vector3 c = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     const V at{c.x, c.y, c.z};
@@ -158,7 +193,10 @@ void step(Ped me, uint64_t now) {
         for (auto& t : g_theirs) {
             if (t.model != d.model || loosemath::dist(t.home, d.home) >= loosemath::kSameHomeM) continue;
             if (!t.fresh && t.on == p) continue;  // (else: our game made it anew)
-            if (!guardedSet(d.id, t.ratio)) { g_broken = true; break; }
+            d.from = d.ratio;
+            d.to = t.ratio;
+            d.easeAt = now;
+            d.settled = d.checked = false;
             if (g_said++ < 80) logf("doors: 0x%08X at %.1f %.1f: %.2f open in another game, here too (it was %.2f)", d.model, d.home.x, d.home.y, t.ratio, d.ratio);
             t.fresh = false;
             t.on = p;
@@ -167,7 +205,17 @@ void step(Ped me, uint64_t now) {
             d.ours = false;
             set = true;
         }
+        if (!set && !d.checked && !d.easeAt && now - d.setAt > kEaseMs + kReadMs) {
+            d.checked = true;
+            if (std::fabs(d.to) > 0.1f && std::fabs(d.ratio + d.to) < 0.5f * std::fabs(d.to)) {  // it went the other way
+                d.turned = -d.turned;
+                d.from = d.ratio;
+                d.easeAt = now;
+            }
+        }
         if (g_broken || set || now - d.setAt < kSwingMs) continue;  // it is still swinging where we sent it
+        if (!d.settled) d.said = d.ratio;  // what our game made of it is not news
+        d.settled = true;
         if (!d.ours && (std::fabs(d.ratio - d.said) < kStir || loosemath::dist(d.home, at) > kTellM || looseobj::othersNearer(d.home, at))) continue;
         if (!d.ours && g_said++ < 80) logf("doors: 0x%08X at %.1f %.1f: moved here (%.2f), told", d.model, d.home.x, d.home.y, d.ratio);
         const bool rest = now - d.movedAt > kRestMs;
