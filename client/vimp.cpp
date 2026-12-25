@@ -84,6 +84,7 @@
 #include "vehstate.h"
 #include "vehparts.h"
 #include "jumptiming.h"
+#include "fightslide.h"
 #include "pushask.h"
 #include "arm.h"
 #include "gear.h"
@@ -250,6 +251,7 @@ struct Settings {
     int leaveFlags = 1;                      // leave_flags: TASK_LEAVE_VEHICLE's flags for a remote getting out (1 or 0)
     float jumpVzAir = 1.2f;                  // jump_vz_air: rising faster than this IN THE AIR is also a jump (anim.h)
     float jumpVz = 2.5f;                     // jump_vz: rising faster than this on foot is a jump (0: IS_PED_JUMPING only)
+    bool scriptedSync = true;                // scripted_sync=1: a script's people and cars are shared too (scripted.h)
     int jumpHoldMs = 800;                    // jump_hold_ms: jump_mode=15 leaves the jump alone this long
     bool duckSync = false, climbSync = false;  // duck_sync, climb_sync (going down and falling are always on, animsync.h)
     float duckDropM = 0.28f;                 // duck_drop_m: the head this far below standing confirms a crouch (crouch.h)
@@ -1081,6 +1083,7 @@ void loadSettings() {
     g_cfg.leaveFlags = std::atoi(iniString("leave_flags", "1").c_str());
     g_cfg.jumpVz = static_cast<float>(std::atof(iniString("jump_vz", "2.5").c_str()));
     g_cfg.jumpVzAir = std::max(0.0f, std::min(10.0f, static_cast<float>(std::atof(iniString("jump_vz_air", "1.2").c_str()))));
+    g_cfg.scriptedSync = iniString("scripted_sync", "1") != "0";
     g_cfg.jumpHoldMs = std::max(100, std::atoi(iniString("jump_hold_ms", "800").c_str()));
     {
         bool all = iniString("stance_sync", "0") == "1";
@@ -1684,6 +1687,7 @@ struct Remote {
     uint64_t moveCheckAt = 0;
     uint32_t blow = 0;                 // the blow its copy is playing (TASK_MELEE), since blowAt
     uint64_t blowSeen = 0;             // when it was first seen playing, 0: not yet
+    int blowSlid = 0;                  // passes it was moved to its player during it (fightslide.h)
     uint64_t seatProofAt = 0;          // seated: bumps do its copy no damage (seatPed)
     uint64_t holdAt = 0, holdSeen = 0, freeAt = 0;  // SIX M: its copy holds someone since holdAt (animsync.h, holds)
     uint32_t holdKind = 0;             // between the moves: kHoldFront / kHoldBack, with where they are to it
@@ -5948,7 +5952,6 @@ const char* kJumpWays[kJumpWayCount] = {"TASK_JUMP(ped,0)", "TASK_JUMP(ped,1)", 
                                         "23; standing: SET_PED_DESIRED_MOVE_BLEND_RATIO 0 right after TASK_JUMP"};
 struct JumpStats { int tried = 0, jumped = 0, anim = 0; } g_jumps[kJumpWayCount];
 uint32_t g_jumpTurn = 0;
-jumptiming::Pace g_jumpPace;
 int g_jumpRetries = 0;  // jump way 23's retries (the jump test line)
 
 void doJump(Ped ped, int way, const Pose& p) {
@@ -6073,6 +6076,7 @@ void pushNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& data);
 void pushControls(uint16_t net, const std::vector<uint8_t>& data);
 void pushEvent(uint8_t event, const std::vector<uint8_t>& data, uint64_t now);
 }  // namespace
+jumptiming::Pace g_jumpPace;  // how long a pass takes here
 #include "animsync.h"
 namespace {
 
@@ -9944,6 +9948,7 @@ void gameHudRestore() {
 // The entity of a vehicle of this game that the others see too (ours, shared traffic, a remote's copy). shared: it
 // is one of those; 0 with shared: its CLAIM has no answer yet. Defined after trafficsync.h.
 uint16_t sharedVehicleNet(Vehicle v, bool& shared);
+#include "scripted.h"
 #include "npcsync.h"
 #include "objsync.h"
 #include "looseobj.h"

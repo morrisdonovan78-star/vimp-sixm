@@ -1308,6 +1308,8 @@ struct OurMelee {
     uint32_t theirs = 0;  // the last move of the one we hold, sent with ours
     uint64_t waitAt = 0, relAt = 0;
     float rel[3] = {0, 0, 0};  // where the one we hold is to us, as last sent
+    uint64_t task = 0, movedAt = 0;  // the task of the last move and when it went
+    int air = 0;               // moves thrown with no fight on (nobody near), for the log
 } g_melee;
 
 // The move a ped is playing in a melee fight: the game's melee action hash, as IS_PED_PERFORMING_MELEE_ACTION
@@ -1320,9 +1322,11 @@ const GameFn kMeleeTaskFn = {
     0x52F0240, {0xBA, 0x8B, 0x00, 0x00, 0x00, 0xE9, 0xF6, 0xE7, 0xC4, 0xFF, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}, "melee task finder"};
 int g_meleeMoves = -1;  // -1 not checked, 0 off, 1 on
 
+uint64_t g_meleeTask = 0;  // the task the last move was read from: another one is another blow, the same move or not
 bool guardedMeleeMove(uintptr_t base, uint32_t id, uint32_t& move) {
     __try {
         move = 0;
+        g_meleeTask = 0;
         uint64_t tasks = reinterpret_cast<uint64_t (*)(uint32_t)>(base + kPedParts[0].rva)(id);
         if (!tasks) return true;
         uint64_t mgr = *reinterpret_cast<const uint64_t*>(tasks + 0x650);
@@ -1330,7 +1334,7 @@ bool guardedMeleeMove(uintptr_t base, uint32_t id, uint32_t& move) {
         uint64_t task = reinterpret_cast<uint64_t (*)(uint64_t)>(base + kMeleeTaskFn.rva)(mgr);
         if (!task) return true;
         uint64_t action = *reinterpret_cast<const uint64_t*>(task + 0x128);
-        if (action) move = *reinterpret_cast<const uint32_t*>(action + 0x10);
+        if (action) move = *reinterpret_cast<const uint32_t*>(action + 0x10), g_meleeTask = task;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1615,6 +1619,7 @@ void meleeMoveRemote(uint16_t id, Remote& rm, uint32_t move, uint64_t now) {
     rm.blow = move;
     rm.blowAt = now;
     rm.blowSeen = 0;
+    rm.blowSlid = 0;
     softFists(now, now + 3200);
     TASK::CLEAR_PED_TASKS_IMMEDIATELY(rm.ped, FALSE, FALSE);
     // Thrown from where its player threw it, or it would hit the air beside its target.
@@ -1726,10 +1731,17 @@ void meleeOurs(Ped me, uint64_t now) {
         logf("melee: IS_PED_IN_MELEE_COMBAT / GET_MELEE_TARGET_FOR_PED failed (guarded): punches are not sent");
         return;
     }
+    // SIX M: a blow at nobody is no "melee combat" to the game, and was never sent: read whatever it says.
+    uint32_t move = meleeMove(me);
+    const uint64_t task = move ? g_meleeTask : 0;
+    if (move && !in) {
+        in = true;
+        if (move != g_melee.move) ++g_melee.air;
+    }
     uint16_t target = in ? netOfPed(t) : 0;
     // A new move of ours in the fight (the hash changes from what we saw last; 0 between moves) goes out at once.
-    uint32_t move = in ? meleeMove(me) : 0;
-    bool newMove = move && move != g_melee.move;
+    // The same move twice, with the moment between them missed (43 ms a pass), is told by its task.
+    bool newMove = move && (move != g_melee.move || (task != g_melee.task && now - g_melee.movedAt >= 350));
     uint32_t theirs = 0;
     bool holds = false, held = false;
     holdState(me, holds, held);
@@ -1760,6 +1772,8 @@ void meleeOurs(Ped me, uint64_t now) {
     }
     g_melee.waitAt = 0;
     g_melee.move = move;
+    g_melee.task = task;
+    if (newMove) g_melee.movedAt = now;
     bool again = in && g_melee.on && target == g_melee.target && (now - g_melee.saidAt >= 4000 || newMove);
     if (!again && in == g_melee.on && (!in || target == g_melee.target)) return;
     g_melee.saidAt = now;
@@ -1775,7 +1789,7 @@ void meleeOurs(Ped me, uint64_t now) {
     m.pos[2] = c.z;
     pushEvent(anim::EVENT_MELEE, anim::meleeData(m), now);
     ++g_melee.sent;
-    if (m.action && ++g_melee.moves <= 100) logf("melee: ours move 0x%08X (%d sent)", m.action, g_melee.moves);
+    if (m.action && ++g_melee.moves <= 100) logf("melee: ours move 0x%08X (%d sent, %d at nobody)", m.action, g_melee.moves, g_melee.air);
     if (again) return;  // the same fight, said again (or a new move): no other line
     logf("melee: ours %s, target %s (entity %s), weapon 0x%llX", in ? (g_melee.on ? "changes target" : "starts") : "ends",
          target ? ("#" + std::to_string(target)).c_str() : "none", t.valid() ? "known" : "none", (unsigned long long)m.weapon);
@@ -1940,6 +1954,22 @@ Entity meleeTarget(const Remote& rm, bool& person) {
 
 // While a remote fights a player we know: TASK_COMBAT_PED at that player, renewed every 2 s at most; no walk order
 // meanwhile. It is the game's own fighting, which may hurt for real (see melee_at_us and the guard above).
+// A fighting copy goes back to its player's place, a little every pass (fightslide.h). During a blow only as long as that
+// is seen not to end the blow: one that stops within two passes of the first slide switches it off for the session.
+int g_blowSlide = 0;  // -1: a slide ended a blow
+void fightSlide(Remote& rm, const Vector3& want, bool atUs) {
+    const Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
+    const float from[2] = {c.x, c.y}, to[2] = {want.x, want.y};
+    float out[2], other[2];
+    if (atUs) {
+        const Vector3 o = ENTITY::GET_ENTITY_COORDS(PLAYER::PLAYER_PED_ID(), FALSE);
+        other[0] = o.x, other[1] = o.y;
+    }
+    if (std::fabs(want.z - c.z) > 1.5f || !fightslide::step(from, to, atUs ? other : nullptr, static_cast<float>(g_jumpPace.ms), out)) return;
+    ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(out[0], out[1], c.z), FALSE, FALSE, FALSE, -1.0f);
+    if (rm.blow) ++rm.blowSlid;
+}
+
 bool meleeRemote(uint16_t id, Remote& rm, const Vector3& want, uint64_t now) {
     meleeMoveCheck(id, rm, now);
     if (holdRemote(id, rm, now)) return true;
@@ -1968,7 +1998,14 @@ bool meleeRemote(uint16_t id, Remote& rm, const Vector3& want, uint64_t now) {
             guardedSetMove(rm.ped, rm.blow, took);
         }
         const bool wait = !rm.blowSeen && now - rm.blowAt < kBlowStartMs;  // it takes a moment to begin
-        if ((plays || wait) && now - rm.blowAt < 3000 && off < kMeleeLeashM) return true;
+        if (rm.blowSeen && !plays && rm.blowSlid > 0 && rm.blowSlid <= 2 && now - rm.blowSeen < 400 && g_blowSlide >= 0) {
+            g_blowSlide = -1;
+            logf("melee: a blow ended as its copy was moved: copies are moved between blows only");
+        }
+        if ((plays || wait) && now - rm.blowAt < 3000 && off < kMeleeLeashM) {
+            if (plays && g_blowSlide >= 0) fightSlide(rm, want, rm.melee.target == g_myId);
+            return true;
+        }
         // Always: left to itself its own mind fought on (25-12-2026: 5 more blows in 11 s, its player had thrown 3).
         TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
         rm.fistsAt = 0;
@@ -1997,6 +2034,7 @@ bool meleeRemote(uint16_t id, Remote& rm, const Vector3& want, uint64_t now) {
     // it follows its player's pose. The game's fighting AI (below) threw blows of its own and none of its player's.
     if (!g_moveStats.broken) {
         if (now - rm.fistsAt >= 1000) guardedFists(rm.ped, true), rm.fistsAt = now;
+        fightSlide(rm, want, rm.melee.target == g_myId);
         return false;
     }
     if (!target.valid() || !ENTITY::DOES_ENTITY_EXIST(target)) return false;

@@ -69,6 +69,7 @@ struct Mine {
     float at[3] = {};            // where the last scan saw it
     int onTheirs = 0;            // scans in a row it stood on another player's person (oneworld.h)
     uint64_t releasedAt = 0;     // given up (KIND_NPC_RELEASE), its next owner not said yet: nothing more is sent of it
+    bool scripted = false;       // a script of ours made it: it stays ours (scripted.h)
     bool taken = false;          // handed to us by another game: ours to take away again (oneworld.h, unseen)
     uint64_t unseenSince = 0;
     bool keepClothes = false;    // handed to us with its maker's clothes known: those stay the ones everybody is told
@@ -177,7 +178,7 @@ void gone(uint16_t net) {
 // it, dressed as our game liked (23-12-2026).
 constexpr uint64_t kReleaseMs = 3000;
 bool release(Mine& m, uint64_t now) {
-    if (!m.net || m.releasedAt || !g.handover) return false;
+    if (!m.net || m.releasedAt || !g.handover || m.scripted) return false;
     m.releasedAt = now;
     std::vector<uint8_t> b(2);
     std::memcpy(b.data(), &m.net, 2);
@@ -273,12 +274,13 @@ bool onOwner(uint16_t net, uint16_t owner) {
         // Read from our copy, clothes the copy did not have on yet became everybody's (23-12-2026: person 20559, 25
         // items from its maker, then 22 others from the next owner).
         m.keepClothes = osync::knowsClothes(net);
-        m.taken = true;
+        m.scripted = scripted::made(ptr, m.ref);
+        m.taken = !m.scripted;
         ENTITY::SET_ENTITY_INVINCIBLE(m.ref, FALSE);
         g.byPtr[ptr] = local;
         g_remotes.erase(it);  // prevent trySpawn from creating a duplicate copy
         ++g.handoversIn;
-        const bool letgo = letGo(m.ref, false);
+        const bool letgo = m.scripted || letGo(m.ref, false);  // our script still waits for this one
         if (++g.handoversSaid <= 20 || !letgo)
             logf("npcs: took over person %u%s", net, letgo ? "" : ", but could not give them back to the game");
         return true;
@@ -465,6 +467,7 @@ void scan(Ped me, uint64_t now) {
     g.myPos[2] = at.z;
     float r2 = g_cfg.npcRadius * g_cfg.npcRadius, out2 = (g_cfg.npcRadius + 20) * (g_cfg.npcRadius + 20);
     const std::vector<Spot> theirPeople = spots();
+    scripted::remember();
     int pool = 0, plenty = population::nearCount(3, at, 150.f, pool);
     // Ours that are gone, another entity now, or left behind.
     for (auto it = g.mine.begin(); it != g.mine.end();) {
@@ -487,17 +490,18 @@ void scan(Ped me, uint64_t now) {
         if (same && population::entityPos(m.ptr, x, y, z)) {
             const float pos[3] = {x, y, z};
             inReach = (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z) <= out2 || nearOther(pos);
+            if (m.scripted) inReach = scripted::within(pos, g.myPos, scripted::kKeepM);
         }
         if (same && (x || y)) m.at[0] = x, m.at[1] = y, m.at[2] = z;
         // Out of our reach, or taken away by our game far behind us: the player still near goes on with them.
-        const bool toOther = same ? !inReach : leftBehind(m.at);
+        const bool toOther = !m.scripted && (same ? !inReach : leftBehind(m.at));
         bool inCar = same && ridesUnshared(m.ref);
         // A CLAIM the server never answered (past its limit, say): its place is freed.
         bool unanswered = !m.net && now - m.claimedAt > 10000;
         if (unanswered && g.unanswered++ < 3) logf("npcs: a person's CLAIM got no answer in 10 s: dropped");
         // Two on one spot (the same bench or stall in both games): the other player's stays (oneworld.h).
         const float here[3] = {x, y, z};
-        m.onTheirs = same && inReach && !inCar && onTheirs(theirPeople, here, true) ? m.onTheirs + 1 : 0;
+        m.onTheirs = same && inReach && !inCar && !m.scripted && onTheirs(theirPeople, here, true) ? m.onTheirs + 1 : 0;
         if (same && !inReach && !inCar && !unanswered && release(m, now)) ++it;  // it stays here as their person's copy
         else if (!same || !inReach || inCar || unanswered) drop(it++, toOther && !unanswered);
         else if (m.onTheirs >= 3 && clearworld::guardedDelete(m.ref, false)) {  // it goes with this frame
@@ -549,9 +553,11 @@ void scan(Ped me, uint64_t now) {
         Entity ref;
         if (!clearworld::refOf(p, ref)) continue;
         bool mission = false, player = false;
-        if (!guardedMission(ref, mission, player) || mission || player || ENTITY::IS_ENTITY_DEAD(ref)) {
+        const bool known = guardedMission(ref, mission, player);
+        const bool script = known && mission && !player && scripted::within(n.pos, g.myPos, scripted::kReachM) && scripted::is(p, now);
+        if (!known || (mission && !script) || player || ENTITY::IS_ENTITY_DEAD(ref)) {
             if (mission && !player) g.scripted.insert(p);
-            g.notOurs[p] = now + 5000;
+            g.notOurs[p] = now + (mission && !player && scripted::on() ? 500 : 5000);
             continue;
         }
         // In a car that is not shared yet: looked at again soon (it was 5 s, and drivers and police came that late).
@@ -559,7 +565,7 @@ void scan(Ped me, uint64_t now) {
             g.notOurs[p] = now + 500;
             continue;
         }
-        if (onTheirs(theirPeople, n.pos, false) && !PED::IS_PED_IN_ANY_VEHICLE(ref, FALSE, FALSE, FALSE)) {
+        if (!script && onTheirs(theirPeople, n.pos, false) && !PED::IS_PED_IN_ANY_VEHICLE(ref, FALSE, FALSE, FALSE)) {
             if (clearworld::guardedDelete(ref, false)) ++g.yieldedDeleted;
             g.notOurs[p] = now + 1000;  // it goes with this frame
             continue;
@@ -571,6 +577,9 @@ void scan(Ped me, uint64_t now) {
         m.ptr = p;
         m.model = modelOf(ref);
         m.claimedAt = now;
+        m.scripted = script;
+        if (script) scripted::g_made[p] = ref;
+        if (script && ++scripted::g_people <= 60) logf("scripted: person 0x%016llX of a script of ours is shared (%d so far)", (unsigned long long)m.model, scripted::g_people);
         g.byPtr[p] = local;
         ++g.claimed;
         Item c;
@@ -963,7 +972,12 @@ bool mayMake(const Remote& rm) {
         if (o.kind == ENTITY_PLAYER && id != kMirrorId && !o.spawned && !o.left && !o.stale) return false;
         if (o.kind == ENTITY_PED && o.spawned) ++shown;
     }
-    return shown < g_cfg.npcShowMax;
+    if (shown >= g_cfg.npcShowMax) return false;
+    // Our own script's person of that look stands there already (each game has its own shopkeeper): one is enough.
+    if (scripted::on() && !rm.samples.empty())
+        for (auto& [local, m] : g.mine)
+            if (m.scripted && m.model == rm.model && scripted::within(m.at, rm.samples.back().second.pos, scripted::kSameM)) return ++scripted::g_same, false;
+    return true;
 }
 
 // drive() for a person's copy that died in its owner's game: it dies here too and lies there. true: nothing else.

@@ -30,6 +30,7 @@ struct SharedVeh {
     uint64_t movedAt = 0;
     float prev[3] = {};      // at its last pose: its speed comes from the way since
     uint64_t prevT = 0;
+    bool scripted = false;   // a script of ours made it: it stays ours (scripted.h)
     bool taken = false;      // handed to us by another game: ours to take away again (oneworld.h, unseen)
     uint64_t unseenSince = 0;
 };
@@ -340,13 +341,14 @@ inline bool onOwner(uint16_t net, uint16_t owner) {
         sv.kind = rk->second;
         sv.metaSent = true;
         sv.claimedAt = nowMs();
-        sv.taken = true;
+        sv.scripted = scripted::made(ptr, sv.ref);
+        sv.taken = !sv.scripted;
         ENTITY::SET_ENTITY_INVINCIBLE(sv.ref, FALSE);
         ENTITY::SET_ENTITY_COLLISION(sv.ref, TRUE, TRUE, FALSE);
         g.byPtr[ptr] = local;
         g_remotes.erase(it);  // prevent trySpawn from creating a duplicate copy
         ++g.handoversIn;
-        if (!letGo(sv.ref, true)) logf("traffic: car %u is ours now, but could not be given back to the game", net);
+        if (!sv.scripted && !letGo(sv.ref, true)) logf("traffic: car %u is ours now, but could not be given back to the game", net);
         return true;
     }
     for (auto it = g.mine.begin(); it != g.mine.end(); ++it) {
@@ -461,11 +463,12 @@ inline void step(Ped me, uint64_t now) {
             // it; where another game makes the cars it stays too (shared, so both screens show it).
             bool inReach = same && population::entityPos(sv.ptr, x, y, z) &&
                            ((x - at.x) * (x - at.x) + (y - at.y) * (y - at.y) + (z - at.z) * (z - at.z) <= out2 || nearOther(x, y, z));
+            if (inReach && sv.scripted) inReach = scripted::within(std::array<float, 3>{x, y, z}.data(), g.myPos, scripted::kKeepM);
             bool unanswered = !sv.net && now - sv.claimedAt > 10000;
             if (!same || !inReach || unanswered) {
                 if (sv.net) {
                     // Out of our reach, or taken away by our game far behind us: the player still near it goes on with it.
-                    if (!unanswered && g.handover && (same ? !inReach : leftBehind(sv.at))) {
+                    if (!unanswered && !sv.scripted && g.handover && (same ? !inReach : leftBehind(sv.at))) {
                         std::vector<uint8_t> b(2);
                         std::memcpy(b.data(), &sv.net, 2);
                         sendBlob(KIND_TRAFFIC_RELEASE, b);
@@ -506,7 +509,7 @@ inline void step(Ped me, uint64_t now) {
                     }
                 }
                 // Another player's car on the same spot, shared too, and theirs stays: ours goes.
-                if (moved < 1.5f && theirs(theirCars, sv.ref, sv.model, pos, true)) {
+                if (!sv.scripted && moved < 1.5f && theirs(theirCars, sv.ref, sv.model, pos, true)) {
                     if (removeCar(sv.ref)) {
                         if (sv.net) {
                             Item gi;
@@ -574,12 +577,14 @@ inline void step(Ped me, uint64_t now) {
             Entity ref;
             if (!clearworld::refOf(ptr, ref) || !ENTITY::DOES_ENTITY_EXIST(ref)) continue;
             bool isMission = false;
-            if (!guardedIsMissionVeh(ref, isMission) || isMission) {
+            const float pos[3] = {x, y, z};
+            const bool known = guardedIsMissionVeh(ref, isMission);
+            const bool script = known && isMission && scripted::within(pos, g.myPos, scripted::kReachM) && scripted::is(ptr, now);
+            if (!known || (isMission && !script)) {
                 g.scripted.insert(ptr);
                 continue;
             }
-            const float pos[3] = {x, y, z};
-            if (theirs(theirCars, ref, 0, pos, false)) {  // another player's car is on this spot already: ours goes
+            if (!script && theirs(theirCars, ref, 0, pos, false)) {  // another player's car is on this spot already: ours goes
                 if (removeCar(ref)) {
                     ++g.yieldedDeleted;
                     continue;
@@ -605,6 +610,9 @@ inline void step(Ped me, uint64_t now) {
             sv.model = modelOf(ref);
             sv.kind = k;
             sv.claimedAt = now;
+            sv.scripted = script;
+            if (script) scripted::g_made[ptr] = ref;
+            if (script && ++scripted::g_cars <= 60) logf("scripted: car 0x%016llX of a script of ours is shared (%d so far)", (unsigned long long)sv.model, scripted::g_cars);
             g.byPtr[ptr] = local;
             ++g.claimed;
             if (k == TRAFFIC_DRIVEN) ++driven; else ++parked;

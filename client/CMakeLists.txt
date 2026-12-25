@@ -429,3 +429,7 @@ target_compile_options(script_guard_test PRIVATE /W4 /EHsc /utf-8)
 # jumptiming_test: when a standing copy's jump is given, given again or given up (jumptiming.h), no game.
 add_executable(jumptiming_test jumptiming_test.cpp)
 target_compile_options(jumptiming_test PRIVATE /W4 /EHsc /utf-8)
+
+# fightslide_test: a fighting copy kept on its player (fightslide.h), no game.
+add_executable(fightslide_test fightslide_test.cpp)
+target_compile_options(fightslide_test PRIVATE /W4 /EHsc /utf-8)
