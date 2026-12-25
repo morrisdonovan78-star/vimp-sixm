@@ -169,6 +169,16 @@ struct DownStart {
     bool thrown = false;
 };
 inline DownStart downStart(float offM, float speedMps) { return {offM > kDownPlaceM, speedMps > kDownThrowMps}; }
+// A copy that lies while its player slides at more than 1 m/s: the speed it is given, its player's and what makes up in
+// half a second how far it is off (3 m/s of it at most). False: its player lies still, its ragdoll is left alone.
+inline bool downSlide(float dx, float dy, float vx, float vy, float& ox, float& oy) {
+    if (std::hypot(vx, vy) <= 1.0f) return false;
+    float cx = dx * 2, cy = dy * 2, c = std::hypot(cx, cy);
+    if (c > 3.0f) { cx *= 3.0f / c; cy *= 3.0f / c; }
+    ox = vx + cx;
+    oy = vy + cy;
+    return true;
+}
 
 // Getting up. TASK_KNOCKED_OUT plays the game's own get-up when its time ends, so the copy is only told that its time is
 // over and then left alone until it stands. Then, as before the get-up was played, its tasks are cleared at once: without

@@ -648,9 +648,23 @@ bool guardedGettingUp(Ped p) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// While a copy lies, falls or gets up here, the ground and what it bumps into do it no damage (its player's own game has
+// that): thrown out of a car it died of the landing and was made again (24-12-2026). Bullets and blows still count.
+constexpr int kProofFall = 8;
+void fallProof(Ped p, bool on) {
+    __try {
+        const int proofs = vh::invoke<int>(0x05EF7715930F2528ull, p);  // GET_ENTITY_PROOFS
+        const int to = on ? proofs | kProofFall : proofs & ~kProofFall;
+        if (to != proofs) ENTITY::SET_ENTITY_PROOFS(p, to, FALSE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
     if (!rm.haveMotionShown || id == kMirrorId) return false;
     uint8_t m = rm.motionShown.motion;
+    const bool falls = m == anim::M_RAGDOLL || m == anim::M_FALL || rm.stance == 1 || rm.stance == 8 || rm.upAt;
+    if (falls || rm.fallProof) fallProof(rm.ped, falls);
+    rm.fallProof = falls;
     bool ducking = (rm.motionShown.bits & anim::MB_DUCK) != 0;
     float speed = std::hypot(p.vel[0], p.vel[1]);
     if (m == anim::M_FALL) {
@@ -845,26 +859,38 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
         // Down: 400 ms on, whether the copy went down (the log); while down, put at its pose when 2.5 m off (its player
         // rolled or was thrown), at most once a second; 30 s at most.
         if (downNow && now - rm.stanceAt < 30000) {
-            if (rm.downTook < 0 && now - rm.downToldAt >= 400) {
+            if (rm.downTook < 0 && now - rm.downToldAt >= 250) {
                 rm.downTook = PED::IS_PED_RAGDOLL(rm.ped) ? 1 : 0;
+                if (!rm.downTook) rm.downAgain = now;  // straight out of a car the first is often not taken: told again at once
                 static int lines = 0;
                 if (lines < 30)
                     logf("stance: player %u (%s): its copy %s%s", id, rm.name.c_str(),
-                         rm.downTook ? "is down (ragdoll)" : "is not in a ragdoll 400 ms after TASK_KNOCKED_OUT", ++lines == 30 ? " (last such line)" : "");
+                         rm.downTook ? "is down (ragdoll)" : "is not in a ragdoll 250 ms after TASK_KNOCKED_OUT", ++lines == 30 ? " (last such line)" : "");
             }
             Vector3 c = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
             float off = std::hypot(c.x - p.pos[0], c.y - p.pos[1]);
+            // Its player still slides (out of a car, run over): the speed given with the order is lost while the ragdoll
+            // starts, so it is given again, ten times a second (its limbs stay the ragdoll's), and it slides along.
+            if (PED::IS_PED_RAGDOLL(rm.ped) && now >= rm.slideAt) {
+                Vector3 v;
+                if (anim::downSlide(p.pos[0] - c.x, p.pos[1] - c.y, p.vel[0], p.vel[1], v.x, v.y)) {
+                    rm.slideAt = now + 100;
+                    ENTITY::SET_ENTITY_VELOCITY(rm.ped, vec(v.x, v.y, vh::invoke<Vector3>(0x27306B56B7FA2D4Eull, rm.ped, 0).z));
+                }
+            }
             if (off > 2.5f && now - rm.upAt >= 1000) {
                 rm.upAt = now;
                 ENTITY::SET_ENTITY_COORDS_NO_OFFSET(rm.ped, vec(p.pos[0], p.pos[1], p.pos[2]), FALSE, FALSE, FALSE, -1.0f);
                 // Being put there can end its ragdoll: it then stood there while its player lay (2 of 4 on 2026-12-22).
-                rm.downAgain = now + 100;
+                rm.downAgain = now + 1;  // the next frame: 100 ms on it was seen standing
             }
             if (rm.downAgain && now >= rm.downAgain) {
                 rm.downAgain = 0;
                 if (!PED::IS_PED_RAGDOLL(rm.ped) && pedOrdersOk(rm.ped)) {
                     TASK::CLEAR_PED_TASKS_IMMEDIATELY(rm.ped, FALSE, FALSE);
+                    PED::SET_PED_CAN_RAGDOLL(rm.ped, TRUE);
                     TASK::TASK_KNOCKED_OUT(rm.ped, anim::kKnockedMs, FALSE);
+                    if (speed > anim::kDownThrowMps) ENTITY::SET_ENTITY_VELOCITY(rm.ped, vec(p.vel[0], p.vel[1], p.vel[2]));
                     rm.downToldAt = now;
                     rm.downTook = -1;
                     logf("stance: player %u (%s): its copy stands while its player lies: down again", id, rm.name.c_str());

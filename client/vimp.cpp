@@ -1493,6 +1493,8 @@ struct Remote {
     anim::GetUp getUp;       // while upAt, not down any more: its get-up animation
     uint64_t downToldAt = 0;  // when it was last told to lie down
     uint64_t downEndAt = 0;  // told again to lie down: when its time ends (0: not waiting for that)
+    bool fallProof = false;  // while it lies, falls or gets up: proof against the ground
+    uint64_t slideAt = 0;  // while down: when it may next be given its sliding player's speed
     uint64_t downAgain = 0;  // while down: when to look whether being put at its pose stood it up
     // Falling (stance 8): -1 not checked yet, 1 the copy falls itself, 0 it is not in the air; when it was last placed
     int8_t fallTook = -1;
@@ -6127,7 +6129,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         const char* why = taskgate::block([&](taskgate::Cond c) { return taskGateAsk(rm.ped, c); }, now - rm.lastJump < 1500);
         // SIX M: one we knocked down ourselves (stance 1) is the stance's own: its order to get up was held back too, and it
         // lay there 7 s after its player was on his feet again (24-12-2026).
-        if (why && rm.stance == 1) {
+        // Getting up too (stance 0, upAt): only the stance ends it, and held back it stood in it for 6.7 s.
+        if (why && (rm.stance == 1 || (rm.stance == 0 && rm.upAt))) {
             stanceRemote(id, rm, p, now);
             return;
         }

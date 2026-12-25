@@ -465,6 +465,11 @@ void downTests() {
         CHECK(g.step(7499, false, true, false, 5, 5) == G::WAIT && g.step(7500, false, true, false, 5, 5) == G::LONG);
     }
     CHECK(!d.place && !d.thrown);
+    float x = 9, y = 9;
+    CHECK(!downSlide(2.0f, 0, 0.5f, 0, x, y));  // its player lies still: left alone however far off
+    CHECK(downSlide(0, 0, 6.0f, 0, x, y) && x == 6.0f && y == 0);
+    CHECK(downSlide(1.0f, 0, 6.0f, 0, x, y) && x == 8.0f);
+    CHECK(downSlide(-50.0f, 0, 6.0f, 0, x, y) && std::fabs(x - 3.0f) < 0.01f);  // never more than 3 m/s to make up
 }
 
 int main() {

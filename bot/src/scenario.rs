@@ -373,7 +373,7 @@ pub fn run(s: Scenario) -> i32 {
             let t = (now - t0) as f32 / 1000.0;
             let k = t.min(slide);
             let run = v * 0.8 * (k - k * k / (2.0 * slide));
-            let walk = (t - 5.5).max(0.0) * 1.4;
+            let walk = (t - 7.0).max(0.0) * 1.4;
             let at = [p0.pos[0] + f[0] * run + l[0] * (1.6 + walk), p0.pos[1] + f[1] * run + l[1] * (1.6 + walk), p0.pos[2]];
             let g = v * 0.8 * (1.0 - k / slide);
             let w = if walk > 0.0 { 1.4 } else { 0.0 };

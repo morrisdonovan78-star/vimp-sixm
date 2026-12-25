@@ -12,6 +12,7 @@
 // No code taken from another project: the Hermite basis is the textbook one. (elaaabozak's VI-MP, plugin/vimp_sync.cpp,
 // `Sample`, draws the same kind of buffer on a straight line, as VI:MP did before 0.2.7.)
 #pragma once
+#include <algorithm>
 #include <cmath>
 
 namespace interp {
