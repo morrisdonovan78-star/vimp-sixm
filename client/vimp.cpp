@@ -567,7 +567,7 @@ void step(uint64_t now);
 }
 namespace clearworld { bool command(const std::string& line); }
 namespace actionprobe { bool command(const std::string& line); }
-namespace carslots { bool room(bool traffic); }  // carslots.h
+namespace carslots { bool room(bool traffic, uint64_t model); }  // carslots.h
 namespace newcars {  // pendingguard.h
 bool room(const char* what);
 bool refsFree(uint32_t spare, const char* what);
@@ -4553,11 +4553,25 @@ bool guardedHasModel(uint64_t model, bool& out) {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-bool guardedRequestModel(uint64_t model) {
+// SIX M: what we asked for and still hold (carslots.h letGo). A model asked for stays loaded until it is let go, with
+// none of its cars left: 207 car models were asked for in one session, and the game has room for 200.
+std::unordered_map<uint64_t, uint64_t> g_askedModels;  // model -> when last asked for
+bool guardedRequestModel(uint64_t model);
+bool guardedLetModelGo(uint64_t model) {
+    __try {
+        vh::invoke<void>(0xD742B065B5269106ull, model);  // SET_MODEL_AS_NO_LONGER_NEEDED
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool askModel(uint64_t model) {
     __try {
         vh::invoke<void>(0x9DB903CF05D701C5ull, model, FALSE);  // REQUEST_MODEL
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool guardedRequestModel(uint64_t model) {
+    g_askedModels[model] = nowMs();
+    return askModel(model);
 }
 bool g_modelNativesBroken = false;
 
@@ -4860,7 +4874,7 @@ bool trySpawnVehicle(uint16_t id, Remote& rm, uint64_t now) {
         uint64_t model = rm.model;
         bool ridden = false;
         for (auto& [pid, pr] : g_remotes) ridden = ridden || (pr.kind == ENTITY_PLAYER && !pr.left && pr.vehNet == id);
-        if (!carslots::room(shared && !ridden) || !newcars::room("a player's car copy")) {
+        if (!carslots::room(shared && !ridden, rm.model) || !newcars::room("a player's car copy")) {
             rm.nextSpawnTry = now + 500;
             return false;
         }

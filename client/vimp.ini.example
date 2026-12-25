@@ -375,7 +375,7 @@ passenger_flag=184
 ; to be deleted, is taken off with the game's own function. watch: look and log only. 0: off. [pending guard:] [ref pool:]
 pending_guard=1
 
-; SIX M: the game has 200 slots for cars, parked ones too, and closes at the 201st. While fewer than this many are
+; SIX M: the game has 200 slots for car models, and closes at the 201st. While fewer than this many are
 ; left, the game adds no cars; at the last few, far parked cars go. 0: off. [car slots:]
 car_slots_free=30
 
