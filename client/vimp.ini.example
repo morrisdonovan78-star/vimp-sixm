@@ -387,6 +387,9 @@ veh_burnout=1
 veh_lights=1
 ; veh_paint=1: sync custom paint mod items (PAINT1/PAINT2; Kerosene vehcustom). The siren and police parts always go.
 veh_paint=1
+; veh_fit=1: every part fitted on a car goes with it, so one built in a garage is the same car in your friends' games, its
+; nitro too. 0: only its preset, which another game knows only for cars as the game made them. [veh fit:]
+veh_fit=1
 ; veh_wreck=1: a car that blows up in its driver's game blows up in yours too (a copy made of a wreck, quietly). 0: it
 ; stays whole here, as before.
 veh_wreck=1

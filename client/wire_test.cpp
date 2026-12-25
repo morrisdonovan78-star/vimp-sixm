@@ -19,6 +19,7 @@
 #include "anim.h"
 #include "latent.h"
 #include "vehstate.h"
+#include "vehparts.h"
 #include "outfit.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -599,6 +600,37 @@ void phase0AndPolishChecks() {
     check(vb.size() == vehstate::kSize + 5 && vehstate::read(vb, vsBack) && vsBack == vs &&
               (vsBack.flags2 & vehstate::kRadioKnown) && vsBack.radioStation == 42u,
           "S6-S8: vehstate flags2 + radioStation round-trip");
+
+    // SIX M: a car's fitted parts, in chunks that arrive in any order, with an older list's among them.
+    {
+        std::vector<uint32_t> mine;
+        for (uint32_t i = 0; i < 112; ++i) mine.push_back(0x9E3779B9u * (i + 1));
+        mine.push_back(0);
+        mine.push_back(mine[3]);
+        mine.push_back(0xFFFFFFFFu);
+        vehparts::tidy(mine);
+        check(mine.size() == 112, "vehparts: empty and double parts go");
+        auto cs = vehparts::chunks(mine);
+        bool fits = cs.size() == 3;
+        for (auto& c : cs) fits = fits && c.size() <= 200;
+        check(fits, "vehparts: 112 parts in 3 nodes of at most 200 bytes");
+        vehparts::Inbox in;
+        std::vector<uint32_t> got;
+        check(!in.take(2, cs[2], got) && !in.take(0, cs[0], got) && in.take(1, cs[1], got) && got == mine, "vehparts: any order");
+        auto less = mine;
+        less.resize(60);
+        less.push_back(0x587B20F4u);  // the nitro
+        vehparts::tidy(less);
+        auto c2 = vehparts::chunks(less);
+        got.clear();
+        check(!in.take(0, c2[0], got) && got.empty() && in.take(1, c2[1], got) && got == less, "vehparts: a shorter list over an older one");
+        const auto d = vehparts::diff(mine, less);
+        check(d.add == std::vector<uint32_t>{0x587B20F4u} && d.drop.size() == 52, "vehparts: what to fit and what comes off");
+        check(vehparts::diff(less, less).none() && vehparts::chunks({}).empty() &&
+                  vehparts::chunks(std::vector<uint32_t>(vehparts::kMax + 1, 5)).empty(), "vehparts: nothing to do, nothing to say, too many");
+        check(!in.take(0, {1, 2, 3}, got) && !in.take(9, c2[0], got) && !vehparts::isNode(29) && vehparts::isNode(30) && vehparts::isNode(33) &&
+                  !vehparts::isNode(34), "vehparts: junk and other nodes are left");
+    }
 
     // D15/D17: dirt and the roof after the radio, or straight after flags2; an older reader stops before them.
     vehstate::State body, bodyBack;

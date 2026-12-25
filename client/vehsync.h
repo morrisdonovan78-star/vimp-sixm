@@ -42,7 +42,7 @@ constexpr uint64_t kRemoveModItem = 0xBAF45734DD937C4Eull;
 constexpr uint32_t kPaint1 = 0xFDB508CBu, kPaint2 = 0x96853611u;
 constexpr uint32_t kSirenParts[] = {0x4FD248B1u, 0xE98F6CA0u, 0xECEABCD5u, 0x8B99F1D5u};
 
-int g_on = -1, g_look = -1, g_lights = -1, g_paint = -1;  // -1 not checked, 0 off, 1 on
+int g_on = -1, g_look = -1, g_lights = -1, g_paint = -1, g_fit = -1;  // -1 not checked, 0 off, 1 on
 uintptr_t g_base = 0;
 
 // What the server holds of each vehicle, as far as we know: said by its driver, or sent by us.
@@ -52,6 +52,19 @@ struct Known {
     bool any = false;
     uint64_t sentAt = 0, saidAt = 0;
     Vehicle read;          // ours: the handle whose first reading was logged
+    // SIX M: every part fitted on it (vehparts.h), tidied; empty: not told (a plain VI:MP player's car).
+    std::vector<uint32_t> list;
+    vehparts::Inbox inbox;
+    uint16_t listVersion = 0;
+    // Ours: read once a second, sent once two readings in a row agree (a car being put together gains parts by the frame).
+    uint64_t listAt = 0;
+    uint32_t listRead = 0, listBase = 0;  // sums: the last reading; a car handed to us: as it was once dressed here
+    // Putting the list on the vehicle here: a copy, or one handed to us before its copy had it.
+    Vehicle fitOn;
+    uint32_t fitSum = 0;
+    int fitTries = 0;
+    uint64_t fitAt = 0;
+    bool fitDone = false;
 };
 std::map<uint16_t, Known> g_known;
 // A copy of someone else's vehicle, and what we did to it.
@@ -126,6 +139,13 @@ bool on() {
         logf("veh paint: on (mod-slot natives found; Kerosene vehcustom path)");
     } else
         logf("veh paint: off: mod-slot natives not in this game");
+    g_fit = 0;
+    if (!g_cfg.vehFit) logf("veh fit: off: veh_fit=0");
+    else if (g_look != 1 || !nativeExists(kFitModItem) || !nativeExists(kRemoveModItem)) logf("veh fit: off: this game's look or part natives were not found");
+    else {
+        g_fit = 1;
+        logf("veh fit: on (every fitted part goes with a car, nodes %u to %u)", vehparts::NODE_VEHPARTS, vehparts::NODE_VEHPARTS + vehparts::kChunks - 1);
+    }
     g_lights = 0;
     if (!g_cfg.vehLights) logf("veh lights: off: veh_lights=0");
     else if (!g_base) logf("veh lights: off: no game image");
@@ -209,7 +229,7 @@ bool applyPreset(Vehicle v, uint32_t preset) {
 int64_t paintSlot(Vehicle v, uint32_t slot) {
     __try {
         const uint32_t r = vh::invoke<uint32_t>(kGetPaintSlot, v, static_cast<uint64_t>(slot));
-        return r == slot ? -1 : static_cast<int64_t>(r);
+        return r == slot || r == 0xFFFFFFFFu ? -1 : static_cast<int64_t>(r);  // FFFFFFFF: the vehicle is not there
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
     }
@@ -251,6 +271,124 @@ bool applyPaint(Vehicle v, uint32_t pri, uint32_t sec) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// The parts fitted on a vehicle: the component the preset is in keeps their count at +0x304 and pointers to their
+// definitions at +0x308, a definition its item hash at +0x20 (as the game's _GET_MOD_ITEMS_ON_VEHICLE, 0x4AB04A0, reads them).
+int askList(uint64_t comp, uint32_t* out, int max) {
+    __try {
+        const uint32_t n = *reinterpret_cast<const uint32_t*>(comp + 0x304);
+        const uint64_t* defs = *reinterpret_cast<const uint64_t* const*>(comp + 0x308);
+        if (n > static_cast<uint32_t>(max) || (n && reinterpret_cast<uint64_t>(defs) < 0x10000)) return -1;
+        for (uint32_t i = 0; i < n; ++i) out[i] = defs[i] < 0x10000 ? 0 : *reinterpret_cast<const uint32_t*>(defs[i] + 0x20);
+        return static_cast<int>(n);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+bool readList(Vehicle v, std::vector<uint32_t>& out) {
+    out.clear();
+    uintptr_t object = 0;
+    uint32_t id = 0;
+    if (g_fit != 1 || !vehicleObject(v, object, id)) return false;
+    const uint64_t comp = lookComp(id);
+    if (comp < 0x10000) return false;
+    uint32_t raw[512];
+    const int n = askList(comp, raw, 512);
+    if (n <= 0) return false;
+    out.assign(raw, raw + n);
+    vehparts::tidy(out);
+    return !out.empty();
+}
+bool dropMod(Vehicle v, uint32_t item) {
+    __try {
+        vh::invoke<void>(kRemoveModItem, v, static_cast<uint64_t>(item));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Its owner's parts on the vehicle here: what it lacks is fitted (a slot's old part goes with that), what is left over
+// comes off, once a second until the list is its owner's, 5 times at most. True: it did something, or has more to do.
+bool fitList(uint16_t net, Known& k, Vehicle v, uint64_t now) {
+    if (g_fit != 1 || k.list.empty()) return false;
+    const uint32_t want = vehparts::sum(k.list);
+    if (!(k.fitOn == v) || k.fitSum != want) {
+        k.fitOn = v;
+        k.fitSum = want;
+        k.fitTries = 0;
+        k.fitAt = 0;
+        k.fitDone = false;
+    }
+    if (k.fitDone) return false;
+    if (k.fitAt && now - k.fitAt < 1000) return true;
+    std::vector<uint32_t> have;
+    if (!readList(v, have)) return true;  // not put together yet
+    vehparts::Diff d = vehparts::diff(have, k.list);
+    d.drop.erase(std::remove_if(d.drop.begin(), d.drop.end(),
+                                [](uint32_t p) { return std::find(std::begin(kSirenParts), std::end(kSirenParts), p) != std::end(kSirenParts); }),
+                 d.drop.end());
+    if (d.none() || k.fitTries >= 5) {
+        k.fitDone = true;
+        if (d.none()) logf("veh fit: vehicle %u has all %zu parts of its owner's (after %d tries)", net, k.list.size(), k.fitTries);
+        else
+            logf("veh fit: vehicle %u: %zu of %zu parts not on and %zu left over after %d tries (first %08X / %08X)", net, d.add.size(), k.list.size(),
+                 d.drop.size(), k.fitTries, d.add.empty() ? 0 : d.add[0], d.drop.empty() ? 0 : d.drop[0]);
+        return false;
+    }
+    ++k.fitTries;
+    k.fitAt = now;
+    LARGE_INTEGER t0, t1, hz;
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&t0);
+    bool ok = true;
+    for (uint32_t p : d.add) ok = ok && fitMod(v, p);
+    const size_t adds = d.add.size();
+    if (ok && readList(v, have)) {
+        d = vehparts::diff(have, k.list);
+        for (uint32_t p : d.drop)
+            if (std::find(std::begin(kSirenParts), std::end(kSirenParts), p) == std::end(kSirenParts)) ok = ok && dropMod(v, p);
+    }
+    QueryPerformanceCounter(&t1);
+    logf("veh fit: vehicle %u: fitted %zu, took off %zu, of its owner's %zu (try %d, %.1f ms)", net, adds, d.drop.size(), k.list.size(), k.fitTries,
+         1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(hz.QuadPart));
+    if (!ok) {
+        g_fit = 0;
+        logf("veh fit: off: fitting a part failed (guarded)");
+    }
+    return true;
+}
+
+// The parts of a vehicle of ours, told when they change.
+void sendList(uint16_t net, Known& k, Vehicle v, bool handed, uint64_t now) {
+    if (g_fit != 1 || now - k.listAt < 1000) return;
+    k.listAt = now;
+    // Handed to us before our copy had its maker's parts: those first. Until then ours are not the car's.
+    if (handed && !k.list.empty() && fitList(net, k, v, now)) return;
+    std::vector<uint32_t> have;
+    if (!readList(v, have)) return;
+    const uint32_t s = vehparts::sum(have);
+    const bool steady = s == k.listRead;
+    k.listRead = s;
+    if (!steady) return;
+    if (handed && !k.listBase) k.listBase = s;       // as we got it: its maker told the rest, or could not
+    if (handed ? s == k.listBase : have == k.list) return;
+    const auto chunks = vehparts::chunks(have);
+    if (chunks.empty()) return;
+    k.list = have;
+    k.listBase = s;
+    ++k.listVersion;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        Item it;
+        it.kind = ITEM_NODE;
+        it.net = net;
+        it.node = static_cast<uint8_t>(vehparts::NODE_VEHPARTS + i);
+        it.version = k.listVersion;
+        it.data = chunks[i];
+        g_relSend.push(it);
+    }
+    logf("veh fit: ours (vehicle %u): %zu parts sent", net, have.size());
 }
 
 // car_probe=1 (tests): what the game says of a car's look: its preset, paint, siren parts and the list of its fitted parts
@@ -693,6 +831,16 @@ void onNode(uint16_t net, uint16_t version, const std::vector<uint8_t>& d) {
     k.any = true;
 }
 
+void onList(uint16_t net, uint8_t node, uint16_t version, const std::vector<uint8_t>& d) {
+    Known& k = g_known[net];
+    k.listVersion = version;
+    std::vector<uint32_t> all;
+    if (!k.inbox.take(node - vehparts::NODE_VEHPARTS, d, all) || all == k.list) return;
+    k.list = std::move(all);
+    k.listBase = 0;
+    logf("veh fit: vehicle %u: its owner's %zu parts are here", net, k.list.size());
+}
+
 void send(uint16_t net, Known& k, const vehstate::State& st) {
     k.st = st;
     k.any = true;
@@ -718,6 +866,7 @@ void ours(Ped me, uint64_t now) {
         float dx = c.x - at.x, dy = c.y - at.y, dz = c.z - at.z;
         if (dx * dx + dy * dy + dz * dz > 300.f * 300.f && !PED::IS_PED_IN_VEHICLE(me, mv.veh, FALSE, FALSE, FALSE)) continue;
         Known& k = g_known[mv.net];
+        sendList(mv.net, k, mv.veh, mv.handed, now);
         vehstate::State st = k.st;  // what a part that is off or unreadable keeps
         uint32_t preset = 0;
         // A car handed to us keeps the preset it came with: our copy of it may not have taken it.
@@ -761,19 +910,25 @@ void ours(Ped me, uint64_t now) {
 }
 
 // The preset on a copy: from 1.5 s after it was made, at most 3 tries 2 s apart.
-void dress(uint16_t net, Copy& c, uint32_t want, uint64_t now) {
+// With its parts list known (`listed`) one try does: a preset this game knows is on at once, and any other look is in the list.
+void dress(uint16_t net, Copy& c, uint32_t want, bool listed, uint64_t now) {
     if (!want || now - c.since < 1500) return;
     if (c.preset != want) {
         c.preset = want;
         c.tries = 0;
         c.said = false;
     }
-    if (c.said || (c.tries && now - c.triedAt < 2000)) return;
+    if (c.said || (c.tries && now - c.triedAt < (listed ? 400u : 2000u))) return;
     uint32_t have = 0;
     if (!readPreset(c.v, have)) return;
     if (have == want) {
         if (c.tries) logf("veh look: vehicle %u: preset 0x%08X applied (try %d)", net, want, c.tries);
         c.said = true;
+        return;
+    }
+    if (listed && c.tries) {
+        c.said = true;
+        logf("veh look: vehicle %u: preset 0x%08X is not one this game has: its parts one by one", net, want);
         return;
     }
     if (c.tries >= 3) {
@@ -991,7 +1146,16 @@ void copies(Ped me, uint64_t now) {
         if (!c.baseKnown && now - c.since >= 1500 && now >= c.baseAt)
             c.baseKnown = readParts(c.v, c.base, k != g_known.end() ? k->second.st.parts[vehstate::kWindows] : 0);
         if (k == g_known.end() || !k->second.any) continue;
-        if (g_look == 1) dress(net, c, k->second.st.preset, now);
+        const bool listed = g_fit == 1 && !k->second.list.empty();
+        if (g_look == 1) dress(net, c, k->second.st.preset, listed, now);
+        if (listed && now - c.since >= 1500 && (c.said || !k->second.st.preset)) {
+            const uint64_t before = k->second.fitAt;
+            fitList(net, k->second, c.v, now);
+            if (k->second.fitAt != before) {  // new parts are whole: what was broken goes on again after them
+                c.haveRead = false;
+                c.partsAfter = now + 500;
+            }
+        }
         const vehstate::State& st = k->second.st;
         if (g_paint == 1 && now - c.since >= 1500 && (st.paintPri || st.paintSec)) {
             uint32_t pri = 0, sec = 0;

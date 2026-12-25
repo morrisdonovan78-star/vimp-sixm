@@ -82,6 +82,7 @@
 #include "bike.h"
 #include "pads.h"
 #include "vehstate.h"
+#include "vehparts.h"
 #include "pushask.h"
 #include "arm.h"
 #include "gear.h"
@@ -280,6 +281,7 @@ struct Settings {
     bool vehBurnout = true;                  // veh_burnout=0: a copy does not burn out
     bool carProbe = false;                   // car_probe=1 (tests): each car we share is logged once with all of its look
     bool vehPaint = true;                    // veh_paint=0: custom paint item hashes are not synced (Kerosene)
+    bool vehFit = true;                      // veh_fit=0: a car's fitted parts are not sent nor put on copies, only its preset
     // The weapon in a copy's hand (weaponsync.h).
     // What a player carries and does with their hands (gear.h, gearsync.h); off until tested in game.
     bool bodyWeapons = true;                 // body_weapons=0 (with loadout_sync): carried weapons not shown on the body
@@ -569,6 +571,7 @@ void beforeDelete(Vehicle v);
 }
 namespace vsync {  // vehsync.h
 void onNode(uint16_t net, uint16_t version, const std::vector<uint8_t>& d);
+void onList(uint16_t net, uint8_t node, uint16_t version, const std::vector<uint8_t>& d);
 void forget(uint16_t net);
 void reset();
 }
@@ -1191,6 +1194,7 @@ void loadSettings() {
     g_cfg.vehBurnout = iniString("veh_burnout", "1") != "0";
     g_cfg.vehLights = iniString("veh_lights", "1") != "0";
     g_cfg.vehPaint = iniString("veh_paint", "1") != "0";
+    g_cfg.vehFit = iniString("veh_fit", "1") != "0";
     g_cfg.carProbe = iniString("car_probe", "0") == "1";
     g_cfg.gymSync = iniString("gym_sync", "0") == "1";
     g_cfg.bodyWeapons = iniString("body_weapons", "1") != "0";
@@ -2372,7 +2376,10 @@ constexpr uint64_t RECLAIM_MS = 4000;
 
 void claimAnew(uint16_t local) {
     // A new entity, never handed over: the epoch of the one before is not its own (the server drops poses with it).
-    if (auto it = g_myVehicles.find(local); it != g_myVehicles.end()) it->second.epoch = 0;
+    if (auto it = g_myVehicles.find(local); it != g_myVehicles.end()) {
+        it->second.epoch = 0;
+        it->second.handed = false;  // its maker now: how it looks here is how it is
+    }
     Item c;
     c.kind = ITEM_CLAIM;
     c.local = local;
@@ -2983,6 +2990,10 @@ void onItem(const Item& it, uint64_t now) {
     case ITEM_NODE: {
         if (it.node == vehstate::NODE_VEHSTATE) {
             vsync::onNode(it.net, it.version, it.data);
+            break;
+        }
+        if (vehparts::isNode(it.node)) {
+            vsync::onList(it.net, it.node, it.version, it.data);
             break;
         }
         if (outfit::isNode(it.node)) {
