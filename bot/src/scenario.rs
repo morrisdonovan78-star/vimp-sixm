@@ -33,6 +33,11 @@ pub struct Scenario {
     /// Its car comes this many ms after it was driven, as over the internet.
     pub lag: u32,
     pub bail: bool,
+    pub lean: bool,
+    /// With lean: how much higher than a car its middle is (a bike's: lower).
+    pub up: f32,
+    /// With lean: the lean (rad) at which his stick is all the way over; 100: he does not steer.
+    pub stick: f32,
     /// Each datagram takes up to this many ms more, each another; and this share of them (percent) is lost.
     pub jitter: u32,
     pub loss: u32,
@@ -287,6 +292,7 @@ pub fn run(s: Scenario) -> i32 {
     let mut stood = Vec::new();
     let mut stood_at = 0;
     let mut truth = String::new();
+    let mut steer_at = 0;
     let ground: Vec<[f32; 4]> = s.ground.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map_or(Vec::new(), |x| {
         x.lines().filter_map(|l| { let v: Vec<f32> = l.split(',').filter_map(|n| n.trim().parse().ok()).collect(); v.try_into().ok() }).collect()
     });
@@ -301,6 +307,21 @@ pub fn run(s: Scenario) -> i32 {
             p.pos[2] = a[1] + (b[1] - a[1]) * f;
             p.vel[2] = if b[0] > a[0] && f < 1.0 { (b[1] - a[1]) / (b[0] - a[0]) * 1000.0 } else { 0.0 };
             p.rot = [a[2] + (b[2] - a[2]) * f, a[3] + (b[3] - a[3]) * f];
+        }
+        if s.lean {
+            // A bike: it leans into its bend, and says how fast it turns, as a real one's rider does.
+            let turn = |t: f32| {
+                let (a, b) = (drive_pose_at(c, &s.path, (t - 0.4).max(0.0), s.speed), drive_pose_at(c, &s.path, t + 0.4, s.speed));
+                let d = b.heading - a.heading;
+                d.sin().atan2(d.cos()) / 0.8
+            };
+            let lean = |t: f32| {
+                let q = drive_pose_at(c, &s.path, t.max(0.0), s.speed);
+                -(q.vel[0].hypot(q.vel[1]) * turn(t) / 9.81).atan()
+            };
+            p.rot[1] = lean(t);
+            p.pos[2] += s.up - 0.47 * (1.0 - lean(t).cos());
+            p.spin = Some([0.0, (lean(t + 0.05) - lean(t - 0.05)) / 0.1, turn(t)]);
         }
         if s.path == "echo" {
             // The player's own car again, 0.7 s behind in its tracks: real driving over real ground (5 m beside it while it stands).
@@ -331,6 +352,11 @@ pub fn run(s: Scenario) -> i32 {
             use std::fmt::Write;
             let v = p.vel[0] * -p.heading.sin() + p.vel[1] * p.heading.cos();
             let _ = writeln!(truth, "{},{:.3},{:.3},{:.4},{:.2}", (t * 1000.0) as u64, p.pos[0], p.pos[1], p.heading, v);
+        }
+        if s.lean && now >= steer_at {
+            // His stick: over as far as he leans (left negative), and on the gas.
+            steer_at = now + 100;
+            cl.set_node(car, vimp_proto::NODE_CONTROLS, vimp_proto::controls(p.rot[1] / s.stick, 0.5, 0.0, 0.0));
         }
         cl.send_vehicle_move(car, p, now - s.lag as u64);
         cl.send_move(me, Pose { flags: F_VEHICLE, rot: [0.0; 2], ..p }, now - s.lag as u64);

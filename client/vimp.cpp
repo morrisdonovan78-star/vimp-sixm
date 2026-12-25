@@ -79,6 +79,7 @@
 #include "oneworld.h"
 #include "headcheck.h"
 #include "ride.h"
+#include "bike.h"
 #include "pads.h"
 #include "vehstate.h"
 #include "pushask.h"
@@ -1594,6 +1595,11 @@ struct Remote {
     float carRideH = 0.0f;                // observed height above ground when resting on all wheels (driveVehicle)
     float carPrevYaw = 0;                 // its copy's heading last frame (the spin's measure)
     bool carHaveYaw = false;
+    int carBike = -1;                     // its model is a two-wheeler (-1 not asked)
+    float carPrevRoll = 0, bikePrevYaw = 0, carYawRate = 0;  // bike.h: its lean and turn last frame
+    bool carLeanHeld = false;
+    interp::BikeHold bikeHold;
+    Ped bikeRider{};                      // told that nothing here knocks it off
     uint64_t carAirSince = 0;             // car_air: off its wheels since (0: on them)
     int carBoat = -1;                     // car_air: its model is a boat (-1 not asked)
     int carAirN = 0;                      // frames its height followed its pose (for the log)
@@ -4955,6 +4961,15 @@ bool carPlaceFree(uint16_t id, const Remote& rm, const float at[3]) {
     return true;
 }
 
+int g_bikeMode = 2;  // dev "bike": 1 written into its lean, 2 rolled into it
+static bool applyTurnImpulse(Vehicle car, float amount);
+uint64_t modelKeyOf(Entity ent);
+bool bikeModel(uint64_t key) {
+    static const bool have = nativeExists(0xDEDA33888CCE42E0ull) != FALSE;  // IS_THIS_MODEL_A_BIKE: bicycles too
+    if (!have || !key) return false;
+    __try { return vh::invoke<BOOL>(0xDEDA33888CCE42E0ull, key) != FALSE; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 constexpr float kCreep = 0.1f;  // m/s: a car at its driver slower than this stands
 void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (!ENTITY::DOES_ENTITY_EXIST(rm.ped)) {
@@ -5013,7 +5028,19 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
     if (wheels && curAgl >= 0.20f && curAgl <= 1.5f) {
         rm.carRideH = rm.carRideH > 0.0f ? rm.carRideH * 0.9f + curAgl * 0.1f : curAgl;
     }
-    if (rm.carBoat < 0) rm.carBoat = vh::invoke<BOOL>(0xA48BC4EA86630383ull, static_cast<uint32_t>(modelOf(rm.ped))) ? 1 : 0;  // IS_THIS_MODEL_A_BOAT
+    if (rm.carBoat < 0) {
+        rm.carBoat = vh::invoke<BOOL>(0xA48BC4EA86630383ull, static_cast<uint32_t>(modelOf(rm.ped))) ? 1 : 0;  // IS_THIS_MODEL_A_BOAT
+        rm.carBike = rm.carBoat != 1 && bikeModel(modelKeyOf(rm.ped)) ? 1 : 0;
+        rm.bikeRider = Ped{};
+    }
+    // Only its player falls off a bike, in their own game: here a bump threw the copy off again and again.
+    if (rm.carBike == 1) {
+        const Ped rider = pedInSeat(rm.ped, -1);
+        if (rider.valid() && rider != rm.bikeRider && rider != PLAYER::PLAYER_PED_ID()) {
+            PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(rider, 1);
+            rm.bikeRider = rider;
+        }
+    }
     bool isBoat = rm.carBoat == 1;
     // Near ground and not rising/falling steeply: keep wheels on our terrain rather than snapping into it or
     // driving suspension downward into bump-stops.
@@ -5121,7 +5148,72 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         rideAt = now;
         rideCar = vh::invoke<Entity>(0xE5D157829F6B52FEull, PLAYER::PLAYER_PED_ID(), FALSE);  // GET_VEHICLE_PED_IS_USING
     }
-    const bool riding = rideCar.valid() && rideCar == rm.ped && !resting && !snap && poseSpeed > 0.3f;
+    // A bike on its wheels under its rider: bike.h.
+    const int age = tdiff(shownAt, rm.samples.back().first);
+    const uint64_t frame = rm.carPrevT && now > rm.carPrevT ? now - rm.carPrevT : 0;
+    const float assist = rm.carBike == 1 ? interp::bikeAssist(age, g_cfg.carPredictMs, errH, wheels) : 0.0f;
+    const bool bikeSteady = rm.carBike == 1 && grounded && !snap && !stuck && !rm.glide.on && !resting && !rm.localClock && p.hasSpin && frame &&
+                            frame <= 100 && poseHoriz > 0.6f && std::fabs(dz) < (wheels ? 1.2f : 0.55f) && std::fabs(p.vel[2]) < 3.5f &&
+                            std::fabs(p.rot[0]) < 0.65f && std::fabs(rRot.x) < 0.65f && std::fabs(p.rot[1]) < 1.0f && std::fabs(rRot.y) < 1.05f;
+    const bool bikeRides = bikeSteady && assist > 0.0f;
+    const bool bikeCoasts = bikeSteady && wheels && errH < 2.4f && g_cfg.carPredictMs > 0 && age >= std::min(g_cfg.carPredictMs, 300);
+    const bool bikeOn = bikeRides || bikeCoasts;
+    const bool bikeSteers = bikeRides && wheels && errH < 1.0f && std::fabs(dz) < 0.4f;
+    const bool bikeAbove = bikeSteady && !wheels && dz < -0.06f && (p.vel[2] < 0.6f || interp::bikeExtraRise(ownVel.z, p.vel[2]));
+    // Never both in one frame: a push given with its angles is lost, and the springs win.
+    const bool swings = bikeRides && rm.bikeHold.swings(p.rot[1], rRot.y, rm.carPrevRoll, now);
+    if (bikeRides && !swings && g_bikeMode == 2 && std::fabs(p.rot[0]) < 0.2f && (wheels || std::fabs(dz) < 0.25f)) {
+        // Its springs stand it up 7 degrees between one frame and the next. Put back into its lean every frame it trembled;
+        // given the roll that makes up for them, it lies in it by itself (interp::BikeHold).
+        const float dt = static_cast<float>(frame) / 1000.0f;
+        const float want = interp::bikeTilt(p.rot[1], p.spin[1], age);
+        const float yaw = interp::bikeYaw(p.heading, rRot.x, rRot.y);
+        const float roll = rm.bikeHold.lean(want, rRot.y, p.spin[1], dt, wheels);
+        const float turn = rm.bikeHold.head(yaw, rRot.z, p.spin[2], dt);
+        const float s = std::sin(p.heading), c = std::cos(p.heading);
+        vh::invoke<void>(0x6C024422F1CAC1EAull, rm.ped, vec(-s * roll, c * roll, turn));  // SET_ENTITY_ANGULAR_VELOCITY
+        rm.carYawRate = 0.0f;
+        rotOff = false;
+    } else if (bikeOn) {
+        rm.bikeHold.roll = rm.bikeHold.turn = 0.0f;
+        if (bikeRides) {
+            p.rot[0] = interp::bikeTilt(p.rot[0], p.spin[0], age);
+            p.rot[1] = interp::bikeTilt(p.rot[1], p.spin[1], age);
+        }
+        const bool tilt = bikeRides && std::fabs(p.rot[0]) > 0.07f && std::fabs(p.rot[0] - rRot.x) > 0.06f;
+        float yaw = interp::bikeYaw(p.heading, rRot.x, rRot.y);  // the heading at the tilt it has
+        std::optional<float> impulse;
+        if (bikeSteers && rm.carHaveYaw) {
+            float turn = p.spin[2];
+            if (interp::inBend(turn)) {  // the driver sends its heading's rate: the same in Euler Z
+                constexpr float dt = 0.03f;
+                const float prior = interp::bikeYaw(p.heading - turn * dt, p.rot[0] - p.spin[0] * dt, p.rot[1] - p.spin[1] * dt);
+                turn = std::remainder(interp::bikeYaw(p.heading, p.rot[0], p.rot[1]) - prior, interp::kTwoPi) / dt;
+            }
+            impulse = interp::turnImpulse(rRot.z, rm.bikePrevYaw, yaw, turn, frame, rm.carYawRate, true);
+            if (impulse && assist < 1.0f) {
+                if (std::fabs(std::remainder(yaw - rRot.z, interp::kTwoPi)) > (2.0f / 57.29578f) * (1.0f + 3.0f * assist)) impulse.reset();
+                else *impulse *= assist;
+            }
+        } else rm.carYawRate = 0.0f;
+        const float tiltRate = rm.carLeanHeld ? interp::bikeTiltRate(p.spin[1]) : 0.0035f;
+        const bool compressed = wheels && interp::bikeCompressed(dz, rRot.y - p.rot[1], rRot.z - yaw);
+        const float bank = interp::bikeBank(rRot.y, rm.carPrevRoll, p.rot[1], frame, assist, tiltRate, compressed);
+        const bool lean = std::fabs(bank - rRot.y) > 0.015f;
+        const bool bounce = bikeAbove && ownVel.z > 1.5f && curAgl > rm.carRideH && rm.carRideH > 0.0f;
+        const bool yawOff = std::fabs(std::remainder(rRot.z - yaw, interp::kTwoPi)) > 2.0f / 57.29578f;
+        rm.carLeanHeld = bikeRides && compressed;
+        if ((tilt || lean || !bikeSteers || !impulse || !applyTurnImpulse(rm.ped, *impulse)) && (bounce || tilt || lean || (yawOff && !compressed))) {
+            rm.carYawRate = 0.0f;
+            float pitch = rRot.x;
+            if (bikeRides) pitch = interp::bikeBlend(rRot.x, interp::bikePitch(rRot.x, p.rot[0], p.spin[0], frame), assist);
+            if (pitch != rRot.x || bank != rRot.y) yaw = interp::bikeYaw(p.heading, pitch, bank);
+            vh::invoke<void>(0x0121BBE16337CEB2ull, rm.ped, vec(pitch, bank, yaw), 2, TRUE);  // SET_ENTITY_ROTATION
+            ++rm.car.rotSet;
+        }
+        rotOff = false;
+    }
+    const bool riding = !bikeOn && rideCar.valid() && rideCar == rm.ped && !resting && !snap && poseSpeed > 0.3f;
     if (riding && g_rideMode == 2 && grounded && std::fabs(std::remainder(p.heading - ENTITY::GET_ENTITY_HEADING(rm.ped), 6.2831853f)) < ride::kJump) {
         // On its wheels: its springs and our ground tilt it, we turn it.
         rideSpin = true;
@@ -5180,7 +5272,9 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         }
     }
     if (!snap) {
-        float pull = now < rm.hitUntil ? std::max(g_cfg.carPull, blend::kHitPull) : g_cfg.carPull, cx = dx * pull, cy = dy * pull, c = std::sqrt(cx * cx + cy * cy);
+        float pull = now < rm.hitUntil ? std::max(g_cfg.carPull, blend::kHitPull) : g_cfg.carPull;
+        if (bikeSteers && poseHoriz > 2.0f) pull = interp::bendPull(pull, errH, p.spin[2], frame, age, rm.controls.brake > 0.05f, 150);
+        float cx = dx * pull, cy = dy * pull, c = std::sqrt(cx * cx + cy * cy);
         if (c > 12.f) { cx *= 12.f / c; cy *= 12.f / c; }
         vx += cx;
         vy += cy;
@@ -5194,12 +5288,17 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
             vz = ownZ;
             // Slow, a push against its wheels lifts it, and its own rise given back every frame made that a hop.
             if (poseSpeed < 2.0f) vz = std::min(vz, std::max(p.vel[2], 0.0f) + 0.05f);
+            if (bikeSteady && !wheels) {
+                vz = interp::bikeFall(vz, cur.z - rm.carPrevZ, dtReal);
+                if (bikeAbove) vz = std::min(vz, std::max(p.vel[2], 0.0f));  // a bounce here does not carry it off its driver's height
+            }
             // Safety: if somehow pushed well below resting clearance while pose is higher, gently lift out only.
             float tooLow = rm.carRideH > 0.0f ? rm.carRideH * 0.6f : 0.18f;
             if (curAgl >= 0.0f && curAgl < tooLow && dz > 0.15f) vz = std::max(vz, std::min(dz * 2.0f, 1.5f));
             // Allow optional car_lift upward only if configured above 0 and wheels are on ground below a higher pose
             // (never drive vz downward into pavement).
             if (g_cfg.carLift > 0.0f && wheels && dz > 0.15f && dz <= 1.0f) vz += std::clamp(dz * g_cfg.carLift, 0.0f, 1.0f);
+            if (bikeRides && age < 100 && !wheels) vz = interp::bikeRise(vz, p.rot[0], dz, p.vel[2]);
         } else {
             if (!rm.carAirSince) rm.carAirSince = now;
             if (isBoat || (rm.carAirSince && now - rm.carAirSince > 500)) {
@@ -5255,6 +5354,11 @@ void driveVehicle(uint16_t id, Remote& rm, uint64_t now) {
         if (rm.carHaveYaw && p.hasSpin) rm.car.yawShown += std::remainder(yawNow - rm.carPrevYaw, 6.2831853f);
         rm.carPrevYaw = yawNow;
         rm.carHaveYaw = true;
+        if (rm.carBike == 1) {
+            const Vector3 rb = vh::invoke<Vector3>(0x3CD34B701F635079ull, rm.ped, 2);  // GET_ENTITY_ROTATION, as left this frame
+            rm.carPrevRoll = rb.y;
+            rm.bikePrevYaw = rb.z;
+        }
     }
     rm.carPrevZ = cur.z;
     rm.carPrevT = now;
@@ -5892,6 +5996,23 @@ bool g_aimGapLog = false;  // devcmd.h: gapLog
 #include "aimsync.h"
 #include "stance.h"
 #include "combatsync.h"
+
+// Turned without a net push: the same push to either side, before and behind its middle (VI-MP 22270183).
+static bool applyTurnImpulse(Vehicle car, float amount) {
+    static int available = -1;
+    if (available < 0) available = nativeExists(csync::kApplyForce) ? 1 : 0;
+    if (!available) return false;
+    if (amount == 0.0f) return true;
+    __try {
+        vh::invoke<void>(csync::kApplyForce, car, 1, vec(-amount, 0, 0), vec(0, 1.4f, 0), 0, FALSE, TRUE, TRUE, FALSE, TRUE);
+        vh::invoke<void>(csync::kApplyForce, car, 1, vec(amount, 0, 0), vec(0, -1.4f, 0), 0, FALSE, TRUE, TRUE, FALSE, TRUE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        available = 0;
+        logf("car: APPLY_FORCE_TO_ENTITY faulted (guarded): turned by its angles alone");
+        return false;
+    }
+}
 #include "blipnames.h"
 #include "moverate.h"
 #include "blips.h"

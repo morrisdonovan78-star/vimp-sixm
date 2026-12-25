@@ -3,6 +3,7 @@
 // neighbours, straight and on the curve, and compared with where it really was. The curve must not be worse.
 //   interp_test [testdata/rec-larp1.csv]
 #include "interp.h"
+#include "bike.h"
 
 #include <algorithm>
 #include <cmath>
@@ -177,7 +178,26 @@ static SimResult simulate(int lat, int jit, int way) {
     return r;
 }
 
+static void bikeHolds() {
+    // A copy whose springs stand it up as the game's do is brought into a lean and kept there, without shaking.
+    interp::BikeHold h;
+    const float dt = 0.03f, want = -0.58f;
+    float roll = -0.45f, worst = 0.0f;
+    for (int i = 0; i < 200; ++i) {
+        roll += (h.lean(want, roll, 0.0f, dt, true) - roll * interp::kStandUp * dt * 0.8f) * dt;
+        if (i > 60) worst = std::max(worst, std::fabs(roll - want));
+    }
+    check(worst < 0.02f, "a bike is held in its lean");
+    check(!h.swings(want, want + 0.05f, want, 1000), "near its lean it is held");
+    check(h.swings(want, want + 0.5f, want + 0.5f, 1030), "far from it, it is leaned over by its angles");
+    check(h.swings(want, want + 0.1f, want + 0.3f, 1060), "until the lean given is its driver's");
+    check(!h.swings(want, want + 0.1f, want + 0.05f, 1090), "then it is held again");
+    check(!h.swings(want, want + 0.25f, want, 2000) && h.swings(want, want + 0.25f, want, 2300), "a quarter second off is far too");
+    check(std::fabs(h.lean(1.0f, -1.0f, 9.0f, 0.001f, true)) <= 12.0f && std::fabs(h.head(3.1f, -3.1f, 0.0f, 0.03f)) < 1.5f, "bounded, and the short way round");
+}
+
 int main(int argc, char** argv) {
+    bikeHolds();
     // The ends and a straight, steady move: the curve is the line.
     {
         float p0[3] = {0, 0, 0}, p1[3] = {1, 0, 0}, v[3] = {10, 0, 0}, pos[3], vel[3];

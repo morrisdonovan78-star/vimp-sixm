@@ -209,6 +209,21 @@ inline void step(Ped me, uint64_t now) {
     else if (w == "objs") objs(me, a);
     else if (w == "every") every(me, a);
     else if (w == "cues") cues(me);
+    else if (w == "bikes") {  // the two-wheelers among all the models the game knows
+        int cars = 0, bikes = 0, known = 0;
+        for (uint32_t i = 0; i < 1000000; ++i) {
+            const uint64_t mi = modelInfoOf(i);
+            uint64_t key = 0;
+            uint32_t nh = 0;
+            if (!plausiblePtr(mi) || !readU64(mi + 0x60, key) || !readU32(mi + 0x68, nh) || !key) continue;
+            ++known;
+            if (!vh::invoke<BOOL>(0xD21824F5CAB09D98ull, key)) continue;  // IS_MODEL_A_VEHICLE
+            ++cars;
+            if (!vh::invoke<BOOL>(0xDEDA33888CCE42E0ull, key)) continue;  // IS_THIS_MODEL_A_BIKE
+            if (++bikes <= 60) logf("dev: bike %u: model 0x%016llX name %08X", i, (unsigned long long)key, nh);
+        }
+        logf("dev: %d models, %d vehicles, %d bikes", known, cars, bikes);
+    }
     else if (w == "wmodel") {
         unsigned h = 0;
         std::sscanf(line.c_str(), "%*s %x", &h);
@@ -220,6 +235,7 @@ inline void step(Ped me, uint64_t now) {
         g_anim.until = now + 3000;
     }
     else if (w == "pull") g_cfg.carPull = a / 10.0f;
+    else if (w == "bike") g_bikeMode = static_cast<int>(a);
     else if (w == "accel") g_cfg.carAccel = a != 0;
     else if (w == "ride") g_rideMode = static_cast<int>(a);  // 0 as released, 1 angles and height, 2 turned on its springs
     else if (w == "stick") g_aimSteer = a != 0, g_aimGapLog = true;
