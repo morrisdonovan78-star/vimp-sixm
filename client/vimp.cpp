@@ -143,6 +143,7 @@ struct Settings {
     // carPull times its gap a second (capped at 12 m/s). Fixed, no vimp.ini key: 15 m covers a car at 200 km/h a
     // quarter of a second late without a jump, yet never leaves one far off for long (6 m and 3 until 0.3.3).
     float carSnap = 15.0f;
+    bool gymSync = false;  // gym_sync: workout.h is not finished (the bench does not line up): off until it is
     bool carAccel = true;   // its driver's speeding up and braking carried on (interp::forwardAccel)
     float carPull = 4.0f;  // VI-MP e1e24ccc: 2 left a car behind on a slow line
     // vimp_car_predict_ms (server): a remote car is drawn in the present, at most this far past its newest pose (carTime)
@@ -1191,6 +1192,7 @@ void loadSettings() {
     g_cfg.vehLights = iniString("veh_lights", "1") != "0";
     g_cfg.vehPaint = iniString("veh_paint", "1") != "0";
     g_cfg.carProbe = iniString("car_probe", "0") == "1";
+    g_cfg.gymSync = iniString("gym_sync", "0") == "1";
     g_cfg.bodyWeapons = iniString("body_weapons", "1") != "0";
     g_cfg.lookSync = iniString("look_sync", "1") != "0";
     g_cfg.pointKey = keyByName(iniString("point_key", "B"));

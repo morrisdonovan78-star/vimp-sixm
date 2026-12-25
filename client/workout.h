@@ -65,7 +65,7 @@ int clipOf(Ped me, int kind, bool starts) {
 
 void ours(Ped me, uint64_t now) {
     static uint64_t next = 0;
-    if (now < next || g_myId < 0) return;
+    if (!g_cfg.gymSync || now < next || g_myId < 0) return;
     next = now + (g_own.at.kind ? 45 : 150);
     const bool was = g_own.at.kind != 0;
     workoutmath::Body b;
@@ -86,7 +86,7 @@ void ours(Ped me, uint64_t now) {
 
 void onNode(uint16_t from, const std::vector<uint8_t>& d) {
     Shown s;
-    if (!workoutmath::read(d, s)) return;
+    if (!g_cfg.gymSync || !workoutmath::read(d, s)) return;
     Theirs& t = g_theirs[from];
     if (s.kind && !t.want.kind && ++g_seen <= 10) logf("workout: player %u begins (%d)", from, s.kind);
     t.want = s;
