@@ -526,6 +526,7 @@ fn scenario_args() -> Option<scenario::Scenario> {
         loss: 0,
         truth: None,
         ground: None,
+        bail: false,
     };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -539,6 +540,7 @@ fn scenario_args() -> Option<scenario::Scenario> {
             "--speed" => s.speed = v.parse().unwrap_or_else(|_| usage()),
             "--drive" => s.drive_s = v.parse().unwrap_or_else(|_| usage()),
             "--wait" => s.wait_s = v.parse().unwrap_or_else(|_| usage()),
+            "--bail" => s.bail = v == "1",
             "--lag" => s.lag = v.parse().unwrap_or_else(|_| usage()),
             "--jitter" => s.jitter = v.parse().unwrap_or_else(|_| usage()),
             "--loss" => s.loss = v.parse().unwrap_or_else(|_| usage()),

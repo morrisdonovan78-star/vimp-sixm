@@ -32,6 +32,7 @@ pub struct Scenario {
     pub wait_s: u64,
     /// Its car comes this many ms after it was driven, as over the internet.
     pub lag: u32,
+    pub bail: bool,
     /// Each datagram takes up to this many ms more, each another; and this share of them (percent) is lost.
     pub jitter: u32,
     pub loss: u32,
@@ -352,6 +353,45 @@ pub fn run(s: Scenario) -> i32 {
         }
         let _ = net.sock.send_to(&cl.bye(), s.server);
         say(format!("car {car} taken away, bye"));
+        return 0;
+    }
+    if s.bail {
+        // It jumps out at speed: tumbles to a stop beside its car's way, lies, gets up and walks off; the car rolls on.
+        let p0 = drive_pose_at(c, &s.path, s.drive_s as f32, s.speed);
+        let v = p0.vel[0].hypot(p0.vel[1]);
+        let (f, l) = ([-p0.heading.sin(), p0.heading.cos()], [-p0.heading.cos(), -p0.heading.sin()]);
+        let now = ms();
+        cl.event(me, EVENT_LEAVE_VEHICLE, vehicle(car, -1), now);
+        cl.set_node(me, NODE_VEHICLE, vehicle(0, 0));
+        cl.request_seat(car, -1, false);
+        cl.set_node(me, vimp_proto::NODE_MOTION, vimp_proto::motion(vimp_proto::MOTION_RAGDOLL, 0, 0, 0));
+        say(format!("BAIL at {v:.1} m/s"));
+        let (t0, slide) = (ms(), 1.3f32);
+        let mut up = false;
+        while !until(11, t0, ms()) {
+            let now = ms();
+            let t = (now - t0) as f32 / 1000.0;
+            let k = t.min(slide);
+            let run = v * 0.8 * (k - k * k / (2.0 * slide));
+            let walk = (t - 5.5).max(0.0) * 1.4;
+            let at = [p0.pos[0] + f[0] * run + l[0] * (1.6 + walk), p0.pos[1] + f[1] * run + l[1] * (1.6 + walk), p0.pos[2]];
+            let g = v * 0.8 * (1.0 - k / slide);
+            let w = if walk > 0.0 { 1.4 } else { 0.0 };
+            if !up && t > 3.0 {
+                up = true;
+                cl.set_node(me, vimp_proto::NODE_MOTION, vimp_proto::motion(vimp_proto::MOTION_IDLE, 0, 0, 0));
+                say("UP".into());
+            }
+            let heading = if w > 0.0 { p0.heading + std::f32::consts::FRAC_PI_2 } else { p0.heading };
+            cl.send_move(me, Pose { pos: at, heading, vel: [f[0] * g + l[0] * w, f[1] * g + l[1] * w, 0.0], ..Pose::default() }, now);
+            let (stop_s, kc) = (v / 3.0, t.min(v / 3.0));
+            let (cr, cv) = (v * (kc - kc * kc / (2.0 * stop_s)), v * (1.0 - kc / stop_s));
+            cl.send_vehicle_move(car, Pose { pos: [p0.pos[0] + f[0] * cr, p0.pos[1] + f[1] * cr, p0.pos[2]], vel: [f[0] * cv, f[1] * cv, 0.0], rot: [0.0; 2], flags: 0, ..p0 }, now);
+            net.pump(&mut cl, now);
+            std::thread::sleep(step);
+        }
+        cl.release(1);
+        let _ = net.sock.send_to(&cl.bye(), s.server);
         return 0;
     }
     // 5. Out: the wheel let go; the car stays where it stopped.

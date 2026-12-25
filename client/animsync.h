@@ -634,6 +634,20 @@ bool guardedAirborne(Ped p, bool& out) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// Whether a copy's head is as high as standing (anim::kUpHeadM). false: no, or it cannot be read.
+bool copyHeadUp(Ped p) {
+    float off = 0;
+    return guardedHeadOffset(p, off) && off >= anim::kUpHeadM;
+}
+// Whether a copy plays the game's get-up (IS_PED_GETTING_UP). false: no, or it cannot be read.
+bool guardedGettingUp(Ped p) {
+    static const bool have = nativeExists(0x0D0FF113D58B1E2Aull) != FALSE;
+    if (!have) return false;
+    __try {
+        return vh::invoke<BOOL>(0x0D0FF113D58B1E2Aull, p) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
     if (!rm.haveMotionShown || id == kMirrorId) return false;
     uint8_t m = rm.motionShown.motion;
@@ -831,7 +845,7 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
         // Down: 400 ms on, whether the copy went down (the log); while down, put at its pose when 2.5 m off (its player
         // rolled or was thrown), at most once a second; 30 s at most.
         if (downNow && now - rm.stanceAt < 30000) {
-            if (rm.downTook < 0 && now - rm.stanceAt >= 400) {
+            if (rm.downTook < 0 && now - rm.downToldAt >= 400) {
                 rm.downTook = PED::IS_PED_RAGDOLL(rm.ped) ? 1 : 0;
                 static int lines = 0;
                 if (lines < 30)
@@ -850,8 +864,10 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
                 rm.downAgain = 0;
                 if (!PED::IS_PED_RAGDOLL(rm.ped) && pedOrdersOk(rm.ped)) {
                     TASK::CLEAR_PED_TASKS_IMMEDIATELY(rm.ped, FALSE, FALSE);
-                    TASK::TASK_KNOCKED_OUT(rm.ped, -1, TRUE);
-                    logf("stance: player %u (%s): its copy stood up when put at its pose: down again", id, rm.name.c_str());
+                    TASK::TASK_KNOCKED_OUT(rm.ped, anim::kKnockedMs, FALSE);
+                    rm.downToldAt = now;
+                    rm.downTook = -1;
+                    logf("stance: player %u (%s): its copy stands while its player lies: down again", id, rm.name.c_str());
                 }
             }
             return true;
@@ -859,14 +875,18 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
         rm.downTook = -1;
         rm.downAgain = 0;
         rm.upAt = now;
+        rm.getUp.start(now, p.pos[0], p.pos[1]);
+        // Only its time ends here: the task then gets it up. Clearing the task takes that get-up away, and turning the
+        // ragdoll off stands a lying ped up in that frame (game+0x4BE1B40), so both wait until it is up (below).
+        // It is told to lie down once more just before that: without it a ped's first time never gets it up (anim::kAgainMs).
+        rm.downEndAt = 0;
         if (pedOrdersOk(rm.ped)) {
             bb(id, "get-up");
-            vh::invoke<void>(0x1E908484004ADF5Cull, rm.ped, 0);  // _TASK_KNOCKED_OUT_SET_DURATION
-            TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
-            PED::SET_PED_CAN_RAGDOLL(rm.ped, FALSE);
+            rm.downEndAt = now + anim::kAgainMs;
+            TASK::TASK_KNOCKED_OUT(rm.ped, anim::kKnockedMs, FALSE);
         }
-        clearTo(0, "gets up (knocked out ended, ragdoll off again)");
-        return false;
+        clearTo(0, "gets up (knocked out ended)");
+        return true;
     }
     // Falling (after 0.3.4): its player falls (off a roof, a ledge, a long drop). Until now a fall over 1 s
     // knocked the copy out (TASK_KNOCKED_OUT), so it lay down even when its player landed on its feet or rolled. Now the
@@ -927,11 +947,28 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
         clearTo(8, air ? "falls (in the air already): left to fall and land" : "falls: put at its pose with its player's speed");
         return true;
     }
-    // Got up 1.5 s ago and still in a ragdoll (the get-up did not take): stood up at once.
-    if (rm.stance == 0 && rm.upAt && !downNow && now - rm.upAt >= 1500) {
-        if (now - rm.upAt < 5000 && PED::IS_PED_RAGDOLL(rm.ped) && pedOrdersOk(rm.ped)) {
+    // Up again: once its get-up is over (anim::GetUp) the ragdoll is off again and its tasks are cleared at once. Without
+    // this it often stood there with no task at all and took no walk order until it was placed: 5 s, 6 m behind its player.
+    if (rm.stance == 0 && rm.upAt && !downNow && now > rm.upAt) {
+        if (rm.downEndAt) {
+            if (now < rm.downEndAt) return true;
+            rm.downEndAt = 0;
+            if (pedOrdersOk(rm.ped)) vh::invoke<void>(0x1E908484004ADF5Cull, rm.ped, 0);  // _TASK_KNOCKED_OUT_SET_DURATION
+        }
+        const anim::GetUp::Do up = rm.getUp.step(now, PED::IS_PED_RAGDOLL(rm.ped) != FALSE, guardedGettingUp(rm.ped), copyHeadUp(rm.ped),
+                                                   p.pos[0], p.pos[1]);
+        if (up == anim::GetUp::WAIT) return true;
+        if (pedOrdersOk(rm.ped)) PED::SET_PED_CAN_RAGDOLL(rm.ped, FALSE);
+        if (now - rm.upAt < anim::kUpMaxMs + 1500 && pedOrdersOk(rm.ped)) {
+            bb(id, "up");
             TASK::CLEAR_PED_TASKS_IMMEDIATELY(rm.ped, FALSE, FALSE);
-            logf("stance: player %u (%s): its copy still lay 1.5 s after getting up: stood up at once", id, rm.name.c_str());
+            rm.psAt = 0;
+            rm.follow.lastIssued = 0;
+            rm.follow.lastTask = 0;
+            static int lines = 0;
+            if (lines < 60)
+                logf("stance: player %u (%s): its copy %s (%llu ms)%s", id, rm.name.c_str(), anim::getUpText(up),
+                     (unsigned long long)(now - rm.upAt), ++lines == 60 ? " (last such line)" : "");
         }
         rm.upAt = 0;
     }
@@ -950,7 +987,8 @@ bool stanceRemote(uint16_t id, Remote& rm, const Pose& p, uint64_t now) {
             forcePedUpdate(rm.ped);
         }
         PED::SET_PED_CAN_RAGDOLL(rm.ped, TRUE);
-        TASK::TASK_KNOCKED_OUT(rm.ped, -1, TRUE);
+        TASK::TASK_KNOCKED_OUT(rm.ped, anim::kKnockedMs, FALSE);
+        rm.downToldAt = now;
         if (ds.thrown) ENTITY::SET_ENTITY_VELOCITY(rm.ped, vec(p.vel[0], p.vel[1], p.vel[2]));
         char why[128];
         std::snprintf(why, sizeof why, "%s: TASK_KNOCKED_OUT (%.1f m off%s, %.1f m/s%s)",
