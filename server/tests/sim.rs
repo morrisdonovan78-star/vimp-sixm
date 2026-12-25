@@ -1566,6 +1566,47 @@ mod handover {
         }
     }
 
+    /// A game that joined again and claimed its car anew sends the poses of the new entity with the epoch of the car's
+    /// life before (VI:MP 0.3.9; ours up to v39). All were dropped: the car had no pose, so nobody was ever told of it,
+    /// and its driver was hidden in it. Never handed over, it has one owner and no earlier time: they stand.
+    #[test]
+    fn a_car_claimed_anew_with_the_epoch_of_its_life_before_is_seen() {
+        for (seed, loss) in [(1, 0.0), (2, 0.10)] {
+            let mut w = World::new(Conditions::bad(loss), seed);
+            let a = w.add("Ana");
+            let b = w.add("Bea");
+            w.cl[a].hello_vehicles();
+            w.cl[b].hello_vehicles();
+            w.cl[a].claim(1, ENTITY_VEHICLE);
+            let mut seq = 1_000_000;
+            let mut drive = |w: &mut World, x: f32, epoch: u16| {
+                w.walk(a, at(x));
+                w.walk(b, at(5.0));
+                if w.now % 50 == 0 {
+                    if let (Some(&car), Some(t)) = (w.cl[a].mine.get(&1), w.cl[a].server_now(w.local(a))) {
+                        seq += 1;
+                        let m = Msg::move_with_epoch(car, seq, t, &at(x), epoch);
+                        let now = w.now;
+                        w.core.on_datagram(addr(a + 1), &m, now);
+                    }
+                }
+            };
+            w.run(3000, |w| drive(w, 7.0, 3));
+            let car = w.cl[a].mine[&1];
+            let (ida, idb) = (w.id(a), w.id(b));
+            assert_eq!(w.core.vehicle_owner(car), Some((ida, 0)), "seed {seed}");
+            let r = w.cl[b].remotes.get(&car).unwrap_or_else(|| panic!("seed {seed}: Bea is never told of Ana's car"));
+            assert_eq!(r.timeline.at(r.timeline.last_t().unwrap()).unwrap().pos[0], 7.0, "seed {seed}");
+            // Once it changed hands, a wrong epoch is an earlier time again, also from its owner.
+            w.cl[b].request_seat(car, -1, true);
+            w.run(1000, |w| drive(w, 7.0, 3));
+            assert_eq!(w.core.vehicle_owner(car), Some((idb, 1)), "seed {seed}: {:?}", w.core.log);
+            let (t, now) = (w.cl[b].server_now(w.local(b)).unwrap(), w.now);
+            w.core.on_datagram(addr(b + 1), &Msg::move_with_epoch(car, u32::MAX / 2, t, &at(999.0), 3), now);
+            assert_ne!(w.core.entity_view(car).unwrap().pos.map(|p| p[0]), Some(999.0), "seed {seed}");
+        }
+    }
+
     #[test]
     fn scripts_read_seats_the_server_believes() {
         let xs = [0.0, 3.0, 400.0];
