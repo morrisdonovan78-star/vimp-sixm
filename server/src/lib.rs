@@ -1845,7 +1845,10 @@ impl Core {
                     return;
                 }
                 // From an earlier time this player had it (an older client sends no epoch: its MOVE stands).
-                if epoch.is_some_and(|ep| ep != e.epoch) {
+                // SIX M: an entity that never changed hands (epoch 0) has no earlier time. A client that joined again and
+                // claimed its car anew still sends the epoch of the car's life before (0.3.9 and ours up to v39): every
+                // pose was dropped, and its car was never shown to anyone, its driver hidden in it.
+                if e.epoch != 0 && epoch.is_some_and(|ep| ep != e.epoch) {
                     return;
                 }
                 // Late or repeated datagrams are older than what we hold.
