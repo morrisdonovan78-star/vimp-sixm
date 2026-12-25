@@ -1632,7 +1632,15 @@ void meleeMoveRemote(uint16_t id, Remote& rm, uint32_t move, uint64_t now) {
         const Vector3 t = ENTITY::GET_ENTITY_COORDS(at, FALSE), n = ENTITY::GET_ENTITY_COORDS(rm.ped, FALSE);
         ENTITY::SET_ENTITY_HEADING(rm.ped, std::atan2(-(t.x - n.x), t.y - n.y));
     }
-    if (!guardedTaskMelee(rm.ped, at, move, 0, 0, 1)) {
+    // A blow at nobody (25-12-2026: the usual order with no target is taken and never played).
+    if (!at.valid()) {
+        static int turn = 0;
+        rm.airWay = g_cfg.airStyle == 9 ? turn++ % 7 : g_cfg.airStyle;
+        logf("melee: player %u (%s) blow 0x%08X at nobody, way %d", id, rm.name.c_str(), move, rm.airWay);
+    }
+    const int way = at.valid() ? 0 : rm.airWay;
+    if (way == 5) guardedFists(rm.ped, true);
+    if (way != 6 && !guardedTaskMelee(rm.ped, way == 1 ? rm.ped : at, move, way == 3 ? 1 : 0, way == 4 ? 1 : 0, way == 2 ? 0 : 1, way == 5 ? 0x4C72E4F5B7D3662Full : kPutIntoMelee)) {
         rm.blow = 0;
         g_moveStats.broken = true;
         logf("melee: TASK_MELEE failed (guarded): the others' moves are not played for this session");

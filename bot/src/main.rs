@@ -673,6 +673,7 @@ fn main() {
     let mut dice = 0x2545_F491u32;
     // What the ghost does as it walks (its MOTION node, jumps and placings): said when its poses get there.
     let mut ghost_motion: Option<u16> = None;
+    let mut ghost_mission: [Option<u16>; 2] = [None; 2];  // nodes 34, 35: its mission's markers and objective
     let mut ghost_does: std::collections::VecDeque<(u32, u8, Vec<u8>)> = std::collections::VecDeque::new();
     let (mut ball_gone, mut ball_asked) = (0u32, 0u32);
     let period = Duration::from_millis(1000 / SEND_HZ);
@@ -745,6 +746,15 @@ fn main() {
                     }
                 }
                 let late = (c.delay * 1000.0) as u32;
+                for k in 0..2usize {
+                    if let Some((v, d)) = b.cl.remotes.get(&g).and_then(|r| r.nodes.get(&(34 + k as u8))).cloned() {
+                        if ghost_mission[k] != Some(v) {
+                            ghost_mission[k] = Some(v);
+                            let t = b.cl.server_now(now).unwrap_or(0).wrapping_add(late);
+                            ghost_does.push_back((t, 253 + k as u8, d));
+                        }
+                    }
+                }
                 if let Some((v, mut d)) = b.cl.remotes.get(&g).and_then(|r| r.nodes.get(&vimp_proto::NODE_MOTION)).cloned() {
                     if ghost_motion != Some(v) {
                         ghost_motion = Some(v);
@@ -822,6 +832,8 @@ fn main() {
                 let (_, event, data) = ghost_does.remove(k).unwrap();
                 if event == 0 {
                     b.cl.set_node(id, vimp_proto::NODE_MOTION, data);
+                } else if event == 253 || event == 254 {
+                    b.cl.set_node(id, event - 253 + 34, data);
                 } else if event == 255 {
                     b.cl.set_node(id, NODE_WEAPON, data);
                 } else {

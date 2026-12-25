@@ -184,6 +184,9 @@ struct Settings {
     float mirrorOffset[2] = {2.0f, 0.0f};
     float mirrorVehOffset[2] = {5.0f, 0.0f};  // the mirror's copy of our car: further aside
     bool record = false;                     // record=1: our state at 20 Hz into vimp-rec-<name>.csv
+    int doorTry = 0;                         // vimp_door_try (tests)
+    int missionTry = 0;                      // vimp_mission_try: dev
+    int airStyle = 4;                        // vimp_air_style: how a copy is told a blow its player threw at nobody
     int jumpMode = 23;                       // jump_mode=23 (TASK_JUMP; standing: from the walk motion state), test, or 0..25
     bool aimFace = true;                     // aim_face=0: the copy does not turn to the aim point
     int aheadMs = 500;                       // ahead_ms: the ped follows the pose this much later (0 off; 400-700 halve the error)
@@ -515,6 +518,7 @@ void onNode(uint16_t from, const std::vector<uint8_t>& d);
 void step(uint64_t now);
 void hello();
 }  // namespace cuesync
+namespace missionshare { void onNode(uint16_t net, uint8_t node, const std::vector<uint8_t>& d); void reset(); }  // missionshare.h
 namespace workout {  // workout.h, after cuesync.h
 void ours(Ped me, uint64_t now);
 void onNode(uint16_t from, const std::vector<uint8_t>& d);
@@ -1690,6 +1694,7 @@ struct Remote {
     uint64_t moveCheckAt = 0;
     uint32_t blow = 0;                 // the blow its copy is playing (TASK_MELEE), since blowAt
     uint64_t blowSeen = 0;             // when it was first seen playing, 0: not yet
+    int airWay = 0;                    // how a blow at nobody is given to it
     int blowSlid = 0;                  // passes it was moved to its player during it (fightslide.h)
     uint64_t seatProofAt = 0;          // seated: bumps do its copy no damage (seatPed)
     uint64_t holdAt = 0, holdSeen = 0, freeAt = 0;  // SIX M: its copy holds someone since holdAt (animsync.h, holds)
@@ -2026,6 +2031,9 @@ struct ServerSyncIni {
     int syncScoreboard = -1;
     int meleeGuarded = -1;
     int jumpStyle = -1;
+    int airStyle = -1;
+    int missionTry = -1;
+    int doorTry = -1;
     float walkCatchup = -1.0f;
     float rateCap = -1.0f;
     float paceLearn = -1.0f;
@@ -2113,6 +2121,9 @@ void applyServerSync(uint64_t now) {
     // vimp_jump_style <0-24>: how a remote player's jump is played (jump_mode's ways, kJumpWays), for A/B from the
     // server (the jumptest resource goes through them; 0-20); empty: vimp.ini's jump_mode.
     serverInt("vimp_jump_style", 0, 25, g_cfg.jumpMode, g_srvIni.jumpStyle);
+    serverInt("vimp_mission_try", 0, 1, g_cfg.missionTry, g_srvIni.missionTry);
+    serverInt("vimp_air_style", 0, 9, g_cfg.airStyle, g_srvIni.airStyle);  // how a blow at nobody is played; 9: each way in turn
+    serverInt("vimp_door_try", 0, 29, g_cfg.doorTry, g_srvIni.doorTry);  // tests: the doors within 6 m, 10 + state one call, 20 + state the other
     serverFloat("vimp_walk_catchup", 1.0f, 3.0f, g_cfg.walkCatchup, g_srvIni.walkCatchup);
     serverFloat("vimp_stand_turn_dps", 30.0f, 3600.0f, g_cfg.standTurnDps, g_srvIni.standTurnDps);
     serverBool("vimp_stop_ahead", g_cfg.stopAhead, g_srvIni.stopAhead);
@@ -3021,6 +3032,10 @@ void onItem(const Item& it, uint64_t now) {
         }
         if (it.node == cuemath::NODE_CUE) {
             cuesync::onNode(it.net, it.data);
+            break;
+        }
+        if (it.node == 34 || it.node == 35) {
+            missionshare::onNode(it.net, it.node, it.data);
             break;
         }
         if (it.node == workoutmath::NODE_WORKOUT) {
@@ -6134,6 +6149,7 @@ static bool applyTurnImpulse(Vehicle car, float amount) {
     }
 }
 #include "blipnames.h"
+#include "jumpctor.h"
 #include "moverate.h"
 #include "blips.h"
 #include "syncreport.h"
@@ -6399,7 +6415,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     bool jumpNow = false;
     g_jumpPace.step(now);
     // A standing jump takes three passes to begin: begun that much earlier, it is up with its player (jumptiming.h).
-    if (!rm.events.empty() && rm.events.front().kind == EVENT_JUMP && g_cfg.jumpMode == 23 && speed < 0.5f && tdiff(rt, rm.events.front().t) < 0 &&
+    if (!rm.events.empty() && rm.events.front().kind == EVENT_JUMP && g_cfg.jumpMode >= 23 && speed < 0.5f && tdiff(rt, rm.events.front().t) < 0 &&
         -tdiff(rt, rm.events.front().t) <= jumptiming::leadMs(g_jumpPace.ms)) {
         rm.events.pop_front();
         ++rm.eventsPlayed;
@@ -6435,7 +6451,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         // 24 is 23 with another first order for a standing copy (below); the jump test line names 24.
         int variant = way;
         if (way == 24 || way == 25) way = 23;
-        rm.jumpGame = variant == 24 && speed < 0.5f;
+        rm.jumpGame = variant == 24 && jumpctor::g_state > 0 && speed < 0.5f;  // made as its player's (jumpctor.h)
         rm.jumpStill = variant == 25 && speed < 0.5f;
         bb(id, "jump", p.pos, static_cast<float>(way));
         if (way >= 15 && way <= 23) {
@@ -6471,7 +6487,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
                 if (rm.jumpPlacedNow) {
                     rm.jumpForceAt = now + 50;
                 } else if (rm.jumpGame) {
-                    vh::invoke<void>(0xD55E176AFBCE32A7ull, rm.ped);
+                    jumpctor::give(rm.ped);
                 } else {
                     vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE
                     rm.delayedJumpAt = now + 1;
@@ -6525,7 +6541,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     if (rm.jumpForceAt && now >= rm.jumpForceAt) {
         rm.jumpForceAt = 0;
         if (rm.jumpGame) {
-            vh::invoke<void>(0xD55E176AFBCE32A7ull, rm.ped);  // jump way 24: the game's own jump task (above)
+            jumpctor::give(rm.ped);  // jump way 24: the game's own jump task (above)
         } else {
             vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE walk
             rm.delayedJumpAt = now + 1;
@@ -6631,9 +6647,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         // state and TASK_JUMP again, twice at most, 120 ms apart, before it follows the height at 400 ms.
         if (rm.jumpWay == 23 && rm.jumpSpeed < 0.5f && !rm.jumpAnim && !rm.jumpFollowing && rm.jumpRetries < 2 &&
             !rm.jumpForceAt && !rm.delayedJumpAt &&
-            (rm.jumpGame && !rm.jumpOrderAt ? now - rm.lastJump >= 120u : jumptiming::again(now, rm.jumpOrderAt, rm.jumpPasses, rm.jumpRetries))) {
+            (rm.jumpGame && !rm.jumpOrderAt ? now - rm.lastJump >= 300u : jumptiming::again(now, rm.jumpOrderAt, rm.jumpPasses, rm.jumpRetries))) {
             ++rm.jumpRetries;
             ++g_jumpRetries;
+            rm.jumpGame = false;  // the old way from here
             TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
             vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE walk
             rm.delayedJumpAt = now + 1;
@@ -6659,7 +6676,9 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             rm.jumpPrevAt = now;
             // Kept over its player's spot from the first frame: its speed only taken away, it went 0.85 m on.
             const float sx = std::clamp((p.pos[0] - cur.x) * 12.0f, -4.0f, 4.0f), sy = std::clamp((p.pos[1] - cur.y) * 12.0f, -4.0f, 4.0f);
-            if (now - rm.jumpAnimAt < 150) {
+            if (rm.jumpGame) {
+                // Its player's own jump (jumpctor.h): it goes up and down by itself, nothing is written over it.
+            } else if (now - rm.jumpAnimAt < 150) {
                 vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(sx, sy, vh::invoke<Vector3>(0x27306B56B7FA2D4Eull, rm.ped, 0).z));  // SET_ENTITY_VELOCITY
             } else {
                 // SIX M: to its player's height. By speeds alone it kept rising while its player's speed was still up: 0.9-1.2 m
@@ -9978,6 +9997,7 @@ uint16_t sharedVehicleNet(Vehicle v, bool& shared);
 #include "speechlog.h"
 #include "trafficsync.h"
 #include "carslots.h"
+#include "missionshare.h"
 #include "carstate.h"
 #include "devcmd.h"
 uint16_t sharedVehicleNet(Vehicle v, bool& shared) {
@@ -10546,6 +10566,7 @@ void tickBody() {
         objsync::reset();
         looseobj::reset();
         doors::reset();
+        missionshare::reset();
         pedactivity::reset();
         trafficsync::reset();
         crimesync::reset();
@@ -10853,6 +10874,7 @@ void tickBody() {
     passtime::lap("looseobj::step");
     devcmd::step(me, now);
     doors::step(me, now);
+    missionshare::step(me, now);
     passtime::lap("doors::step");
     passtime::lap("objsync::step");
     pedactivity::step(me, now);
@@ -11248,6 +11270,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
                 sendto(g_sock, bye, sizeof bye, 0, reinterpret_cast<const sockaddr*>(&g_server), g_serverLen);
             }
         }
+        if (!reserved) jumpctor::stop();
         if (!reserved) blipnames::stop();  // unloaded while the game goes on
         scriptUnregister(module);
         if (g_sock != INVALID_SOCKET) closesocket(g_sock);

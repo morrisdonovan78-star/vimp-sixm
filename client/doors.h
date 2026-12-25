@@ -32,6 +32,8 @@ struct Door {
     uint64_t easeAt = 0;     // 0: none
     float turned = 1;        // -1: awayFrom has it the wrong way round for this door (read back)
     bool ours = false, settled = true, checked = true;
+    bool letIn = false;      // opened by another player: not locked here while we are near
+    uint64_t letAt = 0;
 };
 struct Theirs {
     uint32_t model = 0;
@@ -72,6 +74,15 @@ bool guardedRatio(uint64_t id, float& r) {
 }
 bool guardedSet(uint64_t id, float r) {
     __try { return vh::invoke<void>(kSetRatio, id, r, TRUE, 0), true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// The state a story script gave a door, by name (0: none; 25-12-2026, read from the exe; the names here are ours).
+constexpr uint64_t kLockState = 0xC4502554656C40E2ull, kSetLockA = 0x1DE879FD25AF2169ull, kSetLockB = 0x0D3F1ADC72DBF7CBull;
+int guardedLock(uint64_t id) {
+    __try { return vh::invoke<int>(kLockState, id); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+bool guardedSetLock(uint64_t id, int state, uint64_t native = kSetLockA) {
+    __try { return vh::invoke<void>(native, id, state), true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 // looseobj leaves doors alone.
@@ -140,7 +151,7 @@ void scan(const V& at) {
         d.home = v;
         d.said = d.ratio;
         d.scan = g_scan;
-        if (g_said++ < 40) logf("doors: 0x%08X at %.2f %.2f %.2f (id %llX, open %.2f)", model, v.x, v.y, v.z, d.id, d.ratio);
+        if (g_said++ < 40) logf("doors: 0x%08X at %.2f %.2f %.2f (id %llX, open %.2f, lock %d)", model, v.x, v.y, v.z, d.id, d.ratio, guardedLock(d.id));
         g_doors[p] = d;
     }
     for (auto it = g_doors.begin(); it != g_doors.end();) it = it->second.scan == g_scan ? std::next(it) : g_doors.erase(it);
@@ -184,6 +195,19 @@ void step(Ped me, uint64_t now) {
         g_scanAt = now;
         scan(at);
     }
+    static int tried = 0;
+    static uint64_t triedAt = 0;
+    const bool act = g_cfg.doorTry != tried, look = !act && triedAt && now - triedAt >= 600;
+    if (act || look) for (auto& [p, d] : g_doors) {
+        if (loosemath::dist(d.home, at) > 6) continue;
+        const int before = guardedLock(d.id);
+        static const uint32_t kTry[10] = {0, 0x9B8C987Du, 0xC4009C4Au, 0x5D6E285Au, 0x14EED74Bu, 0x47B47811u, 0, 0, 0, 0};
+        if (act && g_cfg.doorTry >= 20) guardedSetLock(d.id, static_cast<int>(kTry[g_cfg.doorTry % 10]), kSetLockB);
+        if (act && g_cfg.doorTry == 19) d.letIn = true, d.from = d.ratio, d.to = 0.9f, d.easeAt = now;
+        logf("dev: door %llX at %.1f m: %s %d, state %08X then %08X, open %.2f", d.id, loosemath::dist(d.home, at), act ? "try" : "600 ms after", g_cfg.doorTry, before, guardedLock(d.id), d.ratio);
+    }
+    if (act) tried = g_cfg.doorTry, triedAt = now;
+    if (look) triedAt = 0;
     for (auto& [p, d] : g_doors) {
         const float was = d.ratio;
         if (!guardedRatio(d.id, d.ratio)) { g_broken = true; break; }
@@ -193,6 +217,7 @@ void step(Ped me, uint64_t now) {
         for (auto& t : g_theirs) {
             if (t.model != d.model || loosemath::dist(t.home, d.home) >= loosemath::kSameHomeM) continue;
             if (!t.fresh && t.on == p) continue;  // (else: our game made it anew)
+            if (std::fabs(t.ratio) >= kStir) d.letIn = true;
             d.from = d.ratio;
             d.to = t.ratio;
             d.easeAt = now;
@@ -204,6 +229,13 @@ void step(Ped me, uint64_t now) {
             d.setAt = now;
             d.ours = false;
             set = true;
+        }
+        if (d.letIn && now - d.letAt >= 500) {  // the story's scripts may lock it again
+            d.letAt = now;
+            // A state some of the story's doors have pulls them shut again (25-12-2026: 14EED74B, from 0.92 open to 0 in 5 s).
+            const int state = guardedLock(d.id);
+            if (state && state != -1 && guardedSetLock(d.id, 0, kSetLockB) && g_said++ < 120)
+                logf("doors: 0x%08X at %.1f %.1f: our story's own state %08X taken off, a friend opened it", d.model, d.home.x, d.home.y, state);
         }
         if (!set && !d.checked && !d.easeAt && now - d.setAt > kEaseMs + kReadMs) {
             d.checked = true;
