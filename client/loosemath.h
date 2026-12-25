@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace loosemath {
@@ -53,6 +54,37 @@ inline float dist(const V& a, const V& b) { return std::sqrt((a.x - b.x) * (a.x 
 
 // One found at v: does it lie where it was knocked to already? Not if it stands at its first place, a hand's width off.
 inline bool liesThere(const Moved& m, const V& v) { return dist(m.pos, v) < 0.3f && dist(m.pos, v) < dist(m.home, v); }
+
+// The game gives the memory of an object that is gone to another one, often within the same moment: what then "moved" from
+// one place to the other is two objects. Nothing a car or a shot sends off goes faster than this.
+constexpr float kFastestMs = 45.0f;
+// (After a hitch the game goes on where it was, a frame further: the time it took is no time to fly in.)
+constexpr uint64_t kLongestMs = 250;
+inline bool anotherOne(const V& was, const V& is, uint64_t ms) {
+    return dist(was, is) > 1.0f + kFastestMs * static_cast<float>(ms < kLongestMs ? ms : kLongestMs) / 1000.0f;
+}
+// It stood still a moment ago and is a good way off now: one that was sent off still moves, another one lies there.
+inline bool lyingThere(float jumpM, float speedMs) { return jumpM > 0.4f && speedMs < 0.2f; }
+
+// Our game's objects by model and home, to find the one another game means without going through all of them.
+struct Index {
+    struct One {
+        V home;
+        uintptr_t p;
+    };
+    std::unordered_map<uint32_t, std::vector<One>> by;
+    void clear() { by.clear(); }
+    void add(uint32_t model, const V& home, uintptr_t p) { by[model].push_back({home, p}); }
+    uintptr_t find(uint32_t model, const V& home) const {  // the nearest of them; 0: none here
+        const auto it = by.find(model);
+        if (it == by.end()) return 0;
+        uintptr_t p = 0;
+        float best = kSameHomeM;
+        for (const One& o : it->second)
+            if (const float d = dist(o.home, home); d < best) best = d, p = o.p;
+        return p;
+    }
+};
 
 // The game's rotation (order 2, radians): turned about y (roll), then x (pitch), then z (yaw).
 inline Q mul(const Q& a, const Q& b) {

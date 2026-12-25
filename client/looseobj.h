@@ -35,6 +35,8 @@ struct Obj {  // one of our game's
     bool ours = false, ignore = false, strange = false;  // strange: moved here, another player is nearer
     Entity ref;
     bool haveRef = false;
+    float jumpM = 0;  // how far off it was when it first stirred, until that is looked at (loosemath::lyingThere)
+    bool swapped = false;  // another object by now: made anew at the next scan
     bool racked = false;  // a ball our game made anew at its place while we stood by: a new game
 };
 struct Theirs {  // what another game told
@@ -45,15 +47,17 @@ struct Theirs {  // what another game told
     uintptr_t on = 0;  // ours that it was last put on
     bool done = false;
     bool over = false;  // no longer so: forget it
+    uint32_t missed = 0;  // the scan that did not have it: not looked for again before the next one
 };
 std::unordered_map<uintptr_t, Obj> g_objs;
 std::vector<Theirs> g_theirs;
+loosemath::Index g_index;  // g_objs by model and home, made anew at each scan (nothing else adds, removes or re-homes one)
 bool g_active = false, g_broken = false;
 uint64_t g_scanAt = 0;
 uintptr_t g_cue = 0;  // the cue the pool script slides over the table, and when it was last here (cuesync.h)
 uint64_t g_cueAt = 0;
 float g_cueM = 0;  // from us: a second one lies by the table, ours is the nearer
-uint32_t g_scan = 0, g_said = 0, g_told = 0, g_put = 0;
+uint32_t g_scan = 0, g_said = 0, g_told = 0, g_put = 0, g_swapped = 0, g_lying = 0;
 std::vector<loosemath::Table> g_tables;
 struct Seen {
     uint32_t model;
@@ -95,6 +99,7 @@ bool doorMoved(const Moved& m);
 
 void reset() {
     g_objs.clear();
+    g_index.clear();
     g_theirs.clear();
     g_tables.clear();
     g_ballSeen.clear();
@@ -163,6 +168,7 @@ bool onBlob(const std::vector<uint8_t>& b, uint64_t now) {
     t->to = m;
     t->at = now;
     t->done = false;
+    t->missed = 0;
     return true;
 }
 
@@ -212,6 +218,7 @@ void step(Ped me, uint64_t now) {
     const Vector3 c = ENTITY::GET_ENTITY_COORDS(me, FALSE);
     const V at{c.x, c.y, c.z};
     if (now - g_scanAt >= kScanMs) {
+        const uint64_t since = now - g_scanAt;
         g_scanAt = now;
         ++g_scan;
         for (uintptr_t p : poolEntries(4)) {
@@ -220,6 +227,13 @@ void step(Ped me, uint64_t now) {
             if (!population::entityPos(p, v.x, v.y, v.z) || loosemath::dist(v, at) > kNearM || !poseOf(p, v, q)) continue;
             auto it = g_objs.find(p);
             if (it != g_objs.end() && it->second.scan + 1 != g_scan) {  // it was away: another object may be there now
+                g_objs.erase(it);
+                it = g_objs.end();
+            }
+            // Another object in the memory of one that is gone since the last scan: not that one, moved.
+            if (it != g_objs.end() && (it->second.swapped || loosemath::dist(v, it->second.last) > 0.5f) &&
+                (it->second.swapped || loosemath::anotherOne(it->second.last, v, since) || objsync::modelAt(p) != it->second.model)) {
+                if (g_swapped++ < 40) logf("loose: 0x%08X of %.1f %.1f %.1f is gone, another one is there now", it->second.model, it->second.home.x, it->second.home.y, it->second.home.z);
                 g_objs.erase(it);
                 it = g_objs.end();
             }
@@ -272,21 +286,29 @@ void step(Ped me, uint64_t now) {
                 o.ignore = true;
                 continue;
             }
+            if (stirs && !o.movedAt && !o.ours) o.jumpM = loosemath::dist(v, o.last);
             if (stirs) o.movedAt = now;
             o.last = v;
         }
         for (auto it = g_objs.begin(); it != g_objs.end();) it = it->second.scan == g_scan ? std::next(it) : g_objs.erase(it);
+        g_index.clear();
+        for (auto& [p, o] : g_objs) g_index.add(o.model, o.home, p);
     }
     // Theirs: put ours there.
     std::vector<uintptr_t> anew;  // balls back in the rack: the others are to put theirs there too
     for (auto& t : g_theirs) {
-        if (t.done && now < t.checkAt) continue;
+        if ((t.done && now < t.checkAt) || t.missed == g_scan) continue;
         if (loosemath::dist(t.to.pos, at) > kNearM && loosemath::dist(t.to.home, at) > kNearM) continue;
-        uintptr_t p = 0;
-        for (auto& [q, o] : g_objs)
-            if (o.model == t.to.model && loosemath::dist(o.home, t.to.home) < loosemath::kSameHomeM) p = q;
-        if (!p) continue;
+        const uintptr_t p = g_index.find(t.to.model, t.to.home);
+        if (!p) {
+            t.missed = g_scan;
+            continue;
+        }
         Obj& o = g_objs[p];
+        if (o.swapped) {
+            t.missed = g_scan;
+            continue;
+        }
         if (o.ours && now - o.toldAt < 1000) continue;
         // A rack our game set up anew: nobody else is at the table, or it did so with us standing there.
         if (t.on != p && loosemath::isBall(o.model) && (t.done || (t.to.flags & loosemath::REST)) &&
@@ -339,7 +361,7 @@ void step(Ped me, uint64_t now) {
     // Ours: tell of what moves.
     size_t moving = 0;
     for (auto& [p, o] : g_objs) {
-        if (!o.movedAt || o.ignore) continue;
+        if (!o.movedAt || o.ignore || o.swapped) continue;
         V v;
         Q q;
         if (!poseOf(p, v, q)) continue;
@@ -368,6 +390,16 @@ void step(Ped me, uint64_t now) {
                 o.ignore = true;
                 continue;
             }
+            if (const float jump = o.jumpM; jump > 0) {
+                o.jumpM = 0;
+                const Vector3 s = vh::invoke<Vector3>(0x27306B56B7FA2D4E, o.ref, 0);
+                const float speed = loosemath::dist({s.x, s.y, s.z}, {});
+                if (!ball && loosemath::lyingThere(jump, speed)) {
+                    o.swapped = true;
+                    if (g_lying++ < 80) logf("loose: 0x%08X of %.1f %.1f %.1f: %.1f m off and lying still at once: another one", o.model, o.home.x, o.home.y, o.home.z, jump);
+                    continue;
+                }
+            }
             if (!ball && othersNearer(v, at)) {
                 if (!o.strange) o.strange = true, o.strangeAt = now;
                 if (now - o.strangeAt < kStrangeMs) continue;
@@ -386,6 +418,19 @@ void step(Ped me, uint64_t now) {
         tell(p, o, v, q, 0, now);
     }
     if (g_broken) logf("loose: off: a call failed (guarded)");
+}
+
+// Dev (vimp-dev.txt: fling <m/s>): throws up to six things that stand within 12 m, to see that each is told.
+void fling(const V& at, float speed) {
+    int n = 0;
+    for (auto& [p, o] : g_objs) {
+        constexpr uint32_t k[] = {0xF98C23B0, 0x8F98CDCB, 0xB63DACB8, 0x6A7AC865, 0xA23F7FB0, 0x2DB94A48, 0xF0F85A9E, 0x2CCDA88C, 0x33BCC519};
+        if (std::find(std::begin(k), std::end(k), o.model) == std::end(k)) continue;
+        if (n >= 6 || o.still < 5 || o.ignore || o.movedAt || loosemath::dist(o.last, at) > 12.0f || !refFor(p, o) || ENTITY::IS_ENTITY_ATTACHED(o.ref)) continue;
+        ENTITY::SET_ENTITY_VELOCITY(o.ref, vec(-speed, speed * 0.6f, speed * 0.6f));
+        logf("loose: thrown for a test: 0x%08X of %.2f %.2f %.2f", o.model, o.home.x, o.home.y, o.home.z);
+        ++n;
+    }
 }
 
 }  // namespace looseobj

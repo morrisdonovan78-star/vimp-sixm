@@ -452,6 +452,12 @@ fn rider_args() -> Option<rider::Rider> {
         scenes: get("--scenes").unwrap_or_default().to_string(),
         scene: get("--scene").and_then(|v| v.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).unwrap_or((0, 0)),
         racer: get("--racer").and_then(|v| v.parse().ok()).unwrap_or(0.0),
+        lying: get("--lying").and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().lines().filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let n: Vec<f32> = w.iter().skip(1).filter_map(|v| v.parse().ok()).collect();
+            let m = u32::from_str_radix(w.first()?.trim_start_matches("0x"), 16).ok()?;
+            (n.len() == 6).then(|| (m, [n[0], n[1], n[2]], [n[3], n[4], n[5]]))
+        }).collect(),
         loose: get("--loose").and_then(|v| {
             let (m, rest) = v.split_once(',')?;
             let f: Vec<f32> = rest.split(',').filter_map(|x| x.parse().ok()).collect();

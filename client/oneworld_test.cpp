@@ -11,7 +11,9 @@
 #include "headcheck.h"
 #include "ride.h"
 
+#include <chrono>
 #include <cstdio>
+#include <unordered_map>
 #include <vector>
 
 static int g_failed = 0;
@@ -324,6 +326,49 @@ int main() {
         const float turned[3] = {0, 0, 3.0f};
         ride::step(r, turned, 0, dt);
         check(std::fabs(r.a[2] - 3.0f) < 1e-3f, "riding: a car put somewhere else is followed at once");
+    }
+    {  // loose objects: another one in the memory of one that is gone, and finding the one another game means
+        using namespace loosemath;
+        check(anotherOne({-465.0f, 1253.9f, 1.9f}, {-481.0f, 1200.8f, 2.1f}, 200), "loose: 55 m in a fifth of a second is another object");
+        check(!anotherOne({0, 0, 0}, {8.0f, 0, 1.0f}, 200), "loose: a cone a fast car sends off is the same cone");
+        check(anotherOne({0, 0, 0}, {30.0f, 0, 1.0f}, 1000), "loose: 30 m off after a hitch of a second is another one: the game stood still too");
+        check(lyingThere(5.0f, 0.0f), "loose: 5 m off and lying still is another one");
+        check(!lyingThere(5.0f, 12.0f) && !lyingThere(0.3f, 0.0f), "loose: one that flies, and one nudged, is the same");
+        struct Old {
+            uint32_t model;
+            V home;
+        };
+        std::unordered_map<uintptr_t, Old> objs;
+        Index ix;
+        for (uintptr_t i = 1; i <= 900; ++i) {
+            const Old o{static_cast<uint32_t>(i % 60), {static_cast<float>(i % 31) * 3, static_cast<float>(i / 31) * 3, 0}};
+            objs.emplace(i * 4096, o);
+            ix.add(o.model, o.home, i * 4096);
+        }
+        std::vector<Old> want;  // 600 of another game: every third is here (a hand's width off), the rest are not
+        for (int i = 0; i < 600; ++i) {
+            const auto& o = objs[static_cast<uintptr_t>(i % 900 + 1) * 4096];
+            want.push_back(i % 3 ? Old{o.model, {o.home.x + 1.0f, o.home.y, o.home.z}} : Old{o.model, {o.home.x + 0.1f, o.home.y, o.home.z}});
+        }
+        const auto oldFind = [&](const Old& w) {
+            uintptr_t p = 0;
+            for (auto& [q, o] : objs)
+                if (o.model == w.model && dist(o.home, w.home) < kSameHomeM) p = q;
+            return p;
+        };
+        size_t same = 0, found = 0;
+        uintptr_t sum = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        for (const Old& w : want) sum += oldFind(w);
+        auto t1 = std::chrono::steady_clock::now();
+        for (const Old& w : want) sum -= ix.find(w.model, w.home);
+        auto t2 = std::chrono::steady_clock::now();
+        for (const Old& w : want) same += oldFind(w) == ix.find(w.model, w.home), found += ix.find(w.model, w.home) != 0;
+        const double was = std::chrono::duration<double, std::milli>(t1 - t0).count(), is = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        std::printf("        600 looked for among 900: %.3f ms before, %.3f ms now\n", was, is);
+        check(same == want.size() && found == 200 && !sum, "loose: the index finds exactly what going through all of them found");
+        check(is * 5 < was, "loose: and at least five times as fast");
+        check(!ix.find(9999, {0, 0, 0}), "loose: a model that is not here is not found");
     }
     {  // W6: loose objects
         using namespace loosemath;

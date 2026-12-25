@@ -41,6 +41,8 @@ pub struct Rider {
     /// Joins every race it is asked to and goes straight for the finish, m/s (0: does not).
     pub racer: f32,
     pub loose: Option<(u32, [f32; 3], [f32; 2])>,
+    /// Tells after 3 s where all of these lie, at once: model, home, place (a server full of knocked over things).
+    pub lying: Vec<(u32, [f32; 3], [f32; 3])>,
     /// Doors: model, place, and how far each is swung: at 6 s, and back to 0 at 12 s.
     pub doors: Vec<(u32, [f32; 4])>,
     /// Breaks these objects at 6 s: model and place.
@@ -148,6 +150,7 @@ pub fn run(r: Rider) -> i32 {
     let mut thrown = None::<(u64, [f32; 3])>;
     let mut heard = std::collections::HashMap::new();
     let (mut knocked, mut knock_at) = (false, 0u64);
+    let mut lying = 0usize;
     let (mut broke, mut swung, mut door_at) = (false, 0.0f32, 0u64);
     let (mut rolled, mut roll_at) = (false, 0u64);
     let mut stroke = 9u8;
@@ -275,6 +278,15 @@ pub fn run(r: Rider) -> i32 {
             for &(model, p) in &r.doors {
                 cl.send_blob(blob::KIND_OBJ_MOVED, &blob::obj_moved(model, [p[0], p[1], p[2]], [p[0], p[1], p[2]], [p[3] * f, 0.0, 0.0, 0.0], 2 | (f == 0.0 || f == 1.0) as u8));
                 say(format!("door 0x{model:08X} {:.2}", p[3] * f));
+            }
+        }
+        if now >= 3000 && lying < r.lying.len() {
+            for &(model, home, pos) in r.lying[lying..].iter().take(10) {
+                cl.send_blob(blob::KIND_OBJ_MOVED, &blob::obj_moved(model, home, pos, [0.0, 0.0, 0.0, 1.0], blob::MOVED_REST));
+            }
+            lying += 10;
+            if lying >= r.lying.len() {
+                say(format!("told where {} things lie", r.lying.len()));
             }
         }
         if let Some((model, home, by)) = r.loose {

@@ -236,6 +236,10 @@ inline void step(Ped me, uint64_t now) {
     else if (w == "delcars") del(me, 2, a);
     else if (w == "delpeds") del(me, 3, a);
     else if (w == "engine") engines(me, a != 0);
+    else if (w == "fling") {
+        const Vector3 c = ENTITY::GET_ENTITY_COORDS(me, FALSE);
+        looseobj::fling({c.x, c.y, c.z}, a);
+    }
     else if (w == "objs") objs(me, a);
     else if (w == "every") every(me, a);
     else if (w == "cues") cues(me);
