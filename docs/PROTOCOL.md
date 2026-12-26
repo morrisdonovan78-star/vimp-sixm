@@ -99,7 +99,7 @@ Nodes:
 | 9, 10, 11 | OUTFIT | u8 format (1 or 2), u8 parts (1 to 3), u8 items in all (at most 64), u8 0 or item byte size (12 for format 2), u32 fold; then items: format 1 — up to 24× (u32 hash, u32 variant); format 2 — up to 15× (hash, variant, u32 MetaPed category) per part | a player, about itself, when what it wears changes (`outfit_sync`); see below |
 | 13 | OUTFIT_REF | u8 format (1), u8 n (1 to 6), u16 0, f32 the capture's float, then n × 12-byte outfit asset references | a shared person's owner, when they change (see "The game's own people") |
 | 21 | LOADOUT | u8 format (1), u8 n (0 to 48), u16 0, then n × u32 item hash (sorted, no repeats) | a player, about itself, when the weapons it carries change (below) |
-| 22 | GADGET | u32 the item in hand, u8 flags (bit 0 flashlight lit), u32 item interaction state (0: none) | a player, about itself, when what it does with a gadget changes (below) |
+| 22 | GADGET | u32 the item in hand, u8 flags (bit 0 its light is lit; after 0.3.10 also a gun's light or laser, before it a gun sent all zeros), u32 item interaction state (0: none) | a player, about itself, when what it does with a gadget changes (below) |
 | 23 | POINT | u8 1 pointing / 0 not; while pointing f32 x, y, z (where) | a player, about itself, at a start and a stop, and while pointing at most 5 times a second when the spot moves 0.5 m (below) |
 | 24 | LOOK | u8 1 looking / 0 not; while looking f32 x, y, z (a spot 60 m along its camera) | a player, about itself, on foot and not aiming, while the spot is within 100 degrees of where it faces: at a start and a stop, and at most 5 times a second when the spot moves 2.5 m, and every 3 s (`look_sync`; the copy's head turns to it with `SET_IK_TARGET`, client/look.h). An older client ignores it |
 | 25 | GRIME | u8 wet (0 dry to 15 soaked), u8 flags (bit 0 bloody) | a player, about itself, while alive: when either changes, at most twice a second, and every 10 s (client/grime.h). The copy is wetted to match (`SET_PED_WETNESS_HEIGHT` 1.0, `_SET_PED_WETNESS_AMOUNT`) or dried (`CLEAR_PED_WETNESS`); it gets the game's blood damage pack when its player turns bloody and is washed (`CLEAR_PED_BLOOD_DAMAGE`) when its player is. An older client ignores it |
@@ -171,7 +171,8 @@ What a player carries and does with their hands (client/gear.h, client/gearsync.
 changes; a copy is given the ones it lacks with the inventory's own add (none put in its hand: that is WEAPON's) and,
 with `body_weapons`, the body attach points are shown so carried weapons sit on its back and hips. GADGET says what
 the player does with the fishing rod, binoculars or flashlight in hand: the copy's flashlight is lit, and its rod's
-item interaction stage set while it runs one. Binoculars at the eyes are not in GADGET: they go as aiming in WEAPON,
+item interaction stage set while it runs one. For a gun it says whether its light or laser is lit, and the copy's is
+kept so: the game makes a gun that has one with it lit. Binoculars at the eyes are not in GADGET: they go as aiming in WEAPON,
 so a copy raises them as it raises a gun. POINT is the player pointing (point_key held on foot): the copy plays the
 game's own pointing gesture, upper body only, its arm turned to the spot. All three are nodes on the player: the
 server keeps and passes them as any node (nothing changed there), and an older client ignores them.

@@ -16,7 +16,7 @@
 // The nodes (docs/PROTOCOL.md), on a player, from its owner; the server keeps and passes them as any node, and an
 // older client ignores them, so nothing needs a handshake:
 //   14 LOADOUT: u8 format (1), u8 n (0..48), u16 0, then n x u32 item hash (sorted, no repeats)
-//   15 GADGET:  u32 the item in hand, u8 flags (bit 0 flashlight lit), u32 item interaction state (0: none)
+//   15 GADGET:  u32 the item in hand, u8 flags (bit 0 its light is lit: a flashlight, a gun's light or laser), u32 item interaction state (0: none)
 //   16 POINT:   u8 1 pointing / 0 not, then while pointing f32 x, y, z (where)
 //
 // Ported from vimp (gecko-vimp), https://github.com/Geckomacabre/vimp, commit c4a47fe, GPL-3.0-or-later, Copyright (c)
@@ -178,7 +178,7 @@ inline const char* gadgetName(uint32_t w) {
 // Natives (gecko-vimp's gadget_use.rs; the names are this build's table's where it has one).
 constexpr uint64_t kAimRaised = 0x4A3021953243129Dull;    // (ped) -> bool: binoculars at the eyes
 constexpr uint64_t kWeaponEntity = 0x650F4A03C4C6F56Cull; // GET_CURRENT_PED_WEAPON_ENTITY_INDEX(ped, 0) -> object
-constexpr uint64_t kLightOn = 0x0EDAF24C4F42011Dull;      // (object) -> bool: the flashlight is lit
+constexpr uint64_t kLightOn = 0x0EDAF24C4F42011Dull;      // (object) -> bool: its light is lit (any weapon's)
 constexpr uint64_t kSetLight = 0xF293FF178DF6CD4Bull;     // (object, bool)
 constexpr uint64_t kItemState = 0x390A1492955C235Dull;    // GET_ITEM_INTERACTION_STATE(ped) -> state hash
 constexpr uint64_t kItemRunning = 0x0742F4121381B7F0ull;  // IS_PED_RUNNING_TASK_ITEM_INTERACTION(ped, 0)
@@ -190,7 +190,7 @@ constexpr uint64_t kItemTryMs = 5000;     // an item state a copy cannot take is
 
 struct Use {
     uint32_t weapon = 0;     // the item in hand
-    bool light = false;      // flashlight lit
+    bool light = false;      // its light is lit: a flashlight, or a gun's light or laser
     uint32_t itemState = 0;  // item interaction state (0: none)
     bool operator==(const Use& o) const { return weapon == o.weapon && light == o.light && itemState == o.itemState; }
     bool operator!=(const Use& o) const { return !(*this == o); }
@@ -212,11 +212,13 @@ inline bool readGadget(const std::vector<uint8_t>& d, Use& u) {
     return true;
 }
 
-// What we send: only a gadget's use matters (a gun in hand sends an empty one, once).
+// What we send. A gun goes with whether its light or laser is lit: the game makes a gun that has one with it lit, so its
+// copy beamed at everyone while its player's was off. An older client sent an empty use for a gun, and takes no light
+// but the flashlight's.
 inline Use sendable(const Use& u) {
-    if (!isGadget(u.weapon)) return Use{};
     Use s = u;
-    if (s.weapon != kFlashlight) s.light = false;
+    if (!isGadget(s.weapon)) s.itemState = 0;
+    if (!s.weapon || s.weapon == kRod || s.weapon == kBinoculars) s.light = false;
     return s;
 }
 
@@ -239,7 +241,15 @@ struct Copy {
         want = u;
         checked = 0;
     }
-    bool due(uint64_t now) const { return !checked || now - checked >= kGadgetApplyMs; }
+    bool gun() const { return want.weapon && !isGadget(want.weapon); }
+    // A gun's every frame: the copy's own handling of it lights it again, and a beam for a moment is seen.
+    bool due(uint64_t now) const { return gun() || !checked || now - checked >= kGadgetApplyMs; }
+    // A gun's light that reads (`reads`: -1 unread) otherwise than its player's: 1 to light it, 0 to put it out, -1 as
+    // it is. One with no light reads 0.
+    int gunLight(int reads) const {
+        if (!gun() || reads < 0 || (reads == 1) == want.light) return -1;
+        return want.light ? 1 : 0;
+    }
 
     // The light to set on `object` (the weapon object in the copy's hand now): 1 on, 0 off, -1 nothing to do. On when
     // its player's is lit and not yet set on this object; off once when it goes dark.

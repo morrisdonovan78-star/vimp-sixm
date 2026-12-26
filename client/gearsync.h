@@ -363,7 +363,7 @@ void gadgetOurs(Ped me, uint64_t weapon, uint64_t now, bool connected) {
     g_useReadAt = now;
     gear::Use u;
     u.weapon = static_cast<uint32_t>(weapon);
-    if (u.weapon == gear::kFlashlight) {
+    if (u.weapon && u.weapon != gear::kRod && u.weapon != gear::kBinoculars) {
         Entity o;
         if (weaponObject(me, o) && o.valid()) u.light = lightRead(o) == 1;
     }
@@ -371,7 +371,9 @@ void gadgetOurs(Ped me, uint64_t weapon, uint64_t now, bool connected) {
     u = gear::sendable(u);
     if (g_useSentOnce && u == g_useSent) return;
     pushNode(static_cast<uint16_t>(g_myId), gear::NODE_GADGET, gear::writeGadget(u));
-    if (u.weapon || g_useSentOnce)
+    if (!gear::isGadget(u.weapon) && (u.light || g_useSent.light))
+        logf("gear: our weapon 0x%08X: its light or laser is %s; sent", u.weapon, u.light ? "lit" : "dark");
+    if (gear::isGadget(u.weapon) || gear::isGadget(g_useSent.weapon))
         logf("gear: our %s: %s%s, item state 0x%08X; sent", gear::gadgetName(u.weapon), u.weapon == gear::kFlashlight ? (u.light ? "lit" : "dark") : "",
              u.weapon == gear::kFlashlight ? "," : "", u.itemState);
     g_useSent = u;
@@ -383,6 +385,17 @@ void gadgetTheirs(uint16_t id, Remote& rm, Theirs& t, uint64_t now) {
     t.gadget.checked = now;
     // Only while the copy holds what its player does (weaponsync.h drew it).
     if (arm::normalize(rm.weapon) != t.gadget.want.weapon) return;
+    if (t.gadget.gun()) {
+        Entity o;
+        const int set = weaponObject(rm.ped, o) && o.valid() ? t.gadget.gunLight(lightRead(o)) : -1;
+        if (set < 0 || !lightWrite(o, set == 1)) return;
+        const uint64_t key = static_cast<uint64_t>(resolveEntity(&o));
+        if (t.gadget.litOn != key || t.gadget.litTo != (set == 1))
+            logf("gear: player %u (%s): its copy's 0x%08X has its light or laser %s, as its player's", id, rm.name.c_str(), t.gadget.want.weapon,
+                 set ? "lit" : "put out");
+        t.gadget.lightSet(key, set == 1);
+        return;
+    }
     if (t.gadget.want.weapon == gear::kFlashlight) {
         Entity o;
         if (weaponObject(rm.ped, o) && o.valid()) {
