@@ -7969,6 +7969,33 @@ void hideBody(Ped p, bool hide) {
     ENTITY::SET_ENTITY_COLLISION(p, hide ? FALSE : TRUE, hide ? FALSE : TRUE, FALSE);
     ENTITY::FREEZE_ENTITY_POSITION(p, hide ? TRUE : FALSE);
     ENTITY::SET_ENTITY_INVINCIBLE(p, hide ? TRUE : FALSE);
+    PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(p, hide ? TRUE : FALSE);  // no errand of its own while nobody is in it
+}
+// The first body after we came back to it: its own errand can start up to a second later than the clear (2026-12-26: one
+// return of two walked 22 m by itself). Until then, a body that walks with nobody pushing the stick is told to stop.
+uint64_t g_homeUntil = 0;
+int g_homeStops = 0;
+void homeStep(Ped me, uint64_t now) {
+    if (!g_homeUntil) return;
+    static uint64_t next = 0;
+    if (now >= g_homeUntil) {
+        if (g_homeStops) logf("player model: the first body set off by itself %d times: stopped", g_homeStops);
+        g_homeUntil = 0;
+        return;
+    }
+    if (now < next || !me.valid() || ENTITY::IS_ENTITY_DEAD(me)) return;
+    next = now + 100;
+    const float x = PAD::GET_CONTROL_NORMAL(0, static_cast<Hash>(joaatName("INPUT_MOVE_LR")));
+    const float y = PAD::GET_CONTROL_NORMAL(0, static_cast<Hash>(joaatName("INPUT_MOVE_UD")));
+    if (std::fabs(x) > 0.1f || std::fabs(y) > 0.1f) {
+        g_homeUntil = now;  // its player walks it: no more of this
+        return;
+    }
+    if (ENTITY::GET_ENTITY_SPEED(me) < 0.3f || pedread::read(me, pedread::State::in_any_vehicle)) return;
+    ++g_homeStops;
+    TASK::CLEAR_PED_TASKS_IMMEDIATELY(me, FALSE, FALSE);
+    if (g_homeStops > 2) TASK::TASK_STAND_STILL(me, 500);  // it goes on after the clear alone
+    next = now + 400;
 }
 void deleteBody(Ped p) {
     if (!p.valid() || !ENTITY::DOES_ENTITY_EXIST(p)) return;
@@ -8023,6 +8050,8 @@ void playerModelStep() {
         TASK::CLEAR_PED_TASKS_IMMEDIATELY(home, FALSE, FALSE);
         ENTITY::SET_ENTITY_COORDS_NO_OFFSET(home, at, FALSE, FALSE, FALSE, -1.0f);
         ENTITY::SET_ENTITY_HEADING(home, hd);
+        g_homeStops = 0;
+        g_homeUntil = nowMs() + 15000;
         g_myModelStale = true;
         return end(true, "back in the first body");
     }
@@ -8072,6 +8101,7 @@ void playerModelStep() {
 // Every pass: the hidden first body stays under the player (so the game never parks it somewhere of its own), and
 // is shown again if control came back to it some other way (a respawn, the game's own switch).
 void playerModelKeep(Ped me, uint64_t now) {
+    homeStep(me, now);
     static uint64_t next = 0;
     if (!g_storyPed.valid() || g_modelAsk.state == 2) return;
     if (me == g_storyPed) {
