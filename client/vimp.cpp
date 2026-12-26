@@ -1826,7 +1826,7 @@ std::string g_refused;
 std::string g_connecting;  // what the server's scripts show while they decide about us (CONNECTING)
 std::map<uint16_t, Remote> g_remotes;
 uint64_t g_lastHello = 0, g_lastPose = 0, g_lastPong = 0;
-double g_nextPose = 0;  // when our next pose goes: every g_poseEvery ms on average, whatever the frame rate
+syncrates::Pace g_posePace;  // when our next pose goes: every g_poseEvery ms or so, a whole number of frames apart
 // The server may set both with replicated convars (setr in its server.cfg), so its players need not touch vimp.ini:
 //   vimp_sync_hz, vimp_npc_rate, vimp_traffic_hz, vimp_aim_hz, vimp_controls_hz, vimp_motion_hz: how many times a
 //                          second each kind goes (syncrates.h, g_rates). Our pose is fixed at 30 a second (33 ms;
@@ -10757,13 +10757,11 @@ void tickBody() {
     g_step = "our pose";
     applyServerSync(now);
     passtime::lap("applyServerSync");
-    double poseEvery = g_poseEvery;
     // Our car hit something: its place goes now, not up to 50 ms from now (the others' copies run on until they hear).
     const bool hitNow = me.valid() && ownCarHit(me, now);
-    if (me.valid() && (now >= g_nextPose || hitNow)) {
-        // 20 Hz on average (g_poseEvery 50): at 60 fps every third frame; at 45 fps 44 then 66 ms, not 66 every time (15
-        // Hz). Above the frame rate: one a frame (the next is already due).
-        g_nextPose = std::max(g_nextPose + poseEvery, static_cast<double>(now) + poseEvery / 2);
+    // Asked every frame, also when a hit sends it early: it counts the frames.
+    const bool poseDue = g_posePace.due(now, g_poseEvery);
+    if (me.valid() && (poseDue || hitNow)) {
         Vector3 at = ENTITY::GET_ENTITY_COORDS(me, FALSE);
         Pose p;
         p.pos[0] = at.x;
