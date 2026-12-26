@@ -8019,6 +8019,8 @@ void playerModelStep() {
         deleteBody(cur);
         g_modelPed = Ped{};
         g_storyPed = Ped{};
+        // While hidden it was one more ped of the game's, with an errand of its own: it walked 25 m off with us in it.
+        TASK::CLEAR_PED_TASKS_IMMEDIATELY(home, FALSE, FALSE);
         ENTITY::SET_ENTITY_COORDS_NO_OFFSET(home, at, FALSE, FALSE, FALSE, -1.0f);
         ENTITY::SET_ENTITY_HEADING(home, hd);
         g_myModelStale = true;
