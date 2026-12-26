@@ -324,6 +324,75 @@ int main(int argc, char** argv) {
         check(jumpsOk, "the steps a new pose makes stay under car_snap (eased in, not put back at once)");
     }
 
+    // steady: a car at 45 m/s whose poses are stamped a few ms off the way it went (a frame is not the game's step), its
+    // velocity one frame's way over one frame's time. Where it is drawn 160 ms on must not step at each pose.
+    {
+        struct Drive { float speed, turn; const char* name; };
+        for (const Drive& d : {Drive{45, 0, "a straight"}, Drive{20, 0.5f, "a bend"}}) {
+            std::vector<double> stamps;
+            std::vector<interp::Fix> way;
+            unsigned seed = 7u;
+            auto place = [&](double t, float out[3]) {
+                const float v[3] = {0, d.speed, 0}, o[3] = {};
+                float ov[3];
+                interp::turnOn(o, v, d.turn, static_cast<float>(t), out, ov);
+            };
+            for (int i = 0; i < 80; ++i) {
+                seed = seed * 1103515245u + 12345u;
+                const double t = i * 0.033, off = (static_cast<int>((seed >> 16) % 13) - 6) / 1000.0;
+                interp::Fix f;
+                place(t, f.pos);
+                f.heading = d.turn * static_cast<float>(t);
+                stamps.push_back(t + off);
+                if (i) for (int k = 0; k < 3; ++k) f.vel[k] = (f.pos[k] - way.back().pos[k]) / static_cast<float>(stamps[i] - stamps[i - 1]);
+                way.push_back(f);
+            }
+            double was = 0, now = 0, off = 0;
+            float before[2][3] = {};
+            int n = 0;
+            for (int i = 12; i + 1 < 80; ++i) {
+                float at[2][3];
+                for (int next = 0; next < 2; ++next) {
+                    interp::Fix last[8];
+                    for (int k = 0; k < 8; ++k) {
+                        last[k] = way[i + next - k];
+                        last[k].ago = static_cast<float>(stamps[i + next] - stamps[i + next - k]);
+                    }
+                    const float ms = static_cast<float>(stamps[i + 1] + 0.16 - stamps[i + next]);
+                    float p[3], v[3], w = d.turn, ov[3];
+                    interp::turnOn(last[0].pos, last[0].vel, d.turn, ms, before[next], ov);
+                    check(interp::steady(last, 8, p, v, w), "a steady drive is measured");
+                    interp::turnOn(p, v, w, ms, at[next], ov);
+                }
+                float real[3];
+                place(stamps[i + 1] + 0.16, real);
+                was += std::hypot(before[1][0] - before[0][0], before[1][1] - before[0][1]);
+                now += std::hypot(at[1][0] - at[0][0], at[1][1] - at[0][1]);
+                off += std::hypot(at[1][0] - real[0], at[1][1] - real[1]);
+                ++n;
+            }
+            std::printf("%s at %.0f m/s: a new pose moves the car %.2f m on average, %.2f from its newest pose alone; %.2f m off\n", d.name,
+                        d.speed, now / n, was / n, off / n);
+            check(now < 0.35 * was, "a car's place no longer steps at each pose");
+            check(off / n < 0.4, "and is where the car is");
+        }
+        interp::Fix f[6];
+        for (int i = 0; i < 6; ++i) {
+            f[i].ago = 0.033f * i;
+            f[i].pos[1] = -30.0f * f[i].ago;
+            f[i].vel[1] = 30.0f;
+        }
+        float p[3], v[3], w = 0;
+        check(!interp::steady(f, 2, p, v, w), "two poses are too few");
+        f[0].vel[1] = f[1].vel[1] = 0.5f;
+        check(!interp::steady(f, 6, p, v, w), "a car that hit a wall is not carried on through it");
+        f[0].vel[1] = f[1].vel[1] = 30.0f;
+        for (int i = 3; i < 6; ++i) f[i].pos[0] = 500.0f;
+        check(interp::steady(f, 6, p, v, w) && std::fabs(v[0]) < 0.01f && std::fabs(v[1] - 30.0f) < 0.1f, "poses from before it was put elsewhere are left out");
+        for (int i = 0; i < 6; ++i) f[i].pos[0] = 0, f[i].heading = 2.5f * -f[i].ago;
+        check(interp::steady(f, 6, p, v, w) && w <= interp::kGrip / 30.0f + 0.01f, "a slide is not taken for a bend");
+    }
+
     // The recording: every other pose drawn from its neighbours.
     const char* path = argc > 1 ? argv[1] : "testdata/rec-larp1.csv";
     std::vector<Row> rows = load(path);

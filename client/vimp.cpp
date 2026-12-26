@@ -3943,7 +3943,24 @@ bool poseInWorld(const Remote& rm, uint32_t t, Pose& out) {
                 accel = interp::forwardAccel(rm.samples[i].second.vel, last.second.vel, back);
                 break;
             }
-            interp::carryOn(last.second.pos, last.second.vel, rate, dt, h, out.pos, out.vel, accel);
+            // Its place, velocity and turn from its last poses, not from the newest alone (interp::steady).
+            float from[3], going[3];
+            std::memcpy(from, last.second.pos, sizeof from);
+            std::memcpy(going, last.second.vel, sizeof going);
+            interp::Fix fixes[24];
+            size_t n = 0;
+            for (size_t i = rm.samples.size(); i-- > 0 && n < 24;) {
+                const float ago = static_cast<float>(tdiff(last.first, rm.samples[i].first)) / 1000.0f;
+                if (ago > interp::kSteadyS) break;
+                if (!rm.teleports.empty() && tdiff(rm.samples[i].first, rm.teleports.back()) < 0) break;
+                interp::Fix& f = fixes[n++];
+                f.ago = ago;
+                f.heading = rm.samples[i].second.heading;
+                std::memcpy(f.pos, rm.samples[i].second.pos, sizeof f.pos);
+                std::memcpy(f.vel, rm.samples[i].second.vel, sizeof f.vel);
+            }
+            interp::steady(fixes, n, from, going, rate);
+            interp::carryOn(from, going, rate, dt, h, out.pos, out.vel, accel);
             float turned = rate * std::min(dt, h);
             if (std::fabs(turned) > interp::kMaxTurn) turned = turned > 0.0f ? interp::kMaxTurn : -interp::kMaxTurn;
             out.heading += turned;
