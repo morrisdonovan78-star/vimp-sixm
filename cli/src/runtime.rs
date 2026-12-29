@@ -348,7 +348,9 @@ impl Runtime {
         let (mods, loader) = match family {
             // larp 1.3 and its forks load <root>\mods themselves (LARP_NO_MODS turns that off); an older one
             // needs ViceHook's loader, which loads the same folder.
-            Family::Larp => (by_exe, !file_has(&exe, "LARP_NO_MODS")),
+            // larp 0.9 is the game itself, converted: its mods loader is in the larp_runtime.dll beside it. ViceHook's would
+            // start first and change the game before larp has checked it, and larp then refuses to start.
+            Family::Larp => (by_exe, !file_has(&exe, "LARP_NO_MODS") && !file_has(&exe_dir.join("larp_runtime.dll"), "LARP_NO_MODS")),
             Family::Darner => {
                 let home = std::env::var_os("DARNER_HOME").map(PathBuf::from).filter(|p| p.is_dir());
                 let local = std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("darner"));

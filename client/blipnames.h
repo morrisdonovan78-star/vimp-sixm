@@ -53,12 +53,19 @@ bool same(const uint8_t* at, const uint8_t* want, size_t n) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// larp 0.9 turns this one to its own code with a jump over its first bytes; ours then goes in front of that jump.
+bool taken(const uint8_t* at) {
+    __try {
+        return at[0] == 0xE9 && std::memcmp(at + 5, kLookupIs + 5, sizeof kLookupIs - 5) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 bool ready() {
     if (g_state) return g_state > 0;
     g_state = -1;
     auto* base = static_cast<uint8_t*>(getGameBase());
     if (!base || !nativeExists(kSetLabel) || !same(base + kGetText, kGetTextIs, sizeof kGetTextIs) ||
-        !same(base + kLookup, kLookupIs, sizeof kLookupIs)) {
+        !(same(base + kLookup, kLookupIs, sizeof kLookupIs) || taken(base + kLookup))) {
         logf("blips: no names on the map: this game build's text code is not the one we know");
         return false;
     }
