@@ -222,6 +222,7 @@ void visit(uint16_t net, Vehicle v, bool local, uint64_t now, unsigned& budget) 
             return;
         }
         ++state.applied;
+        vsync::reshaped(net, now);
         c.apply = false;
         c.settling = true;
         c.failures = 0;

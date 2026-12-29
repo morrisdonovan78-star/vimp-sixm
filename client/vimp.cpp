@@ -582,6 +582,7 @@ namespace vsync {  // vehsync.h
 void onNode(uint16_t net, uint16_t version, const std::vector<uint8_t>& d);
 void onList(uint16_t net, uint8_t node, uint16_t version, const std::vector<uint8_t>& d);
 void forget(uint16_t net);
+void reshaped(uint16_t net, uint64_t now);
 void reset();
 }
 namespace deformationsync {

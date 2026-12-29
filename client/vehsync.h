@@ -559,6 +559,15 @@ std::string partsText(const vehstate::State& s) {
 
 // ---- the node ------------------------------------------------------------------------------------
 // A vehicle entity under this id is announced: what we knew of the id was another's (its nodes follow).
+// SIX M: a copy was given its owner's dents. A wheel or glass that falls with them is part of that shape, not new
+// damage to tell the owner of: what is broken on it is read anew first.
+void reshaped(uint16_t net, uint64_t now) {
+    auto it = g_copies.find(net);
+    if (it == g_copies.end()) return;
+    it->second.baseKnown = false;
+    it->second.baseAt = now + 1000;
+}
+
 void forget(uint16_t net) {
     g_known.erase(net);
     g_copies.erase(net);

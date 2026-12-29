@@ -77,6 +77,7 @@ const char* restore(Entity v, const char* bytes, size_t size) {
 }
 }
 namespace {
+namespace vsync { void reshaped(uint16_t, uint64_t) {} }
 #include "deformationsync.h"
 }
 
