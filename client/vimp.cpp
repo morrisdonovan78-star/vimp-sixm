@@ -1495,6 +1495,7 @@ struct Remote {
     float jumpX = 0, jumpY = 0;  // and where it stood
     float jumpToX = 0, jumpToY = 0, jumpToH = 0;  // a standing jump: where its player took off, and their heading
     float jumpTravel = 0;      // the farthest it got from there sideways during the jump (a jump up: ~0; the walking jump: ~0.5 m)
+    bool jumpReal = false;     // it was given its player's own standing jump (jumpctor.h)
     bool jumpSeen = false;
     bool jumpAnim = false;
     uint64_t spawnedModel = 0;
@@ -1562,7 +1563,6 @@ struct Remote {
     uint64_t jumpOrderAt = 0;  // jump way 23 standing: its last order, and the passes since (jumptiming.h)
     int jumpPasses = 0;
     int jumpTookMs = -1;       // from the start to its animation (the jump test line)
-    bool jumpGame = false;     // jump way 24: a standing copy is given the game's own jump task (mode 3), not TASK_JUMP
     bool jumpStill = false;    // jump way 25: a standing copy is told to stand (move blend ratio 0) right after TASK_JUMP
     bool jumpLanded = false;  // jump way 23: its standing jump landed and it was stopped there
     uint64_t jumpLandedAt = 0;
@@ -6451,7 +6451,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         // 24 is 23 with another first order for a standing copy (below); the jump test line names 24.
         int variant = way;
         if (way == 24 || way == 25) way = 23;
-        rm.jumpGame = variant == 24 && jumpctor::g_state > 0 && speed < 0.5f;  // made as its player's (jumpctor.h)
+        // From standing: its player's own jump (jumpctor.h). The old one starts only out of the walk motion state.
+        rm.jumpReal = way == 23 && jumpctor::g_state > 0 && speed < 0.5f;
         rm.jumpStill = variant == 25 && speed < 0.5f;
         bb(id, "jump", p.pos, static_cast<float>(way));
         if (way >= 15 && way <= 23) {
@@ -6478,18 +6479,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
                 // (437), on a copy or on our own ped; with the ped put in the walk motion state a frame before, the
                 // jump plays from where it stands (jt_probe 16-12: 0.36 m, jump animation from the first frame).
                 // Placed in this frame, the jump would not start (as a placing during it ends it): 50 ms later then.
-                // 24: the game's own jump task instead. TASK_JUMP builds the jump-or-climb task (type 439) in mode 0,
-                // TASK_CLIMB in mode 1; native 0xD55E176AFBCE32A7 (one argument, the ped) builds it in mode 3, as most
-                // of the game's own code does (game+0x44E05D0 -> ctor game+0x1934B20, mode at +0x104). The walk motion
-                // state makes the moving jump play, carrying the copy forward: "it jumps forward, like a walking jump,
-                // not up" (12-16 test). Not tested in game yet: with no jump in 120 ms, 23's retries (walk + TASK_JUMP)
-                // follow as before.
                 if (rm.jumpPlacedNow) {
                     rm.jumpForceAt = now + 50;
-                } else if (rm.jumpGame) {
-                    jumpctor::give(rm.ped);
                 } else {
-                    vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE
+                    if (!rm.jumpReal) vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE
                     rm.delayedJumpAt = now + 1;
                 }
             } else {
@@ -6540,12 +6533,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
     }
     if (rm.jumpForceAt && now >= rm.jumpForceAt) {
         rm.jumpForceAt = 0;
-        if (rm.jumpGame) {
-            jumpctor::give(rm.ped);  // jump way 24: the game's own jump task (above)
-        } else {
-            vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE walk
-            rm.delayedJumpAt = now + 1;
-        }
+        if (!rm.jumpReal) vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE walk
+        rm.delayedJumpAt = now + 1;
     } else if (rm.delayedJumpAt && now >= rm.delayedJumpAt) {
         rm.delayedJumpAt = 0;
         bb(id, "jump-order", p.pos, static_cast<float>(rm.jumpWay));
@@ -6559,6 +6548,7 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             float h = rm.jumpToH * 0.017453292f;
             Vector3 to = vec(rm.jumpToX - std::sin(h) * 0.05f, rm.jumpToY + std::cos(h) * 0.05f, rm.jumpZ);
             PED::SET_PED_MOVE_RATE_OVERRIDE(rm.ped, 1.0f);
+            if (rm.jumpReal) jumpctor::expect(rm.ped, to.x, to.y);
             TASK::_TASK_JUMP_2(rm.ped, to, Entity{});
             rm.jumpOrderAt = now;
             rm.jumpPasses = 0;
@@ -6626,14 +6616,14 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         rm.follow.lastIssued = 0;
     }
     bool movingLanded = rm.jumpLanded && rm.jumpSpeed >= 0.5f;
-    if (!movingLanded && now - rm.lastJump < (rm.jumpWay >= 15 ? static_cast<uint64_t>(g_cfg.jumpHoldMs) : 1200ull)) {  // let the jump play
+    if (!movingLanded && now - rm.lastJump < (rm.jumpReal && !rm.jumpLanded ? 1500ull : rm.jumpWay >= 15 ? static_cast<uint64_t>(g_cfg.jumpHoldMs) : 1200ull)) {  // let the jump play
         // 16: TASK_JUMP (15), which plays the jump animation when it takes (jumptest 12-15: 6 of 9 jumps), but a copy
         // standing still often does not move at all (2 of 3); then, from 150 ms on with no jump animation, it is put on
         // its player's arc as 5 does (5: 0.23-0.31 m of 0.55 risen, never an animation).
         const bool stood23 = rm.jumpWay == 23 && rm.jumpSpeed < 0.5f;
         if (stood23 && rm.jumpOrderAt && now > rm.jumpOrderAt) ++rm.jumpPasses;
         bool follow16 = (rm.jumpWay == 16 || rm.jumpWay >= 18) && !rm.jumpAnim &&
-                        (stood23 && !rm.jumpGame ? jumptiming::follow(now, rm.lastJump, rm.jumpOrderAt, rm.jumpPasses)
+                        (stood23 ? jumptiming::follow(now, rm.lastJump, rm.jumpOrderAt, rm.jumpPasses)
                                  : now - rm.lastJump >= (rm.jumpWay == 21 || rm.jumpWay == 22 ? 200u : (rm.jumpWay >= 18 ? 400u : 150u))) &&
                         !PED::IS_PED_JUMPING(rm.ped) && !PED::IS_PED_CLIMBING(rm.ped);
         if (follow16 && !rm.jumpFollowing) {
@@ -6647,10 +6637,10 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
         // state and TASK_JUMP again, twice at most, 120 ms apart, before it follows the height at 400 ms.
         if (rm.jumpWay == 23 && rm.jumpSpeed < 0.5f && !rm.jumpAnim && !rm.jumpFollowing && rm.jumpRetries < 2 &&
             !rm.jumpForceAt && !rm.delayedJumpAt &&
-            (rm.jumpGame && !rm.jumpOrderAt ? now - rm.lastJump >= 300u : jumptiming::again(now, rm.jumpOrderAt, rm.jumpPasses, rm.jumpRetries))) {
+            jumptiming::again(now, rm.jumpOrderAt, rm.jumpPasses, rm.jumpRetries)) {
             ++rm.jumpRetries;
             ++g_jumpRetries;
-            rm.jumpGame = false;  // the old way from here
+            rm.jumpReal = false;  // the old way from here
             TASK::CLEAR_PED_TASKS(rm.ped, FALSE, FALSE);
             vh::invoke<BOOL>(0xB0A8F2350D769A2Full, rm.ped, stance::motion(rm.ped, 0xD827C3DBu), FALSE, 0, FALSE);  // FORCE_PED_MOTION_STATE walk
             rm.delayedJumpAt = now + 1;
@@ -6676,8 +6666,8 @@ void drive(uint16_t id, Remote& rm, uint64_t now) {
             rm.jumpPrevAt = now;
             // Kept over its player's spot from the first frame: its speed only taken away, it went 0.85 m on.
             const float sx = std::clamp((p.pos[0] - cur.x) * 12.0f, -4.0f, 4.0f), sy = std::clamp((p.pos[1] - cur.y) * 12.0f, -4.0f, 4.0f);
-            if (rm.jumpGame) {
-                // Its player's own jump (jumpctor.h): it goes up and down by itself, nothing is written over it.
+            if (rm.jumpReal) {
+                // Its player's own jump (jumpctor.h): 0.5 s of winding up, then up and down in 0.6 s. Nothing is written over it.
             } else if (now - rm.jumpAnimAt < 150) {
                 vh::invoke<void>(0x91692E90E3664484ull, rm.ped, vec(sx, sy, vh::invoke<Vector3>(0x27306B56B7FA2D4Eull, rm.ped, 0).z));  // SET_ENTITY_VELOCITY
             } else {
