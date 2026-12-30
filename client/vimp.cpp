@@ -11223,6 +11223,7 @@ void scriptMain() {
         env.cs = g_cfg.cs != "0" && !g_cfg.cs.empty() && csharpFor(g_cfg.cs, g_cfg.server);
         env.wallet = [](int64_t& pocket) { return storycash::pocket(pocket); };
         env.addToWallet = [](int64_t amount) { return storycash::add(amount); };
+        env.nameBlip = [](int blip, const char* name) { return blipnames::ready() && (blipnames::put(blip, name), true); };
         sceneshare::init(iniString("scenes", "1"), env.nuiHost);
         env.setScenes = [](const std::string& text) { return sceneshare::set(text); };
         env.scenes = [](bool& playing, bool& shown, std::vector<uint32_t>& ids) { return sceneshare::state(playing, shown, ids); };

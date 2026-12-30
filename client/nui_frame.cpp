@@ -20,6 +20,7 @@
 
 #include "nui_frame.h"
 #include "nui_frame_shaders.h"
+#include "scene3d.h"
 #include "nui_surface.h"
 #include "shot.h"
 
@@ -85,6 +86,10 @@ struct Patch {
     bool on = false;
 };
 Patch g_patch[kPatches];
+// The swap chain the game itself presents on, where frame generation stands between it and DXGI's (its proxy): Present, Present1.
+Patch g_outer[2];
+std::atomic<uint64_t> g_outerAt{0};  // when that one last presented
+bool outerLives() { return GetTickCount64() - g_outerAt.load(std::memory_order_acquire) < 500; }
 
 template <class F>
 F orig(int i) {
@@ -112,6 +117,10 @@ bool writeSlot(void** slot, void* value) {
 // Puts back every slot that still holds ours (one another overlay hooked after us stays as it is: ours then passes
 // through, and this module is never unloaded before the game ends).
 void unpatchAll() {
+    for (Patch& p : g_outer) {
+        if (p.on && *p.slot == p.mine) writeSlot(p.slot, p.orig);
+        p.on = false;
+    }
     for (int i = kPatches - 1; i >= 0; --i) {
         Patch& p = g_patch[i];
         if (!p.on) continue;
@@ -245,6 +254,13 @@ struct Renderer {
     HANDLE fenceEvent = nullptr;
     uint64_t fenceValue = 0;
     Ctx ctx[kFrames];
+    // The solid things' own, where they go into the game's picture before frame generation sees it.
+    Ctx solid[kFrames];
+    ID3D12GraphicsCommandList* solidList = nullptr;
+    ID3D12DescriptorHeap *solidRtv = nullptr, *solidSrv = nullptr;
+    uint32_t solidFrame = 0;
+    ID3D12Fence* solidFence = nullptr;  // on the game's own queue; `queue` may be frame generation's
+    uint64_t solidValue = 0;
     uint32_t frame = 0;
     int skips = 0, queueTries = 0;
     bool deviceReady = false;
@@ -346,7 +362,11 @@ void closeSection(Renderer& r) {
 // Everything of the device: released once the GPU is done with it, if that happens within `ms`; else forgotten (left
 // allocated: freeing what the GPU may still read is worse than a leak), so nothing of it is used again either way.
 void releaseDevice(Renderer& r, DWORD ms) {
-    const bool done = !r.fence || waitFence(r, r.fenceValue, ms);
+    bool done = !r.fence || waitFence(r, r.fenceValue, ms);
+    for (DWORD i = 0; done && r.solidFence && r.solidFence->GetCompletedValue() < r.solidValue; ++i) {
+        if (i >= ms) done = false;
+        else Sleep(1);
+    }
     auto drop = [done](auto*& p) {
         if (done) release(p);
         else p = nullptr;
@@ -357,6 +377,7 @@ void releaseDevice(Renderer& r, DWORD ms) {
         drop(c.alloc);
         c = Ctx{};
     }
+    scene3d::forget(done);
     drop(r.tex);
     drop(r.cursorTex);
     drop(r.list);
@@ -366,6 +387,15 @@ void releaseDevice(Renderer& r, DWORD ms) {
     drop(r.root);
     drop(r.srvHeap);
     drop(r.rtvHeap);
+    for (Ctx& c : r.solid) {
+        drop(c.alloc);
+        c = Ctx{};
+    }
+    drop(r.solidList);
+    drop(r.solidFence);
+    r.solidValue = 0;
+    drop(r.solidRtv);
+    drop(r.solidSrv);
     drop(r.queue);
     drop(r.sc3);
     drop(r.dev);
@@ -415,7 +445,7 @@ bool makeDevice(Renderer& r) {
     release(blob);
     if (!check(hr, "CreateRootSignature")) return false;
 
-    D3D12_DESCRIPTOR_HEAP_DESC sh{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    D3D12_DESCRIPTOR_HEAP_DESC sh{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 + kFrames, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (!check(r.dev->CreateDescriptorHeap(&sh, IID_PPV_ARGS(&r.srvHeap)), "CreateDescriptorHeap (SRV)")) return false;
     D3D12_DESCRIPTOR_HEAP_DESC rh{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     if (!check(r.dev->CreateDescriptorHeap(&rh, IID_PPV_ARGS(&r.rtvHeap)), "CreateDescriptorHeap (RTV)")) return false;
@@ -854,6 +884,13 @@ void drawFrame(IDXGISwapChain* sc) {
         const size_t nWords = readWords(sc, words, 256);
         uintptr_t q = 0;
         const Found how = pickQueue(c, static_cast<size_t>(n), reinterpret_cast<uintptr_t>(r.dev), words, nWords, t_lastDirect, GetTickCount64(), q);
+        // Any other than the swap chain's own may be a second one beside it (frame generation has its own): what is drawn
+        // there reaches a picture already on the screen, and Windows takes the device away (DXGI_ERROR_ACCESS_DENIED, the
+        // game closes; SIX M, 2026-12-30). So the others only count once the right one has had its time to show itself.
+        if (how != Found::None && how != Found::InSwapChain && r.queueTries < 400) {
+            ++r.queueTries;
+            return;
+        }
         if (how == Found::None) {
             if (++r.queueTries > kMaxQueueTries) failNow("the game's command queue was not found in " + std::to_string(kMaxQueueTries) + " frames");
             return;
@@ -863,6 +900,8 @@ void drawFrame(IDXGISwapChain* sc) {
         nuisurf::note(std::string("in-game pages: the game's command queue is ") + foundName(how));
     }
     g_lastReady.store(GetTickCount64(), std::memory_order_release);
+    const bool outer = outerLives();
+    if (!outer) scene3d::shown(r.sc3);
     shotStep(r);  // before the page: it is not in the picture
     if (!v.shown || !v.gen) return;
 
@@ -951,6 +990,9 @@ void drawFrame(IDXGISwapChain* sc) {
         copyRect(l, r.cursorTex, c.upload, curAt, cur);
         barrier(l, r.cursorTex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
+    // A resource's solid things (scene3d.h), under the pages.
+    if (target == Target::Sdr && !outer) scene3d::watch(l, bb, static_cast<uint32_t>(bd.Width), bd.Height, static_cast<uint32_t>(bd.Format), r.fenceValue + 1, r.fence->GetCompletedValue());
+    const bool solid = target == Target::Sdr && !outer && scene3d::record(r.dev, l, static_cast<uint32_t>(bd.Width), bd.Height, r.fenceValue + 1, r.fence->GetCompletedValue());
     const bool drawPage = r.texState == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     barrier(l, bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = r.rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -966,6 +1008,19 @@ void drawFrame(IDXGISwapChain* sc) {
     l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     const float linear = target == Target::Linear ? 1.0f : 0.0f;
     D3D12_GPU_DESCRIPTOR_HANDLE table = r.srvHeap->GetGPUDescriptorHandleForHeapStart();
+    if (solid) {
+        const UINT at = 2 + r.frame % kFrames;
+        D3D12_CPU_DESCRIPTOR_HANDLE to = r.srvHeap->GetCPUDescriptorHandleForHeapStart();
+        to.ptr += static_cast<SIZE_T>(at) * r.srvStep;
+        r.dev->CreateShaderResourceView(scene3d::target(), nullptr, to);
+        D3D12_GPU_DESCRIPTOR_HANDLE from = table;
+        from.ptr += static_cast<UINT64>(at) * r.srvStep;
+        const Quad q = full();
+        const float k[8] = {q.x0, q.y0, q.x1, q.y1, linear, kLinearWhite, 0, 0};
+        l->SetGraphicsRoot32BitConstants(0, 8, k, 0);
+        l->SetGraphicsRootDescriptorTable(1, from);
+        l->DrawInstanced(4, 1, 0, 0);
+    }
     if (drawPage) {
         const Quad q = full();
         const float k[8] = {q.x0, q.y0, q.x1, q.y1, linear, kLinearWhite, 0, 0};
@@ -998,6 +1053,96 @@ void drawFrame(IDXGISwapChain* sc) {
     g_draws.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The solid things into the picture the game hands to frame generation. Everything it makes of that picture then has them
+// where they belong, the ones in between too: there they move with the room, as the game's own furniture does.
+void drawSolids(IDXGISwapChain* outer) {
+    Renderer& r = g_r;
+    if (!r.deviceReady || !r.root) return;  // DXGI's Present sets these up
+    // The queue this thread drew the picture on: what it submitted to last.
+    ID3D12CommandQueue* queue = reinterpret_cast<ID3D12CommandQueue*>(t_lastDirect.queue);
+    if (!queue || t_lastDirect.device != reinterpret_cast<uintptr_t>(r.dev)) return;
+    if (!r.solidFence && FAILED(r.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&r.solidFence)))) return;
+    IDXGISwapChain3* sc = nullptr;
+    if (FAILED(outer->QueryInterface(IID_PPV_ARGS(&sc))) || !sc) return;
+    scene3d::shown(sc);
+    ID3D12Resource* bb = nullptr;
+    const HRESULT got = sc->GetBuffer(sc->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&bb));
+    sc->Release();
+    if (FAILED(got) || !bb) return;
+    struct Bb { ID3D12Resource* p; ~Bb() { p->Release(); } } hold{bb};
+    const D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    const uint32_t cs = g_csChain.load(std::memory_order_acquire) == r.chain ? g_cs.load(std::memory_order_relaxed) : CS_UNKNOWN;
+    if (targetOf(static_cast<uint32_t>(bd.Format), cs) != Target::Sdr) return;
+    ID3D12PipelineState* pso = psoFor(r, bd.Format);
+    if (!pso) return;
+    if (!r.solidList) {
+        D3D12_DESCRIPTOR_HEAP_DESC h{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        D3D12_DESCRIPTOR_HEAP_DESC v{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kFrames, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        for (Ctx& c : r.solid)
+            if (!c.alloc && FAILED(r.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&c.alloc)))) return;
+        if (!r.solidRtv && FAILED(r.dev->CreateDescriptorHeap(&h, IID_PPV_ARGS(&r.solidRtv)))) return;
+        if (!r.solidSrv && FAILED(r.dev->CreateDescriptorHeap(&v, IID_PPV_ARGS(&r.solidSrv)))) return;
+        if (FAILED(r.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, r.solid[0].alloc, nullptr, IID_PPV_ARGS(&r.solidList)))) return;
+        r.solidList->Close();
+    }
+    const uint32_t at = r.solidFrame % kFrames;
+    Ctx& c = r.solid[at];
+    for (int i = 0; r.solidFence->GetCompletedValue() < c.fence; ++i) {
+        if (i > 50) return;
+        Sleep(1);
+    }
+    if (FAILED(c.alloc->Reset()) || FAILED(r.solidList->Reset(c.alloc, nullptr))) return;
+    ID3D12GraphicsCommandList* l = r.solidList;
+    const uint32_t w = static_cast<uint32_t>(bd.Width);
+    scene3d::watch(l, bb, w, bd.Height, static_cast<uint32_t>(bd.Format), r.solidValue + 1, r.solidFence->GetCompletedValue());
+    if (scene3d::record(r.dev, l, w, bd.Height, r.solidValue + 1, r.solidFence->GetCompletedValue())) {
+        barrier(l, bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = r.solidRtv->GetCPUDescriptorHandleForHeapStart();
+        r.dev->CreateRenderTargetView(bb, nullptr, rtv);
+        l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        const D3D12_VIEWPORT vp{0, 0, static_cast<float>(bd.Width), static_cast<float>(bd.Height), 0, 1};
+        const D3D12_RECT sr{0, 0, static_cast<LONG>(bd.Width), static_cast<LONG>(bd.Height)};
+        l->RSSetViewports(1, &vp);
+        l->RSSetScissorRects(1, &sr);
+        l->SetGraphicsRootSignature(r.root);
+        l->SetDescriptorHeaps(1, &r.solidSrv);
+        l->SetPipelineState(pso);
+        l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        D3D12_CPU_DESCRIPTOR_HANDLE to = r.solidSrv->GetCPUDescriptorHandleForHeapStart();
+        D3D12_GPU_DESCRIPTOR_HANDLE from = r.solidSrv->GetGPUDescriptorHandleForHeapStart();
+        to.ptr += static_cast<SIZE_T>(at) * r.srvStep;
+        from.ptr += static_cast<UINT64>(at) * r.srvStep;
+        r.dev->CreateShaderResourceView(scene3d::target(), nullptr, to);
+        const Quad q = full();
+        const float k[8] = {q.x0, q.y0, q.x1, q.y1, 0.0f, kLinearWhite, 0, 0};
+        l->SetGraphicsRoot32BitConstants(0, 8, k, 0);
+        l->SetGraphicsRootDescriptorTable(1, from);
+        l->DrawInstanced(4, 1, 0, 0);
+        barrier(l, bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    }
+    if (!check(l->Close(), "CommandList::Close (solid things)")) return;
+    ID3D12CommandList* lists[] = {l};
+    orig<EclFn>(P_ECL)(queue, 1, lists);
+    if (!check(queue->Signal(r.solidFence, ++r.solidValue), "CommandQueue::Signal")) return;
+    c.fence = r.solidValue;
+    ++r.solidFrame;
+}
+bool solidsCpp(IDXGISwapChain* sc) {
+    try {
+        drawSolids(sc);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+int solidsSeh(IDXGISwapChain* sc) {
+    __try {
+        return solidsCpp(sc) ? 0 : 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 2;
+    }
+}
+
 // drawFrame with every exception kept in here: an SEH one (an access violation) and a C++ one each end the
 // drawing for the session instead of the game.
 bool drawCpp(IDXGISwapChain* sc) {
@@ -1017,10 +1162,127 @@ int drawSeh(IDXGISwapChain* sc) {
 }
 
 thread_local int t_depth = 0;  // Present1 may be inside Present (or the other way) in some runtime: draw once
+thread_local int t_outer = 0;
+
+void onOuter(IDXGISwapChain* sc, UINT flags) {
+    if (t_outer != 1 || (flags & DXGI_PRESENT_TEST) || !g_on.load(std::memory_order_acquire)) return;
+    g_outerAt.store(GetTickCount64(), std::memory_order_release);
+    AcquireSRWLockExclusive(&g_drawLock);
+    const int r = g_on.load(std::memory_order_acquire) ? solidsSeh(sc) : 0;
+    ReleaseSRWLockExclusive(&g_drawLock);
+    if (r) failNow(r == 1 ? "a C++ exception while drawing solid things" : "an access violation while drawing solid things");
+}
+HRESULT STDMETHODCALLTYPE outerHook(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    InHook in;
+    ++t_outer;
+    onOuter(sc, flags);
+    const HRESULT hr = reinterpret_cast<PresentFn>(g_outer[0].orig)(sc, sync, flags);
+    --t_outer;
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE outer1Hook(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
+    InHook in;
+    ++t_outer;
+    onOuter(sc, flags);
+    const HRESULT hr = reinterpret_cast<Present1Fn>(g_outer[1].orig)(sc, sync, flags, p);
+    --t_outer;
+    return hr;
+}
+
+// Frame generation's swap chain calls DXGI's from its own Present, so while that runs it is on this thread's stack: an
+// object of a frame generation module's own class that holds DXGI's chain.
+std::string moduleOf(const void* p);
+bool peek(const void* at, void* to, size_t n) {
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), at, to, n, &got) && got == n;
+}
+bool isGenModule(const std::string& m) {
+    return _stricmp(m.c_str(), "sl.interposer.dll") == 0 || _strnicmp(m.c_str(), "amd_fidelityfx", 14) == 0 || _strnicmp(m.c_str(), "ffx_", 4) == 0;
+}
+void takeOuter(void** table, const std::string& how) {
+    void* vt[40];
+    if (!peek(table, vt, sizeof vt)) return;
+    Patch a{&table[kSlotPresent], vt[kSlotPresent], reinterpret_cast<void*>(&outerHook)}, b{&table[kSlotPresent1], vt[kSlotPresent1], reinterpret_cast<void*>(&outer1Hook)};
+    g_outer[1] = b, g_outer[0] = a;
+    if (writeSlot(b.slot, b.mine)) g_outer[1].on = true;
+    if (writeSlot(a.slot, a.mine)) g_outer[0].on = true;
+    nuisurf::note("in-game pages: solid things go in before frame generation (" + moduleOf(table) + ", " + how + ")");
+}
+// Streamline's own chain, by the name its class carries in the library. With frame generation running, DXGI's Present
+// comes from a thread of Streamline's, and nothing of the outer chain is on that stack.
+void** streamlineTable() {
+    auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(L"sl.interposer.dll"));
+    if (!base) return nullptr;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const uint32_t size = nt->OptionalHeader.SizeOfImage;
+    static const char name[] = ".?AUDXGISwapChain@interposer@sl@@";
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (sec[i].Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_DISCARDABLE)) continue;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(base), at = lo + sec[i].VirtualAddress;
+        const size_t n = sec[i].Misc.VirtualSize / 8;
+        const auto* p = reinterpret_cast<const uintptr_t*>(at);
+        for (size_t k = 0; k + 41 < n; ++k) {
+            // Before a class's table stands where its description is, and there, 12 bytes in, where its name is.
+            const uintptr_t d = p[k] - lo;
+            if (p[k] < lo || d + 24 > size || (d & 3)) continue;
+            uint32_t col[6];
+            memcpy(col, base + d, sizeof col);
+            if (col[0] != 1 || col[1] != 0 || col[5] != d || col[3] + 16 + sizeof name > size) continue;
+            if (!memcmp(base + col[3] + 16, name, sizeof name)) return reinterpret_cast<void**>(const_cast<uintptr_t*>(p + k + 1));
+        }
+    }
+    return nullptr;
+}
+void** streamlineTableSeh() {
+    __try {
+        return streamlineTable();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+void findOuter(IDXGISwapChain* sc) {
+    static bool named = false;
+    if (!named && !g_outer[0].on && GetModuleHandleW(L"sl.interposer.dll")) {
+        named = true;
+        void** t = streamlineTableSeh();
+        void* vt[41];
+        bool good = t && peek(t, vt, sizeof vt);
+        for (int i = 0; good && i < 41; ++i) good = isGenModule(moduleOf(vt[i]));
+        if (good) return takeOuter(t, "by its name");
+    }
+    static std::atomic<uint32_t> tries{0};
+    if (g_outer[0].on || t_outer) return;
+    const uint32_t n = tries.fetch_add(1, std::memory_order_relaxed);
+    if (n > 600 && n % 120) return;
+    if (!GetModuleHandleW(L"sl.interposer.dll") && n > 30) return;
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    uintptr_t at = reinterpret_cast<uintptr_t>(&lo) & ~uintptr_t{7};
+    uintptr_t seen = 0;
+    for (const uintptr_t end = std::min<uintptr_t>(hi, at + 24576); at + 8 <= end; at += 8) {
+        const uintptr_t p = *reinterpret_cast<const uintptr_t*>(at);
+        if ((p & 7) || p < 0x10000 || p == seen || p == reinterpret_cast<uintptr_t>(sc) || (p >= lo && p < hi)) continue;
+        seen = p;
+        uintptr_t words[48];
+        if (!peek(reinterpret_cast<const void*>(p), words, sizeof words)) continue;
+        bool holds = false;
+        for (int i = 1; i < 48; ++i) holds |= words[i] == reinterpret_cast<uintptr_t>(sc);
+        if (!holds || (words[0] & 7) || words[0] < 0x10000 || !isGenModule(moduleOf(reinterpret_cast<const void*>(words[0])))) continue;
+        void* vt[40];
+        if (!peek(reinterpret_cast<const void*>(words[0]), vt, sizeof vt) || !isGenModule(moduleOf(vt[kSlotPresent])) || !isGenModule(moduleOf(vt[kSlotPresent1])) ||
+            !isGenModule(moduleOf(vt[kSlotColorSpace]))) continue;
+        void** table = reinterpret_cast<void**>(words[0]);
+        takeOuter(table, "after " + std::to_string(n) + " pictures");
+        return;
+    }
+}
 
 void onPresent(IDXGISwapChain* sc, UINT flags) {
     if (t_depth != 1 || (flags & DXGI_PRESENT_TEST) || !g_on.load(std::memory_order_acquire)) return;
-    if (!TryAcquireSRWLockExclusive(&g_drawLock)) return;  // another thread is presenting: this frame goes without
+    findOuter(sc);
+    if (outerLives()) AcquireSRWLockExclusive(&g_drawLock);  // the solid things may be going into the next picture just now
+    else if (!TryAcquireSRWLockExclusive(&g_drawLock)) return;  // another thread is presenting: this frame goes without
     const int r = g_on.load(std::memory_order_acquire) ? drawSeh(sc) : 0;
     ReleaseSRWLockExclusive(&g_drawLock);
     if (r == 1) failNow("a C++ exception while drawing in the game's frame");
@@ -1116,19 +1378,29 @@ bool install(std::string& why) {
     IDXGIFactory2* factory = nullptr;
     IDXGISwapChain1* sc1 = nullptr;
     IDXGISwapChain3* sc3 = nullptr;
-    HRESULT hr = wnd ? createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)) : E_FAIL;
+    // On Windows' software device (WARP), whose objects have the same vtables. A device made on the graphics card is the
+    // game's own (there is one a process), and the probe's swap chain going away removed it in some starts: the game closed
+    // with DXGI_ERROR_ACCESS_DENIED within 40 ms (SIX M, 2026-12-30). On the card only where there is no WARP.
+    HRESULT hr = wnd ? createFactory(IID_PPV_ARGS(&factory)) : E_FAIL;
+    IDXGIFactory4* f4 = nullptr;
+    IDXGIAdapter* warp = nullptr;
+    if (factory && SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&f4)))) f4->EnumWarpAdapter(IID_PPV_ARGS(&warp));
+    if (SUCCEEDED(hr)) {
+        if (!warp || FAILED(createDevice(warp, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) {
+            nuisurf::note("in-game pages: no software device for the probe; using the game's");
+            hr = createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
+        }
+    }
+    release(warp);
+    release(f4);
     if (!wnd) why = "cannot make the probe window (error " + std::to_string(GetLastError()) + ")";
-    else if (FAILED(hr)) why = "D3D12CreateDevice failed (" + hex(hr) + ")";
+    else if (FAILED(hr)) why = "CreateDXGIFactory1 or D3D12CreateDevice failed (" + hex(hr) + ")";
     if (dev) {
         D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
         hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
         if (FAILED(hr)) why = "CreateCommandQueue failed (" + hex(hr) + ")";
     }
     if (queue) {
-        hr = createFactory(IID_PPV_ARGS(&factory));
-        if (FAILED(hr)) why = "CreateDXGIFactory1 failed (" + hex(hr) + ")";
-    }
-    if (factory) {
         DXGI_SWAP_CHAIN_DESC1 sd{};
         sd.Width = 16;
         sd.Height = 16;

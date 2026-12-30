@@ -116,6 +116,7 @@ struct Env {
     // GetVimpWallet and AddVimpWallet (storycash.h): the pocket money, for giving some to another player.
     bool (*wallet)(int64_t& pocket) = nullptr;
     bool (*addToWallet)(int64_t amount) = nullptr;
+    bool (*nameBlip)(int blip, const char* name) = nullptr;  // SIX M: a script's own words on its map icon
     // SetVimpScenes and GetVimpScenes (sceneshare.h): the cutscenes of friends on each other's screens.
     bool (*setScenes)(const std::string& text) = nullptr;
     bool (*scenes)(bool& playing, bool& shown, std::vector<uint32_t>& ids) = nullptr;

@@ -18,6 +18,7 @@
 #include "script_sandbox.h"
 #include "scripterror.h"
 #include "scripts.h"
+#include "scene3d.h"
 #include "native_prompts.h"
 #include "voice.h"
 #include "filecache.h"
@@ -1396,6 +1397,36 @@ void drawReserve(lua_State* L) {
     if (!g_drawFrame.reserve()) luaL_error(L, "resource drawing frame limit reached");
 }
 
+// SIX M: solid things of a resource's own, standing in the world (scene3d.h).
+int l_scene_works(lua_State* L) { return lua_pushboolean(L, scene3d::works()), 1; }
+int l_scene_mesh(lua_State* L) {
+    size_t n;
+    const char* p = luaL_checklstring(L, 1, &n);
+    return lua_pushinteger(L, scene3d::mesh(p, n)), 1;
+}
+int l_scene_picture(lua_State* L) {
+    size_t n;
+    const char* p = luaL_checklstring(L, 1, &n);
+    return lua_pushinteger(L, scene3d::picture(p, n)), 1;
+}
+// (x, y, z, things, capsules, lights, light from above r, g, b, from below r, g, b)
+int l_scene_show(lua_State* L) {
+    const double o[3] = {luaL_checknumber(L, 1), luaL_checknumber(L, 2), luaL_checknumber(L, 3)};
+    size_t a, b, c;
+    const char *t = luaL_checklstring(L, 4, &a), *k = luaL_checklstring(L, 5, &b), *l = luaL_checklstring(L, 6, &c);
+    float amb[6];
+    for (int i = 0; i < 6; ++i) amb[i] = static_cast<float>(luaL_checknumber(L, 7 + i));
+    return lua_pushboolean(L, scene3d::show(o, t, a, k, b, l, c, amb)), 1;
+}
+int l_scene_clear(lua_State*) { return scene3d::clear(), 0; }
+int l_scene_behind(lua_State* L) { return scene3d::behind(static_cast<float>(luaL_checknumber(L, 1))), 0; }
+// SIX M: SetVimpBlipName(blip, name): the words the map shows for a script's own icon, at most 39 bytes. False where it cannot.
+int l_blip_name(lua_State* L) {
+    const int blip = static_cast<int>(luaL_checkinteger(L, 1));
+    const char* name = luaL_checkstring(L, 2);
+    lua_pushboolean(L, g_env.nameBlip && blip && *name && strlen(name) < 40 && g_env.nameBlip(blip, name));
+    return 1;
+}
 int l_draw_text(lua_State* L) {
     size_t n;
     const char* text = drawTextArg(L, n);
@@ -2259,7 +2290,12 @@ bool gameFocused();
 // while a page holds the keyboard, blockGameInput hides the d-pad, A and B from every other reader of the pad.
 int h_pad_buttons(lua_State* L) {
     using PadFn = BOOL (*)(VhPad*);  // looked up: getPadState is newer than ViceHook 0.3.2 (sdk/inc/main.h)
-    static const PadFn get = reinterpret_cast<PadFn>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "getPadState"));
+    // LuzHook (the co-op story) has the same function with the same pad.
+    static const PadFn get = [] {
+        HMODULE m = GetModuleHandleW(L"ViceHook.dll");
+        if (!m) m = GetModuleHandleW(L"LuzHook.dll");
+        return m ? reinterpret_cast<PadFn>(GetProcAddress(m, "getPadState")) : nullptr;
+    }();
     VhPad pad{};
     const bool front = nui::ingame() ? gameFocused() : gameFocused() || (nui::focused() && nui::helperFocused());
     if (front && get && get(&pad)) lua_pushinteger(L, pad.buttons);
@@ -2486,7 +2522,8 @@ bool startResource(const std::string& name, const std::vector<std::string>& scri
     luaL_unref(L, LUA_REGISTRYINDEX, hostRef);
     const std::pair<const char*, lua_CFunction> drawFns[] = {
         {"DrawVimpText", l_draw_text}, {"MeasureVimpText", l_measure_text}, {"DrawVimpRect", l_draw_rect},
-        {"GetVimpWallet", l_wallet}, {"AddVimpWallet", l_add_wallet},
+        {"SetVimpBlipName", l_blip_name}, {"VimpSceneWorks", l_scene_works}, {"VimpSceneMesh", l_scene_mesh},
+        {"VimpScenePicture", l_scene_picture}, {"VimpSceneShow", l_scene_show}, {"VimpSceneClear", l_scene_clear}, {"VimpSceneBehind", l_scene_behind}, {"GetVimpWallet", l_wallet}, {"AddVimpWallet", l_add_wallet},
         {"SetVimpScenes", l_set_scenes}, {"GetVimpScenes", l_scenes},
         {"SetGamePadBlocked", l_block_pad},
         {"GetVehicleDeformationData", l_get_vehicle_deformation},
@@ -2884,6 +2921,7 @@ void rollUsage(uint64_t now) {
 }
 
 void tick() {
+    scene3d::onTick();
     g_tellingError = false;
     if (g_prof.on() && g_prof.frame(profNow()))
         g_profSaid.push_back("Stopped the recording after " + std::to_string(g_prof.frames()) + " frames" +
@@ -3004,6 +3042,7 @@ void beginDrawFrame() { g_drawFrame.begin(); }
 const std::vector<resource_draw::Command>& drawCommands() { return g_drawFrame.commands(); }
 
 void reset() {
+    scene3d::drop();
     while (!g_vms.empty()) stopResource(std::string(g_vms.back()->name));
     g_drawFrame.clear();
     g_keys.clear();  // none of them belongs to a resource that runs now
