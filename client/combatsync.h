@@ -459,6 +459,8 @@ struct GameCopy : combat::CopyView {
     Ped ped, me;
     Vehicle car;
     bool dmg = false, hp = false;
+    uint16_t id = 0;     // whose copy, for the log
+    bool npc = false;    // a shared person's, not a player's
     bool quiet = false;  // a shared person's copy with no health part: no set, nothing said
     bool health(int& h) override { h = ENTITY::GET_ENTITY_HEALTH(ped); return true; }
     bool dead() override { return ENTITY::IS_ENTITY_DEAD(ped) != 0; }
@@ -473,7 +475,8 @@ struct GameCopy : combat::CopyView {
         }
         csync::setHealth(ped, h, Entity{});
     }
-    void kill() override { killCopy(ped, id, hp); }
+    // A shared person (SIX M) is left as before: only a player's copy is given the health part to die with.
+    void kill() override { if (hp || !npc) killCopy(ped, id, hp); }
     bool pos(float out[3]) override {
         Vector3 c = ENTITY::GET_ENTITY_COORDS(ped, FALSE);
         out[0] = c.x, out[1] = c.y, out[2] = c.z;
@@ -610,6 +613,8 @@ void step(Ped me, uint64_t now) {
         g.me = me;
         g.car = car;
         g.dmg = hasDamage(rm.ped);
+        g.id = id;
+        g.npc = npc;
         g.hp = hasHealth(rm.ped);
         if (npc && !g.hp) {
             // A shared person's copy the game gave no health part (12-12 test of 0.2.8-beta.1: most of them; the owner's
