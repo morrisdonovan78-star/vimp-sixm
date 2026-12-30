@@ -85,6 +85,7 @@ struct Vm {
     lua_State* L = nullptr;
     std::map<std::string, std::string> kvp;
     bool kvpDirty = false;
+    bool kvpSoon = false;  // nui_open changed: another program (the controller helper) waits for it in the file
     bool js = false;
     bool cs = false;
     // resmon (the F8 console): the time its Lua took in the second being counted, and in the last whole one.
@@ -1338,8 +1339,10 @@ void kvpSave(Vm* vm) {
     } else if (FILE* f = fopen(path.c_str(), "wb")) {
         fwrite(out.data(), 1, out.size(), f);
         fclose(f);
+    } else {
+        return;  // read by someone at that instant: still to be written
     }
-    vm->kvpDirty = false;
+    vm->kvpDirty = vm->kvpSoon = false;
 }
 
 int h_resource_name(lua_State* L) { lua_pushstring(L, vmOf(L)->name.c_str()); return 1; }
@@ -2329,9 +2332,11 @@ int h_kvp_get(lua_State* L) {
 
 int h_kvp_set(lua_State* L) {
     Vm* vm = vmOf(L);
-    if (lua_isnil(L, 2)) vm->kvp.erase(luaL_checkstring(L, 1));
-    else vm->kvp[luaL_checkstring(L, 1)] = luaL_checkstring(L, 2);
+    const std::string key = luaL_checkstring(L, 1);
+    if (lua_isnil(L, 2)) vm->kvp.erase(key);
+    else vm->kvp[key] = luaL_checkstring(L, 2);
     vm->kvpDirty = true;
+    if (key == "nui_open") vm->kvpSoon = true;
     return 0;
 }
 
@@ -3030,6 +3035,8 @@ void tick() {
             break;
         }
     rollUsage(GetTickCount64());
+    for (auto& v : g_vms)
+        if (v->kvpSoon) kvpSave(v.get());
     static uint64_t lastSave = 0;
     if (GetTickCount64() - lastSave > 5000) {
         lastSave = GetTickCount64();
