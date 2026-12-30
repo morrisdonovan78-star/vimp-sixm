@@ -149,7 +149,7 @@ set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
 add_subdirectory("${OPUS_DIR}" opus EXCLUDE_FROM_ALL)
 
-add_library(vimp SHARED vimp.cpp trace.cpp scripts.cpp script_sandbox.cpp nui.cpp nui_surface.cpp nui_frame.cpp scene3d.cpp mouseblock.cpp syscursor.cpp native_prompts.cpp voice.cpp ui_fonts.rc
+add_library(vimp SHARED vimp.cpp trace.cpp scripts.cpp script_sandbox.cpp nui.cpp nui_surface.cpp nui_frame.cpp scene3d.cpp slframe.cpp mouseblock.cpp syscursor.cpp native_prompts.cpp voice.cpp ui_fonts.rc
             ../third_party/minhook/src/buffer.c ../third_party/minhook/src/hook.c ../third_party/minhook/src/trampoline.c
             ../third_party/minhook/src/hde/hde64.c
             "${CMAKE_CURRENT_BINARY_DIR}/gen/version.rc")
@@ -408,7 +408,7 @@ target_compile_options(chatcmd_test PRIVATE /W4 /EHsc /utf-8)
 add_executable(ui_preview ui_preview.cpp ui_fonts.rc)
 target_compile_options(ui_preview PRIVATE /W4 /EHsc /utf-8)
 # scripts_test: the client scripts (scripts.cpp) against a real vimp-server, natives stubbed, no game.
-add_executable(scripts_test scripts_test.cpp scripts.cpp script_sandbox.cpp nui.cpp nui_surface.cpp nui_frame.cpp scene3d.cpp mouseblock.cpp syscursor.cpp native_prompts.cpp voice.cpp)
+add_executable(scripts_test scripts_test.cpp scripts.cpp script_sandbox.cpp nui.cpp nui_surface.cpp nui_frame.cpp scene3d.cpp slframe.cpp mouseblock.cpp syscursor.cpp native_prompts.cpp voice.cpp)
 target_compile_definitions(scripts_test PRIVATE VICEHOOK_BUILDING VIMP_VERSION_STR="${VIMP_VERSION}")
 target_include_directories(scripts_test PRIVATE "${VICEHOOK_DIR}/sdk/inc" "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_link_libraries(scripts_test PRIVATE ws2_32 lua54 opus winmm shcore windowscodecs ole32)

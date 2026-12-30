@@ -4,6 +4,8 @@ cbuffer Frame : register(b0) {
     float4x4 vp;        // place (from the scene's origin) to clip space
     float4 eye;         // the camera, from the origin; w: how many capsules
     float4 ambUp, ambDown;  // light from above and below
+    float4 dep;         // x: 1 = the picture's own depth is there; y, z: how it is made (y / far + z)
+    float4 dep2;        // from a place in the window to one in the depth: scale, then start
     float4 lightPos[8]; // xyz, reach
     float4 lightCol[8]; // rgb; w of the first: how many
     float4 capA[96];    // xyz, radius
@@ -13,9 +15,10 @@ cbuffer Draw : register(b1) { uint first; };
 struct Inst { float4 r0, r1, r2, tint, mat; };
 StructuredBuffer<Inst> insts : register(t1);
 Texture2D tex : register(t0);
+Texture2D<float> deep : register(t2);
 SamplerState smp : register(s0);
 struct V { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD; float4 c : COLOR; uint i : SV_InstanceID; };
-struct P { float4 h : SV_Position; float3 w : W; float3 n : N; float2 uv : T; float4 c : C; nointerpolation float4 m : M; };
+struct P { float4 h : SV_Position; float3 w : W; float3 n : N; float2 uv : T; float4 c : C; nointerpolation float4 m : M; float far : F; };
 P vs(V v) {
     Inst k = insts[first + v.i];
     P o;
@@ -24,6 +27,7 @@ P vs(V v) {
     o.n = float3(dot(k.r0.xyz, v.n), dot(k.r1.xyz, v.n), dot(k.r2.xyz, v.n));
     float4 h = mul(vp, float4(o.w, 1));
     o.h = float4(h.xy, 0.05, h.w);  // depth of our own: 0.05 m in front of the eye is 1, far away is 0
+    o.far = h.w;
     o.uv = v.uv;
     o.c = v.c * k.tint;
     o.m = k.mat;
@@ -40,6 +44,17 @@ float capsule(float3 ro, float3 rd, float3 a, float3 b, float r) {
     float side = (h >= 0 && y > 0 && y < baba) ? t : (h >= 0 && eh >= 0) ? et : 1e9;
     return side > 0 ? side : 1e9;
 }
+// How much of a place is not behind something of the game: the four nearest places of its depth, weighed.
+float open(float2 at, float far) {
+    float2 q = at * dep2.xy + dep2.zw - 0.5, b = floor(q), k = q - b;
+    float near = far - (0.012 + far * 0.006);
+    float4 s;
+    [unroll] for (int i = 0; i < 4; i++) {
+        float d = deep.Load(int3(int2(b) + int2(i & 1, i >> 1), 0));
+        s[i] = dep.y / max(d - dep.z, 1e-7) >= near ? 1 : 0;
+    }
+    return lerp(lerp(s.x, s.y, k.x), lerp(s.z, s.w, k.x), k.y);
+}
 // A room to be mirrored: dark below, a warm ceiling with bright lamps.
 float3 room(float3 d, float rough) {
     float3 c = lerp(ambDown.rgb, ambUp.rgb, smoothstep(-0.3, 0.7, d.z));
@@ -52,10 +67,16 @@ float4 ps(P i, bool front : SV_IsFrontFace) : SV_Target {
     float3 look = i.w - eye.xyz;
     float dist = length(look);
     look /= dist;
+    float seen = 1;
+    if (dep.x > 0.5) {
+        seen = open(i.h.xy, i.far);
+        if (seen < 0.02) discard;
+    } else {
     uint caps = (uint)eye.w;
     float near = 1e9;
     [loop] for (uint k = 0; k < caps; k++) near = min(near, capsule(eye.xyz, look, capA[k].xyz, capB[k].xyz, capA[k].w));
     if (near < dist - 0.004) discard;
+    }
     float4 t = tex.Sample(smp, i.uv) * i.c;
     if (t.a < 0.004) discard;
     // mat: gloss, metal, own light, 1 = not lit at all
@@ -91,5 +112,6 @@ float4 ps(P i, bool front : SV_IsFrontFace) : SV_Target {
     // Bright things roll off softly instead of being cut.
     col = col / (1 + max(col - 0.75, 0) * 0.55);
     col = pow(saturate(col), 1 / 2.2);
+    t.a *= seen;
     return float4(col * t.a, t.a);
 }

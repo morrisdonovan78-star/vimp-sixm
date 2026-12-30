@@ -21,6 +21,7 @@
 #include "nui_frame.h"
 #include "nui_frame_shaders.h"
 #include "scene3d.h"
+#include "slframe.h"
 #include "nui_surface.h"
 #include "shot.h"
 
@@ -1065,6 +1066,9 @@ void drawSolids(IDXGISwapChain* outer) {
     IDXGISwapChain3* sc = nullptr;
     if (FAILED(outer->QueryInterface(IID_PPV_ARGS(&sc))) || !sc) return;
     scene3d::shown(sc);
+    slframe::hook();
+    const slframe::Given given = slframe::take();
+    scene3d::given(given);
     ID3D12Resource* bb = nullptr;
     const HRESULT got = sc->GetBuffer(sc->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&bb));
     sc->Release();

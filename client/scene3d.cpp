@@ -1,5 +1,6 @@
 // scene3d.cpp: see scene3d.h.
 #include "scene3d.h"
+#include "slframe.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -136,7 +137,7 @@ bool cameraNow(const double origin[3], float vp[16], float eye[3]) {
 
 // ---- the drawing (the presenting thread only) ----------------------------------------------------------------------
 struct FrameCb {
-    float vp[16], eye[4], up[4], down[4], lightPos[kLights][4], lightCol[kLights][4], capA[kCapsules][4], capB[kCapsules][4];
+    float vp[16], eye[4], up[4], down[4], dep[4], dep2[4], lightPos[kLights][4], lightCol[kLights][4], capA[kCapsules][4], capB[kCapsules][4];
 };
 struct Thing {
     uint32_t mesh, picture;
@@ -161,6 +162,7 @@ struct Gpu {
     std::vector<Gone> gone;
 };
 Gpu g;
+slframe::Given g_given;                // of the picture that comes next
 constexpr uint64_t kCbAt = 0, kThingsAt = 8192, kFrameBytes = kThingsAt + kThings * 80 + 8 * 8192;
 static_assert(sizeof(FrameCb) <= kThingsAt);
 
@@ -235,7 +237,8 @@ bool start(ID3D12Device* dev) {
     const auto serialize = reinterpret_cast<Serialize>(GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12SerializeRootSignature"));
     if (!serialize) return bad("D3D12SerializeRootSignature", E_NOINTERFACE);
     const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
-    D3D12_ROOT_PARAMETER p[4] = {};
+    const D3D12_DESCRIPTOR_RANGE range2{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, 0};
+    D3D12_ROOT_PARAMETER p[5] = {};
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     p[0].Descriptor = {0, 0};
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -244,13 +247,16 @@ bool start(ID3D12Device* dev) {
     p[2].Descriptor = {1, 0};
     p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     p[3].DescriptorTable = {1, &range};
+    p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p[4].DescriptorTable = {1, &range2};
+    p[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_STATIC_SAMPLER_DESC s{};
     s.Filter = D3D12_FILTER_ANISOTROPIC;
     s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
     s.MaxAnisotropy = 8;
     s.MaxLOD = D3D12_FLOAT32_MAX;
     s.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    const D3D12_ROOT_SIGNATURE_DESC rd{4, p, 1, &s, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    const D3D12_ROOT_SIGNATURE_DESC rd{5, p, 1, &s, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     ID3DBlob *blob = nullptr, *err = nullptr;
     const HRESULT hs = serialize(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err);
     release(err);
@@ -258,7 +264,7 @@ bool start(ID3D12Device* dev) {
     const HRESULT hr = dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g.root));
     release(blob);
     if (FAILED(hr)) return bad("the root signature", hr);
-    if (!pipeline(false, &g.solid) || !pipeline(true, &g.blend) || !heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kPictures, true, &g.srv) ||
+    if (!pipeline(false, &g.solid) || !pipeline(true, &g.blend) || !heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kPictures + kFramesKept, true, &g.srv) ||
         !heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false, &g.rtv) || !heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false, &g.dsv))
         return false;
     g.step = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -525,6 +531,39 @@ void shown(IDXGISwapChain3* sc) {
 }
 
 ID3D12Resource* target() { return g.flat; }
+void given(const slframe::Given& what) { g_given = what; }
+
+// The camera the layer told for this very picture. False: none, or one that is not where the game's is.
+bool cameraGiven(const slframe::Given& k, const double origin[3], float vp[16], float eye[3]) {
+    if (!k.hasCam) return false;
+    const float* m = k.toClip;  // rows, for a row of place
+    if (std::fabs(m[11] - 1) > 0.01f || std::fabs(m[15]) > 0.01f || m[0] == 0) return false;
+    for (int i = 0; i < 3; ++i) {
+        eye[i] = static_cast<float>(double(k.pos[i]) - origin[i]);
+        if (!std::isfinite(eye[i]) || std::fabs(eye[i]) > 200) return false;
+    }
+    for (int c = 0; c < 4; ++c) {
+        double w = m[12 + c];
+        for (int i = 0; i < 3; ++i) {
+            const double a = double(k.right[i]) * m[c] + double(k.up[i]) * m[4 + c] + double(k.ahead[i]) * m[8 + c];
+            vp[i * 4 + c] = static_cast<float>(a);
+            w -= a * eye[i];
+        }
+        vp[12 + c] = static_cast<float>(w);
+    }
+    g_aspect.store(std::fabs(m[5] / m[0]), std::memory_order_relaxed);
+    return true;
+}
+// How a depth of the game's is read by a shader; unknown: not.
+DXGI_FORMAT depthView(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_UNORM: return DXGI_FORMAT_R16_UNORM;
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
 
 // ---- which frame's camera a picture was drawn with ------------------------------------------------------------------
 // Between the script's turn and the picture shown lie 0 to 3 frames: it depends on the card, the load and frame
@@ -748,7 +787,38 @@ bool record(ID3D12Device* dev, ID3D12GraphicsCommandList* l, uint32_t w, uint32_
     if (g.used[f] > fenceDone) return false;
     FrameCb cb{};
     float eye[3];
-    if (!cameraNow(g_shown.origin, cb.vp, eye)) return false;
+    const slframe::Given is = g_given;
+    g_given = {};
+    const bool exact = cameraGiven(is, g_shown.origin, cb.vp, eye);
+    if (!exact && !cameraNow(g_shown.origin, cb.vp, eye)) return false;
+    // The picture's own depth: what of the game stands before our things hides them, to the pixel.
+    bool deep = false;
+    D3D12_RESOURCE_DESC dd{};
+    if (exact && is.depth) {
+        dd = is.depth->GetDesc();
+        const DXGI_FORMAT seen = depthView(dd.Format);
+        deep = seen != DXGI_FORMAT_UNKNOWN && dd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && dd.SampleDesc.Count == 1 && !(dd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = seen;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2D.MipLevels = 1;
+        auto at = g.srv->GetCPUDescriptorHandleForHeapStart();
+        at.ptr += size_t(kPictures + f) * g.step;
+        if (deep) g.dev->CreateShaderResourceView(is.depth, &v, at);
+    }
+    float picX, picY, picW, picH;
+    pictureIn(w, h, picX, picY, picW, picH);
+    if (deep) {
+        const float dw = is.width ? float(is.width) : float(dd.Width), dh = is.height ? float(is.height) : float(dd.Height);
+        cb.dep[0] = 1, cb.dep[1] = is.toClip[14], cb.dep[2] = is.toClip[10];
+        cb.dep2[0] = dw / picW, cb.dep2[1] = dh / picH, cb.dep2[2] = is.left - picX * dw / picW, cb.dep2[3] = is.top - picY * dh / picH;
+    }
+    static int told = -1;
+    if (told != int(exact) + int(deep)) {
+        told = int(exact) + int(deep);
+        nuisurf::note(deep ? "solid things: with the picture's own camera and depth" : exact ? "solid things: with the picture's own camera" : "solid things: with the game's camera and the bodies' outlines");
+    }
     std::memcpy(cb.eye, eye, 12);
     const size_t nCaps = g_shown.capsules.size() / kCapsuleBytes, nLights = g_shown.lights.size() / kLightBytes;
     cb.eye[3] = static_cast<float>(nCaps);
@@ -812,6 +882,16 @@ bool record(ID3D12Device* dev, ID3D12GraphicsCommandList* l, uint32_t w, uint32_
     const auto at = g.frame[f]->GetGPUVirtualAddress();
     l->SetGraphicsRootConstantBufferView(0, at + kCbAt);
     l->SetGraphicsRootShaderResourceView(2, at + kThingsAt);
+    const auto was = static_cast<D3D12_RESOURCE_STATES>(is.state);
+    const bool turnIt = deep && !(was & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (deep) {
+        if (turnIt) barrier(l, is.depth, was, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        is.depth->AddRef();
+        g.gone.push_back({is.depth, fenceNow});
+        auto at4 = g.srv->GetGPUDescriptorHandleForHeapStart();
+        at4.ptr += UINT64(kPictures + f) * g.step;
+        l->SetGraphicsRootDescriptorTable(4, at4);
+    }
     int state = -1;
     {
     for (const Run& r : runs) {
@@ -826,6 +906,7 @@ bool record(ID3D12Device* dev, ID3D12GraphicsCommandList* l, uint32_t w, uint32_
         l->DrawInstanced(m.count, r.count, 0, 0);
     }
     }
+    if (turnIt) barrier(l, is.depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, was);
     barrier(l, g.colour, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
     barrier(l, g.flat, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
     l->ResolveSubresource(g.flat, 0, g.colour, 0, kColour);

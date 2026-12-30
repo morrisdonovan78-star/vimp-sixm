@@ -15,6 +15,7 @@ struct ID3D12Device;
 struct ID3D12GraphicsCommandList;
 struct ID3D12Resource;
 struct IDXGISwapChain3;
+namespace slframe { struct Given; }
 
 namespace scene3d {
 constexpr uint32_t kVertexBytes = 36;    // float3 place, float3 normal, float2 uv, 4 bytes colour (r, g, b, a)
@@ -38,6 +39,8 @@ void shown(IDXGISwapChain3* sc);                        // at every picture of t
 bool record(ID3D12Device* dev, ID3D12GraphicsCommandList* list, uint32_t w, uint32_t h, uint64_t fenceNow, uint64_t fenceDone);
 // Before it, with the back buffer as the game left it (in PRESENT): finds out which camera the pictures have.
 void watch(ID3D12GraphicsCommandList* list, ID3D12Resource* back, uint32_t w, uint32_t h, uint32_t format, uint64_t fenceNow, uint64_t fenceDone);
+// What the layer told of the picture that is drawn into next (slframe.h): its own camera and depth. Empty: none.
+void given(const slframe::Given& what);
 ID3D12Resource* target();
 void forget(bool release);                             // the device goes
 }  // namespace scene3d
