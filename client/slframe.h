@@ -13,6 +13,7 @@ struct Given {
     uint32_t left = 0, top = 0, width = 0, height = 0;  // the part of it that is used; 0: all
     uint32_t frame = 0;                       // the number of the frame
     bool hasCam = false;                      // the camera of that very frame:
+    float jitter[2] = {};                     // how far that frame was moved for the upscaler, in the depth's own dots
     float toClip[16] = {}, pos[3] = {}, up[3] = {}, right[3] = {}, ahead[3] = {};
 };
 void hook();        // once Streamline is there; cheap to call again

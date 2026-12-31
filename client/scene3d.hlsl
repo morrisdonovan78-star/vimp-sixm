@@ -4,8 +4,10 @@ cbuffer Frame : register(b0) {
     float4x4 vp;        // place (from the scene's origin) to clip space
     float4 eye;         // the camera, from the origin; w: how many capsules
     float4 ambUp, ambDown;  // light from above and below
-    float4 dep;         // x: 1 = the picture's own depth is there; y, z: how it is made (y / far + z)
+    float4 dep;         // x: 1 = the picture's own depth is there; y, z: how it is made (y / far + z); w: 1 = there is a last frame
     float4 dep2;        // from a place in the window to one in the depth: scale, then start
+    float4x4 past;      // the last frame's, from the same origin
+    float4 past2;       // where the picture lies in the window, in shares of it: start, size
     float4 lightPos[8]; // xyz, reach
     float4 lightCol[8]; // rgb; w of the first: how many
     float4 capA[96];    // xyz, radius
@@ -16,6 +18,8 @@ struct Inst { float4 r0, r1, r2, tint, mat; };
 StructuredBuffer<Inst> insts : register(t1);
 Texture2D tex : register(t0);
 Texture2D<float> deep : register(t2);
+Texture2D<float2> was : register(t3);
+SamplerState soft : register(s1);
 SamplerState smp : register(s0);
 struct V { float3 p : POSITION; float3 n : NORMAL; float2 uv : TEXCOORD; float4 c : COLOR; uint i : SV_InstanceID; };
 struct P { float4 h : SV_Position; float3 w : W; float3 n : N; float2 uv : T; float4 c : C; nointerpolation float4 m : M; float far : F; };
@@ -44,16 +48,30 @@ float capsule(float3 ro, float3 rd, float3 a, float3 b, float r) {
     float side = (h >= 0 && y > 0 && y < baba) ? t : (h >= 0 && eh >= 0) ? et : 1e9;
     return side > 0 ? side : 1e9;
 }
-// How much of a place is not behind something of the game: the four nearest places of its depth, weighed.
-float open(float2 at, float far) {
-    float2 q = at * dep2.xy + dep2.zw - 0.5, b = floor(q), k = q - b;
-    float near = far - (0.012 + far * 0.006);
-    float4 s;
-    [unroll] for (int i = 0; i < 4; i++) {
-        float d = deep.Load(int3(int2(b) + int2(i & 1, i >> 1), 0));
-        s[i] = dep.y / max(d - dep.z, 1e-7) >= near ? 1 : 0;
+// How much of a place is not behind something of the game: the nine nearest places of its depth, weighed.
+// What it comes to is steadied over time: the depth is coarser than the picture and moves under it, so that one frame alone
+// makes edges tremble. Carried on from where the place was in the last frame, no further than what is seen here now allows.
+float open(float2 at, float far, float3 w3, out float keep) {
+    float2 q = at * dep2.xy + dep2.zw - 0.5, b = floor(q + 0.5);
+    float near = far - (0.012 + far * 0.006), s = 0, sum = 0, n = 0;
+    [unroll] for (int i = 0; i < 9; i++) {
+        float2 o = float2(i % 3 - 1, i / 3 - 1), e = b + o - q;
+        float w = exp(-dot(e, e) * 1.7);
+        float v = dep.y / max(deep.Load(int3(int2(b + o), 0)) - dep.z, 1e-7) >= near ? 1 : 0;
+        s += v * w;
+        n += v;
+        sum += w;
     }
-    return lerp(lerp(s.x, s.y, k.x), lerp(s.z, s.w, k.x), k.y);
+    s /= sum;
+    if (dep.w > 0.5) {
+        float4 h = mul(past, float4(w3, 1));
+        float2 uv = past2.xy + (float2(h.x, -h.y) / max(h.w, 0.01) * 0.5 + 0.5) * past2.zw;
+        float2 old = was.SampleLevel(soft, uv, 0);
+        if (h.w > 0.01 && old.y > 0.5 && all(uv > past2.xy) && all(uv < past2.xy + past2.zw)) s = lerp(old.x / old.y, s, n > 0.5 && n < 8.5 ? ambUp.w : ambDown.w);
+    }
+    keep = s;
+    // A little past the edge: the game's own dots there are half what lies behind, which would show as a dark line round it.
+    return saturate((s - 0.10) * 1.45);
 }
 // A room to be mirrored: dark below, a warm ceiling with bright lamps.
 float3 room(float3 d, float rough) {
@@ -63,14 +81,17 @@ float3 room(float3 d, float rough) {
     c += pow(saturate(dot(d, normalize(float3(-0.6, -0.2, 0.76)))), s) * float3(0.75, 0.7, 1.0) * lerp(1.8, 0.35, rough);
     return c;
 }
-float4 ps(P i, bool front : SV_IsFrontFace) : SV_Target {
+struct O { float4 c : SV_Target0; float2 seen : SV_Target1; };
+O ps(P i, bool front : SV_IsFrontFace) {
+    O o;
+    o.c = 0, o.seen = float2(1, 1);
     float3 look = i.w - eye.xyz;
     float dist = length(look);
     look /= dist;
     float seen = 1;
     if (dep.x > 0.5) {
-        seen = open(i.h.xy, i.far);
-        if (seen < 0.02) discard;
+        seen = open(i.h.xy, i.far, i.w, o.seen.x);
+        if (seen < 0.004) return o;
     } else {
     uint caps = (uint)eye.w;
     float near = 1e9;
@@ -113,5 +134,6 @@ float4 ps(P i, bool front : SV_IsFrontFace) : SV_Target {
     col = col / (1 + max(col - 0.75, 0) * 0.55);
     col = pow(saturate(col), 1 / 2.2);
     t.a *= seen;
-    return float4(col * t.a, t.a);
+    o.c = float4(col * t.a, t.a);
+    return o;
 }

@@ -22,7 +22,7 @@ namespace scene3d {
 namespace {
 constexpr uint32_t kMeshes = 256, kPictures = 64, kThings = 4096, kCapsules = 96, kLights = 8, kFramesKept = 3;
 constexpr uint32_t kSamples = 4;
-constexpr DXGI_FORMAT kColour = DXGI_FORMAT_R8G8B8A8_UNORM, kDepth = DXGI_FORMAT_D32_FLOAT;
+constexpr DXGI_FORMAT kColour = DXGI_FORMAT_R8G8B8A8_UNORM, kDepth = DXGI_FORMAT_D32_FLOAT, kSeen = DXGI_FORMAT_R16G16_UNORM;
 
 // ---- what the scripts gave (any thread, under g_lock) ----------------------------------------------------------
 struct Mesh {
@@ -137,7 +137,7 @@ bool cameraNow(const double origin[3], float vp[16], float eye[3]) {
 
 // ---- the drawing (the presenting thread only) ----------------------------------------------------------------------
 struct FrameCb {
-    float vp[16], eye[4], up[4], down[4], dep[4], dep2[4], lightPos[kLights][4], lightCol[kLights][4], capA[kCapsules][4], capB[kCapsules][4];
+    float vp[16], eye[4], up[4], down[4], dep[4], dep2[4], past[16], past2[4], lightPos[kLights][4], lightCol[kLights][4], capA[kCapsules][4], capB[kCapsules][4];
 };
 struct Thing {
     uint32_t mesh, picture;
@@ -155,6 +155,11 @@ struct Gpu {
     ID3D12PipelineState* blend = nullptr;
     ID3D12DescriptorHeap *srv = nullptr, *rtv = nullptr, *dsv = nullptr;
     ID3D12Resource *colour = nullptr, *depth = nullptr, *flat = nullptr;
+    ID3D12Resource *seen = nullptr, *was[2] = {};  // how open every place was to our things: this frame's, and the last two
+    uint32_t nSeen = 0;                            // frames of it without a gap; 0: none
+    uint64_t lastHook = 0;
+    float lastVp[16] = {};
+    double lastOrigin[3] = {};
     ID3D12Resource* frame[kFramesKept] = {};
     uint8_t* mapped[kFramesKept] = {};
     uint64_t used[kFramesKept] = {};
@@ -209,6 +214,10 @@ bool pipeline(bool blend, ID3D12PipelineState** out) {
     b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
     b.LogicOp = D3D12_LOGIC_OP_NOOP;
     b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    d.BlendState.IndependentBlendEnable = TRUE;
+    d.BlendState.RenderTarget[1] = b;
+    d.BlendState.RenderTarget[1].BlendEnable = FALSE;
+    d.BlendState.RenderTarget[1].RenderTargetWriteMask = blend ? 0 : D3D12_COLOR_WRITE_ENABLE_ALL;
     d.SampleMask = UINT_MAX;
     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -218,8 +227,9 @@ bool pipeline(bool blend, ID3D12PipelineState** out) {
     d.DepthStencilState.DepthWriteMask = blend ? D3D12_DEPTH_WRITE_MASK_ZERO : D3D12_DEPTH_WRITE_MASK_ALL;
     d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
     d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    d.NumRenderTargets = 1;
+    d.NumRenderTargets = 2;
     d.RTVFormats[0] = kColour;
+    d.RTVFormats[1] = kSeen;
     d.DSVFormat = kDepth;
     d.SampleDesc.Count = kSamples;
     TRY(g.dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(out)), "the pipeline");
@@ -237,7 +247,7 @@ bool start(ID3D12Device* dev) {
     const auto serialize = reinterpret_cast<Serialize>(GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12SerializeRootSignature"));
     if (!serialize) return bad("D3D12SerializeRootSignature", E_NOINTERFACE);
     const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
-    const D3D12_DESCRIPTOR_RANGE range2{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 0, 0};
+    const D3D12_DESCRIPTOR_RANGE range2{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 2, 0, 0};
     D3D12_ROOT_PARAMETER p[5] = {};
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     p[0].Descriptor = {0, 0};
@@ -250,13 +260,18 @@ bool start(ID3D12Device* dev) {
     p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     p[4].DescriptorTable = {1, &range2};
     p[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_STATIC_SAMPLER_DESC s{};
+    D3D12_STATIC_SAMPLER_DESC two[2] = {};
+    D3D12_STATIC_SAMPLER_DESC& s = two[0];
     s.Filter = D3D12_FILTER_ANISOTROPIC;
     s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
     s.MaxAnisotropy = 8;
     s.MaxLOD = D3D12_FLOAT32_MAX;
     s.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    const D3D12_ROOT_SIGNATURE_DESC rd{5, p, 1, &s, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    two[1] = s;
+    two[1].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    two[1].AddressU = two[1].AddressV = two[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    two[1].ShaderRegister = 1;
+    const D3D12_ROOT_SIGNATURE_DESC rd{5, p, 2, two, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     ID3DBlob *blob = nullptr, *err = nullptr;
     const HRESULT hs = serialize(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err);
     release(err);
@@ -264,8 +279,8 @@ bool start(ID3D12Device* dev) {
     const HRESULT hr = dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g.root));
     release(blob);
     if (FAILED(hr)) return bad("the root signature", hr);
-    if (!pipeline(false, &g.solid) || !pipeline(true, &g.blend) || !heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kPictures + kFramesKept, true, &g.srv) ||
-        !heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false, &g.rtv) || !heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false, &g.dsv))
+    if (!pipeline(false, &g.solid) || !pipeline(true, &g.blend) || !heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kPictures + kFramesKept * 2, true, &g.srv) ||
+        !heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, false, &g.rtv) || !heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, false, &g.dsv))
         return false;
     g.step = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     for (uint32_t i = 0; i < kFramesKept; ++i) {
@@ -282,7 +297,7 @@ bool start(ID3D12Device* dev) {
 }
 bool targets(uint32_t w, uint32_t h, uint64_t fenceNow) {
     if (g.colour && g.w == w && g.h == h) return true;
-    for (auto** r : {&g.colour, &g.depth, &g.flat}) {
+    for (auto** r : {&g.colour, &g.depth, &g.flat, &g.seen, &g.was[0], &g.was[1]}) {
         if (*r) g.gone.push_back({*r, fenceNow});
         *r = nullptr;
     }
@@ -301,12 +316,21 @@ bool targets(uint32_t w, uint32_t h, uint64_t fenceNow) {
     d.SampleDesc.Count = 1;
     d.Flags = D3D12_RESOURCE_FLAG_NONE;
     TRY(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&g.flat)), "the picture's memory");
+    d.Format = kSeen;
+    for (auto*& r : g.was) TRY(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&r)), "the picture's memory");
     d.SampleDesc.Count = kSamples;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    cv.Format = kSeen;
+    TRY(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv, IID_PPV_ARGS(&g.seen)), "the picture's memory");
+    g.nSeen = 0;
     d.Format = kDepth;
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     cv.Format = kDepth;
     TRY(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&g.depth)), "the depth's memory");
     g.dev->CreateRenderTargetView(g.colour, nullptr, g.rtv->GetCPUDescriptorHandleForHeapStart());
+    auto second = g.rtv->GetCPUDescriptorHandleForHeapStart();
+    second.ptr += g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    g.dev->CreateRenderTargetView(g.seen, nullptr, second);
     g.dev->CreateDepthStencilView(g.depth, nullptr, g.dsv->GetCPUDescriptorHandleForHeapStart());
     g.w = w;
     g.h = h;
@@ -804,8 +828,10 @@ bool record(ID3D12Device* dev, ID3D12GraphicsCommandList* l, uint32_t w, uint32_
         v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.Texture2D.MipLevels = 1;
         auto at = g.srv->GetCPUDescriptorHandleForHeapStart();
-        at.ptr += size_t(kPictures + f) * g.step;
+        at.ptr += size_t(kPictures + f * 2) * g.step;
         if (deep) g.dev->CreateShaderResourceView(is.depth, &v, at);
+        at.ptr += g.step;
+        if (deep) g.dev->CreateShaderResourceView(g.was[g.turn & 1], nullptr, at);
     }
     float picX, picY, picW, picH;
     pictureIn(w, h, picX, picY, picW, picH);
@@ -813,7 +839,25 @@ bool record(ID3D12Device* dev, ID3D12GraphicsCommandList* l, uint32_t w, uint32_
         const float dw = is.width ? float(is.width) : float(dd.Width), dh = is.height ? float(is.height) : float(dd.Height);
         cb.dep[0] = 1, cb.dep[1] = is.toClip[14], cb.dep[2] = is.toClip[10];
         cb.dep2[0] = dw / picW, cb.dep2[1] = dh / picH, cb.dep2[2] = is.left - picX * dw / picW, cb.dep2[3] = is.top - picY * dh / picH;
+        // The game moves every frame by part of a dot, another way each time (what its upscaler makes a sharp picture from). The
+        // picture we lay over stands still, its depth does not: looked up where it was that frame, or every edge trembles.
+        if (std::fabs(is.jitter[0]) <= 1.0f && std::fabs(is.jitter[1]) <= 1.0f) {
+            cb.dep2[2] += is.jitter[0], cb.dep2[3] += is.jitter[1];
+        }
     }
+    // The last frame's camera: a place's own share of open and hidden is carried on from there.
+    const uint64_t hook = g_hooks.load(std::memory_order_relaxed);
+    if (!deep || hook - g.lastHook > 4) g.nSeen = 0;
+    g.lastHook = hook;
+    if (g.nSeen) {
+        std::memcpy(cb.past, g.lastVp, sizeof cb.past);
+        for (int c = 0; c < 4; ++c)
+            for (int i = 0; i < 3; ++i) cb.past[12 + c] += static_cast<float>(double(g.lastVp[i * 4 + c]) * (g_shown.origin[i] - g.lastOrigin[i]));
+        cb.past2[0] = picX / w, cb.past2[1] = picY / h, cb.past2[2] = picW / w, cb.past2[3] = picH / h;
+        cb.dep[3] = 1;
+    }
+    std::memcpy(g.lastVp, cb.vp, sizeof g.lastVp);
+    std::memcpy(g.lastOrigin, g_shown.origin, sizeof g.lastOrigin);
     static int told = -1;
     if (told != int(exact) + int(deep)) {
         told = int(exact) + int(deep);
@@ -835,6 +879,7 @@ bool record(ID3D12Device* dev, ID3D12GraphicsCommandList* l, uint32_t w, uint32_
         std::memcpy(cb.lightPos[i], c, 16);
         std::memcpy(cb.lightCol[i], c + 4, 12);
     }
+    cb.up[3] = 0.12f, cb.down[3] = 0.4f;  // how much a new frame counts for an open or hidden share: at an edge, elsewhere
     cb.lightCol[0][3] = static_cast<float>(nLights);
     std::memcpy(cb.up, g_shown.ambient, 12);
     std::memcpy(cb.down, g_shown.ambient + 3, 12);
@@ -867,8 +912,10 @@ bool record(ID3D12Device* dev, ID3D12GraphicsCommandList* l, uint32_t w, uint32_
     const auto rtv = g.rtv->GetCPUDescriptorHandleForHeapStart();
     const auto dsv = g.dsv->GetCPUDescriptorHandleForHeapStart();
     const float none[4] = {};
-    l->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    const D3D12_CPU_DESCRIPTOR_HANDLE both[2] = {rtv, {rtv.ptr + g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)}};
+    l->OMSetRenderTargets(2, both, FALSE, &dsv);
     l->ClearRenderTargetView(rtv, none, 0, nullptr);
+    l->ClearRenderTargetView(both[1], none, 0, nullptr);
     l->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
     float px, py, pw, ph;
     pictureIn(w, h, px, py, pw, ph);
@@ -889,7 +936,7 @@ bool record(ID3D12Device* dev, ID3D12GraphicsCommandList* l, uint32_t w, uint32_
         is.depth->AddRef();
         g.gone.push_back({is.depth, fenceNow});
         auto at4 = g.srv->GetGPUDescriptorHandleForHeapStart();
-        at4.ptr += UINT64(kPictures + f) * g.step;
+        at4.ptr += UINT64(kPictures + f * 2) * g.step;
         l->SetGraphicsRootDescriptorTable(4, at4);
     }
     int state = -1;
@@ -912,6 +959,15 @@ bool record(ID3D12Device* dev, ID3D12GraphicsCommandList* l, uint32_t w, uint32_
     l->ResolveSubresource(g.flat, 0, g.colour, 0, kColour);
     barrier(l, g.colour, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     barrier(l, g.flat, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (deep) {
+        ID3D12Resource* to = g.was[~g.turn & 1];
+        barrier(l, g.seen, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        barrier(l, to, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        l->ResolveSubresource(to, 0, g.seen, 0, kSeen);
+        barrier(l, g.seen, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        barrier(l, to, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        ++g.nSeen;
+    }
     g.used[f] = fenceNow;
     ++g.turn;
     static bool said = false;
@@ -932,7 +988,7 @@ void forget(bool free) {
     for (auto& r : g.frame) drop(r);
     for (Gone& x : g.gone) drop(x.r);
     for (Look& k : g_look) drop(k.buf), k = Look{};
-    drop(g.colour), drop(g.depth), drop(g.flat), drop(g.solid), drop(g.blend), drop(g.root), drop(g.srv), drop(g.rtv), drop(g.dsv), drop(g.dev);
+    drop(g.colour), drop(g.depth), drop(g.flat), drop(g.seen), drop(g.was[0]), drop(g.was[1]), drop(g.solid), drop(g.blend), drop(g.root), drop(g.srv), drop(g.rtv), drop(g.dsv), drop(g.dev);
     g = Gpu{};
 }
 }  // namespace scene3d

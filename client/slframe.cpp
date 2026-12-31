@@ -15,7 +15,7 @@ SRWLOCK g_lock = SRWLOCK_INIT;
 Given g_last;
 struct Cam {
     uint32_t frame = 0;
-    float toClip[16], pos[3], up[3], right[3], ahead[3];
+    float jitter[2], toClip[16], pos[3], up[3], right[3], ahead[3];
 };
 Cam g_cams[8];         // of the last frames, by their number
 uint32_t g_nCam = 0;
@@ -64,7 +64,7 @@ int onCam(const uint8_t* v, const void* frame, const void* view) {
         if (!known) {
             Cam& k = g_cams[g_nCam++ % 8];
             k.frame = n;
-            std::memcpy(k.toClip, v + 0x20, 64);
+            std::memcpy(k.toClip, v + 0x20, 64), std::memcpy(k.jitter, v + 0x160, 8);
             std::memcpy(k.pos, v + 0x178, 12), std::memcpy(k.up, v + 0x184, 12);
             std::memcpy(k.right, v + 0x190, 12), std::memcpy(k.ahead, v + 0x19C, 12);
         }
@@ -131,6 +131,7 @@ Given take() {
     for (const Cam& k : g_cams)
         if (g.depth && k.frame == g.frame) {
             g.hasCam = true;
+            std::memcpy(g.jitter, k.jitter, 8);
             std::memcpy(g.toClip, k.toClip, 64), std::memcpy(g.pos, k.pos, 12), std::memcpy(g.up, k.up, 12);
             std::memcpy(g.right, k.right, 12), std::memcpy(g.ahead, k.ahead, 12);
         }
