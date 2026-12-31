@@ -549,7 +549,7 @@ HWND makeWindow(const wchar_t* cls, HINSTANCE inst) {
 // The file a session leaves beside vimp.asi while drawing in the game's frame is new to this PC: deleted once it is
 // confirmed (kConfirmDraws frames) or given up cleanly. Still there at the next start: that session crashed, froze or
 // was killed during the trial, and the pages go to the overlay window until the file is deleted.
-std::atomic<bool> g_overFrame{false};  // the pages lie in a window over the game: nothing is drawn in its frame
+std::atomic<int> g_overFrame{-1};  // 1: the pages lie in a window over the game, nothing is drawn in its frame; -1: not settled yet
 std::wstring trialMark() {
     wchar_t path[MAX_PATH] = {};
     const DWORD n = GetModuleFileNameW(selfModule(), path, MAX_PATH);
@@ -631,7 +631,7 @@ DWORD WINAPI surfaceMain(void*) {
         }
     }
     if (fb.mode == nuiframe::Draw::Overlay && overlayBroken) fail(overlayWhy);
-    g_overFrame.store(fb.mode != nuiframe::Draw::Frame, std::memory_order_release);
+    g_overFrame.store(fb.mode != nuiframe::Draw::Frame ? 1 : 0, std::memory_order_release);
     bool confirmed = false;
 
     // The cursor's picture, drawn once.
@@ -776,7 +776,7 @@ DWORD WINAPI surfaceMain(void*) {
                 else if (marked && now - quietSince > nuiframe::kQuietMs) DeleteFileW(mark.c_str()), marked = false;
             }
             if (fb.step(in, why)) {
-                g_overFrame.store(true, std::memory_order_release);
+                g_overFrame.store(1, std::memory_order_release);
                 uint32_t gen = 0, front = 0;
                 nuiframe::disable(gen, front);
                 if (gen) {
@@ -1030,7 +1030,13 @@ bool failed(std::string& why) {
     return true;
 }
 
-bool overFrame() { return g_overFrame.load(std::memory_order_acquire); }
+bool overFrame() {
+    const int v = g_overFrame.load(std::memory_order_acquire);
+    if (v >= 0) return v == 1;
+    // A resource asks before the pages' thread runs: the file it will go by is there already.
+    static const bool left = readMark(trialMark()) >= nuiframe::kTrials;
+    return left;
+}
 
 void stop() {
     nuiframe::stop();  // the vtables first: the game calls them from its own threads
