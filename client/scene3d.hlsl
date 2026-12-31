@@ -67,7 +67,12 @@ float open(float2 at, float far, float3 w3, out float keep) {
         float4 h = mul(past, float4(w3, 1));
         float2 uv = past2.xy + (float2(h.x, -h.y) / max(h.w, 0.01) * 0.5 + 0.5) * past2.zw;
         float2 old = was.SampleLevel(soft, uv, 0);
-        if (h.w > 0.01 && old.y > 0.5 && all(uv > past2.xy) && all(uv < past2.xy + past2.zw)) s = lerp(old.x / old.y, s, n > 0.5 && n < 8.5 ? ambUp.w : ambDown.w);
+        if (h.w > 0.01 && old.y > 0.5 && all(uv > past2.xy) && all(uv < past2.xy + past2.zw)) {
+            // Only what trembles is steadied. Well inside or outside a shape there is nothing to steady, and a big change
+            // is somebody moving: both count at once, or a walking body would be seen through and drag a smear.
+            float last = old.x / old.y, now = n > 0.5 && n < 8.5 ? ambUp.w : 1;
+            s = lerp(last, s, max(now, smoothstep(0.60, 0.85, abs(s - last))));
+        }
     }
     keep = s;
     // A little past the edge: the game's own dots there are half what lies behind, which would show as a dark line round it.
