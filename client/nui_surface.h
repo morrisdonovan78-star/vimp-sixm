@@ -361,6 +361,7 @@ void takeLog(void (*log)(const char*));
 bool failed(std::string& why);
 // vimp.asi is being unloaded (DllMain): the hook goes and the thread ends. No lock, no allocation.
 void stop();
+bool overFrame();  // the pages are in a window over the game: nothing of ours can be drawn in its frame
 
 // ---- for nui_frame.cpp (the game's render thread) ------------------------------------------------------------
 // What to draw this frame. `section` is copied only when the generation is not the one `v` already has.

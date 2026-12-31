@@ -290,9 +290,10 @@ int main() {
 
         // Falling back.
         std::string why;
-        check(initialMode(true, false, why) == Draw::Frame && why.empty(), "start: in the frame");
-        check(initialMode(false, false, why) == Draw::Overlay, "start: overlay asked for");
-        check(initialMode(true, true, why) == Draw::Overlay && !why.empty(), "start: a trial file left by a session that died: overlay");
+        check(initialMode(true, 0, why) == Draw::Frame && why.empty(), "start: in the frame");
+        check(initialMode(true, 2, why) == Draw::Frame && why.empty(), "start: two sessions closed early: still in the frame");
+        check(initialMode(false, 0, why) == Draw::Overlay, "start: overlay asked for");
+        check(initialMode(true, 3, why) == Draw::Overlay && !why.empty(), "start: three sessions in a row died: overlay");
 
         Fallback fb;
         Fallback::In in;

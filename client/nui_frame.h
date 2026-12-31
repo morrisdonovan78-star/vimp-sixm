@@ -181,14 +181,19 @@ inline const char* drawName(Draw d) { return d == Draw::Frame ? "frame" : d == D
 // The mode the pages start in. `wantFrame`: frame (vimp.asi always asks for it). `trialMark`: the file
 // left by a session that was trying the frame drawing and never confirmed it (it crashed, froze or was killed while
 // drawing in the game's frame was new): that one stays in the overlay until the file is deleted.
-inline Draw initialMode(bool wantFrame, bool trialMark, std::string& why) {
+// One such session proves nothing (a game closed in its first seconds leaves the file too): it takes kTrials in a row.
+constexpr int kTrials = 3;
+inline Draw initialMode(bool wantFrame, int unconfirmed, std::string& why) {
     if (!wantFrame) return why = "the overlay was asked for", Draw::Overlay;
-    if (trialMark) return why = "the last session that tried drawing in the game's frame never confirmed it", Draw::Overlay;
+    if (unconfirmed >= kTrials) return why = "the last " + std::to_string(unconfirmed) + " sessions that tried drawing in the game's frame never confirmed it", Draw::Overlay;
     return why.clear(), Draw::Frame;
 }
 
 // How many good frames confirm the frame drawing (the trial file is then deleted).
-constexpr uint32_t kConfirmDraws = 600;
+constexpr uint32_t kConfirmDraws = 120;
+// The game presenting this long with our hooks in it, and no page asked for yet: the hooks do no harm (the file goes
+// away until the first page is drawn).
+constexpr uint64_t kQuietMs = 10000;
 // How long the pages may want to be shown with the frame drawing not ready (no Present of the game seen, no queue,
 // no device) before the overlay takes over.
 constexpr uint64_t kNotReadyMs = 5000;

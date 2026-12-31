@@ -33,6 +33,8 @@
 #include "syscursor.h"
 
 #include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -547,6 +549,7 @@ HWND makeWindow(const wchar_t* cls, HINSTANCE inst) {
 // The file a session leaves beside vimp.asi while drawing in the game's frame is new to this PC: deleted once it is
 // confirmed (kConfirmDraws frames) or given up cleanly. Still there at the next start: that session crashed, froze or
 // was killed during the trial, and the pages go to the overlay window until the file is deleted.
+std::atomic<bool> g_overFrame{false};  // the pages lie in a window over the game: nothing is drawn in its frame
 std::wstring trialMark() {
     wchar_t path[MAX_PATH] = {};
     const DWORD n = GetModuleFileNameW(selfModule(), path, MAX_PATH);
@@ -559,14 +562,28 @@ std::string narrow(const std::wstring& w) {
     for (wchar_t c : w) s += c < 128 ? static_cast<char>(c) : '?';
     return s;
 }
-void writeMark(const std::wstring& path) {
+// How many sessions in a row left the file. Another build of vimp.asi starts from none; a file without a count
+// (older builds) is one of those.
+int readMark(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    char b[256] = {};
+    DWORD n = 0;
+    ReadFile(f, b, sizeof b - 1, &n, nullptr);
+    CloseHandle(f);
+    const std::string head = std::string("build ") + VIMP_COMMIT + " tries ";
+    if (std::strncmp(b, head.c_str(), head.size()) != 0) return 0;
+    const int v = std::atoi(b + head.size());
+    return v < 0 ? 0 : v;
+}
+void writeMark(const std::wstring& path, int tries) {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
-    const char text[] = "VI:MP was trying to draw resource pages in the game's frame. If this file is still here\r\n"
-                        "when the game starts, that session ended during the trial, and pages are shown in a window over the game\r\n"
-                        "instead. Delete it to try the frame drawing again.\r\n";
+    const std::string text = std::string("build ") + VIMP_COMMIT + " tries " + std::to_string(tries) + "\r\n"
+                        "VI:MP was trying to draw resource pages in the game's frame. Sessions that end during the trial leave this\r\n"
+                        "file; after 3 in a row pages are shown in a window over the game instead. Delete it to try again.\r\n";
     DWORD wrote = 0;
-    WriteFile(f, text, sizeof text - 1, &wrote, nullptr);
+    WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &wrote, nullptr);
     CloseHandle(f);
 }
 
@@ -592,14 +609,18 @@ DWORD WINAPI surfaceMain(void*) {
     // Where the pages are drawn (nui_frame.h: Fallback).
     nuiframe::Fallback fb;
     const std::wstring mark = trialMark();
+    const int tries = readMark(mark);
+    bool marked = false;       // the file is there now
+    uint64_t quietSince = 0;   // the game presents with our hooks in since then
     {
         std::string why;
         const bool wantFrame = g_drawInFrame.load(std::memory_order_relaxed);
-        fb.mode = nuiframe::initialMode(wantFrame, GetFileAttributesW(mark.c_str()) != INVALID_FILE_ATTRIBUTES, why);
+        fb.mode = nuiframe::initialMode(wantFrame, tries, why);
         if (fb.mode == nuiframe::Draw::Overlay && wantFrame)
             say("in-game pages: " + why + " (" + narrow(mark) + " is there: delete it to try again); the pages are shown in a window over the game");
         if (fb.mode == nuiframe::Draw::Frame) {
-            writeMark(mark);
+            writeMark(mark, tries + 1);
+            marked = true;
             if (nuiframe::install(why)) {
                 say("in-game pages: the game's Present is hooked; pages are drawn into the game's frame");
             } else {
@@ -610,6 +631,7 @@ DWORD WINAPI surfaceMain(void*) {
         }
     }
     if (fb.mode == nuiframe::Draw::Overlay && overlayBroken) fail(overlayWhy);
+    g_overFrame.store(fb.mode != nuiframe::Draw::Frame, std::memory_order_release);
     bool confirmed = false;
 
     // The cursor's picture, drawn once.
@@ -747,7 +769,14 @@ DWORD WINAPI surfaceMain(void*) {
             std::string why;
             in.frameFailed = nuiframe::failed(why);
             in.overlayFailed = overlayBroken;
+            if (!confirmed) {
+                if (want && !marked) writeMark(mark, tries + 1), marked = true;
+                if (!in.lastReady || want) quietSince = 0;
+                else if (!quietSince) quietSince = now;
+                else if (marked && now - quietSince > nuiframe::kQuietMs) DeleteFileW(mark.c_str()), marked = false;
+            }
             if (fb.step(in, why)) {
+                g_overFrame.store(true, std::memory_order_release);
                 uint32_t gen = 0, front = 0;
                 nuiframe::disable(gen, front);
                 if (gen) {
@@ -1000,6 +1029,8 @@ bool failed(std::string& why) {
     why = g_failWhy;
     return true;
 }
+
+bool overFrame() { return g_overFrame.load(std::memory_order_acquire); }
 
 void stop() {
     nuiframe::stop();  // the vtables first: the game calls them from its own threads

@@ -18,6 +18,7 @@
 #include "script_sandbox.h"
 #include "scripterror.h"
 #include "scripts.h"
+#include "nui_surface.h"
 #include "scene3d.h"
 #include "native_prompts.h"
 #include "voice.h"
@@ -1401,7 +1402,7 @@ void drawReserve(lua_State* L) {
 }
 
 // SIX M: solid things of a resource's own, standing in the world (scene3d.h).
-int l_scene_works(lua_State* L) { return lua_pushboolean(L, scene3d::works()), 1; }
+int l_scene_works(lua_State* L) { return lua_pushboolean(L, scene3d::works() && !nuisurf::overFrame()), 1; }
 int l_scene_mesh(lua_State* L) {
     size_t n;
     const char* p = luaL_checklstring(L, 1, &n);
